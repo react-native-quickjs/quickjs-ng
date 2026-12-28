@@ -21,15 +21,16 @@ typedef struct JSQuiet {
     JSClassCall **calls;            /* the functions of the table of classes as they were */
     int ncalls;
     bool stopped;
-    void **late;                    /* objects made late for an old one, as the `prototype` of a function: they count as old */
-    uint32_t nlate, late_size;
+    struct JSQuietSet { void **tab; uint32_t size, count; } /* hash tables by address */
+        late,                       /* objects made late for an old one, as the `prototype` of a function: they count as old */
+        made;                       /* new objects that were found before. One that is freed stays in it, so `late` is asked first */
+    bool own_call;                  /* the instruction that runs is a call made by a function with JSFunctionBytecode.quiet */
+    int making;                     /* functions with JS_QUIET_MAKE that run */
     struct list_head old_zero;      /* and that of the objects that nothing counts */
     uint32_t nzero;
     /* what RegExp.$1 and the like come from, of each realm: a match is no change */
     struct JSQuietMatch { JSContext *ctx; bool valid; int n; JSValue input, subject; const uint8_t *cap[20], *last[2]; } *matches;
     int nmatches;
-    void **made;                    /* new objects that were found before: a hash table by address, which stays right when they are freed */
-    uint32_t made_size, made_count;
 #if QJS_REGVM
     struct { uint8_t *bump, *end; } cells[Y_NCLS];
 #endif
@@ -58,7 +59,7 @@ static const char js_quiet_text[] =
     "add(P('Array'),'values indexOf includes at concat entries find findIndex findLast findLastIndex flat flatMap join keys lastIndexOf slice toLocaleString"
     " toReversed toSorted toSpliced toString with forEach every some filter map reduce reduceRight !fill !pop !push !reverse !shift !unshift !sort !splice');"
     "const T=it(Uint8Array);add(it(Uint8Array.prototype),'at buffer byteLength byteOffset length entries keys values find findIndex findLast findLastIndex includes join"
-    " indexOf lastIndexOf slice subarray every some toLocaleString filter map reduce reduceRight forEach toReversed toSorted with toString @toStringTag');"
+    " indexOf lastIndexOf slice subarray every some toLocaleString filter map reduce reduceRight forEach toReversed toSorted with toString @toStringTag !set !fill !reverse !sort !copyWithin');"
     "add(T,'@species');add(ArrayBuffer,'isView @species');add(P('ArrayBuffer'),'byteLength slice');"
     "add(P('DataView'),'buffer byteLength byteOffset getInt8 getUint8 getInt16 getUint16 getInt32 getUint32 getFloat16 getFloat32 getFloat64 getBigInt64 getBigUint64');"
     "add(P('Boolean'),'toString valueOf');add(Date,'now parse UTC');"
@@ -76,12 +77,10 @@ static const char js_quiet_text[] =
     "add(Symbol,'keyFor');add(P('Symbol'),'toString valueOf @toPrimitive description');add(JSON,'parse stringify');"
     "add(P('Function'),'toString bind call apply arguments caller @hasInstance');"
     "add(P('Error'),'stack');add(Error,'prepareStackTrace');"
-    "add(Reflect,'apply construct getOwnPropertyDescriptor getPrototypeOf has ownKeys');"
-    "add(P('RegExp'),'!test !exec !@split !flags !global !hasIndices !ignoreCase !@match !@matchAll !multiline !dotAll !unicode !unicodeSets !sticky !@replace !@search');"
+    "add(Reflect,'apply construct getOwnPropertyDescriptor getPrototypeOf has isExtensible ownKeys');"
+    "add(P('RegExp'),'toString source !test !exec !@split !flags !global !hasIndices !ignoreCase !@match !@matchAll !multiline !dotAll !unicode !unicodeSets !sticky !@replace !@search');"
     "add(it([].values()),'!next');add(it(new Map().keys()),'!next');add(it(new Set().keys()),'!next');add(it(''[Symbol.iterator]()),'!next');"
     "add(it(it([].values())),'@iterator');"
-    "const I=G.Intl;if(I){add(I,'getCanonicalLocales');for(const n of Object.getOwnPropertyNames(I)){const c=I[n];if(typeof c!='function'||!c.prototype)continue;"
-    "add(I,n);add(c,'supportedLocalesOf');add(c.prototype,Object.getOwnPropertyNames(c.prototype).filter(n=>n!='constructor').join(' '))}}"
     "const W=G.WebAssembly;if(W){const p=n=>W[n]&&W[n].prototype;add(W,'Exception Global Instance Memory Module Suspending Table Tag validate');"
     "add(p('Global'),'value valueOf');add(p('Instance'),'exports');add(p('Memory'),'buffer');add(W.Module,'customSections exports imports');"
     "add(p('Table'),'get length');add(p('Exception'),'is getArg')}"
@@ -135,6 +134,8 @@ static bool js_quiet_stop(JSContext *ctx)
 {
     JSQuiet *q = ctx->rt->debug_quiet;
 
+    if (q->making)
+        return true;
     if (!q->stopped || !JS_HasException(ctx)) {
         q->stopped = true;
         JS_ThrowInternalError(ctx, "side effect");
@@ -146,28 +147,44 @@ static bool js_quiet_stop(JSContext *ctx)
 /* The same where no exception can be thrown: the evaluation ends at its next instruction. */
 static void js_quiet_refuse(JSRuntime *rt)
 {
-    rt->debug_quiet->stopped = true;
+    if (!rt->debug_quiet->making)
+        rt->debug_quiet->stopped = true;
 }
 
-static bool js_quiet_has(void *const *tab, uint32_t size, const void *p)
+static bool js_quiet_has(const struct JSQuietSet *t, const void *p)
 {
     uint32_t i;
 
-    if (size == 0)
+    if (t->size == 0)
         return false;
-    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (size - 1); tab[i] != NULL; i = (i + 1) & (size - 1))
-        if (tab[i] == p)
+    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (t->size - 1); t->tab[i] != NULL; i = (i + 1) & (t->size - 1))
+        if (t->tab[i] == p)
             return true;
     return false;
 }
 
-static void js_quiet_put(void **tab, uint32_t size, void *p)
+/* `p` is not in it. false: no memory */
+static bool js_quiet_put(struct JSQuietSet *t, void *p)
 {
     uint32_t i;
 
-    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (size - 1); tab[i] != NULL; i = (i + 1) & (size - 1))
+    if (t->count * 2 >= t->size) {
+        struct JSQuietSet more = { NULL, t->size ? t->size * 2 : 64, 0 };
+
+        more.tab = insp_calloc(more.size, sizeof(*more.tab));
+        if (more.tab == NULL)
+            return false;
+        for (i = 0; i < t->size; i++)
+            if (t->tab[i] != NULL)
+                js_quiet_put(&more, t->tab[i]);
+        insp_free(t->tab);
+        *t = more;
+    }
+    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (t->size - 1); t->tab[i] != NULL; i = (i + 1) & (t->size - 1))
         ;
-    tab[i] = p;
+    t->tab[i] = p;
+    t->count++;
+    return true;
 }
 
 static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
@@ -180,33 +197,17 @@ static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
     if (Y_IS(h))
         return false;
 #endif
-    if (js_quiet_has(q->made, q->made_size, h))
+    if (js_quiet_has(&q->late, h))
+        return false;
+    if (js_quiet_has(&q->made, h))
         return true;
-    for (i = 0; i < q->nlate; i++)
-        if (q->late[i] == h)
-            return false;
     for (i = 0; i < countof(lists); i++)
         for (el = lists[i]->prev; el != lists[i]; el = el->prev)
-            if (el == &h->link)
-                goto found;
+            if (el == &h->link) {
+                js_quiet_put(&q->made, h);
+                return true;
+            }
     return false;
- found:
-    if (q->made_count * 2 >= q->made_size) {
-        uint32_t size = q->made_size ? q->made_size * 2 : 64;
-        void **tab = insp_calloc(size, sizeof(*tab));
-
-        if (tab == NULL)
-            return true;
-        for (i = 0; i < q->made_size; i++)
-            if (q->made[i] != NULL)
-                js_quiet_put(tab, size, q->made[i]);
-        insp_free(q->made);
-        q->made = tab;
-        q->made_size = size;
-    }
-    js_quiet_put(q->made, q->made_size, h);
-    q->made_count++;
-    return true;
 }
 
 /* What an object gets when it is first asked for, as a function its `prototype`, was there before if the object was. */
@@ -214,22 +215,20 @@ static void js_quiet_late(JSRuntime *rt, JSObject *of, JSValueConst v)
 {
     JSQuiet *q = rt->debug_quiet;
 
-    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || js_quiet_made(rt, &of->header))
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || js_quiet_made(rt, &of->header) || js_quiet_has(&q->late, JS_VALUE_GET_PTR(v)))
         return;
-    if (q->nlate == q->late_size) {
-        const uint32_t size = q->late_size * 2 + 16;
-        void **tab = insp_calloc(size, sizeof(*tab));
-
-        if (tab == NULL)
-            return;
-        if (q->nlate != 0)
-            memcpy(tab, q->late, q->nlate * sizeof(*tab));
-        insp_free(q->late);
-        q->late = tab;
-        q->late_size = size;
-    }
-    q->late[q->nlate++] = JS_VALUE_GET_PTR(v);
+    /* what cannot be remembered could be written to: nothing more is run then */
+    if (!js_quiet_put(&q->late, JS_VALUE_GET_PTR(v)))
+        q->stopped = true;
 }
+
+#if QJS_REGVM
+static void js_quiet_keep(JSRuntime *rt, JSValueConst of, JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(of) == JS_TAG_OBJECT)
+        js_quiet_late(rt, JS_VALUE_GET_OBJ(of), v);
+}
+#endif
 
 /* May `v` be changed? */
 static bool js_quiet_may_write(JSContext *ctx, JSValueConst v)
@@ -237,7 +236,7 @@ static bool js_quiet_may_write(JSContext *ctx, JSValueConst v)
     JSObject *p;
     int depth;
 
-    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || ctx->rt->debug_quiet->making)
         return true;
     p = JS_VALUE_GET_OBJ(v);
     for (depth = 0; ; depth++) {
@@ -257,13 +256,97 @@ static bool js_quiet_may_write(JSContext *ctx, JSValueConst v)
     }
 }
 
+static JSFunctionBytecode *js_quiet_bc(JSValueConst func)
+{
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+        return NULL;
+    return JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
+}
+
+/* The function that called the one that is about to run, also through native ones; NULL: the host. */
+#if QJS_REGVM
+static const JSFunctionBytecode *js_quiet_caller(JSRuntime *rt, const JSRegRun *f)
+#else
+static const JSFunctionBytecode *js_quiet_caller(JSRuntime *rt)
+#endif
+{
+    JSRegDebugIter it = { 0 };
+    JSRegDebugFrame fr;
+
+#if QJS_REGVM
+    if (f->caller != NULL)
+        return f->caller->b;
+    it.light = regvm_light_head(f->sf->rv_light);
+    it.sf = f->sf->prev_frame;
+#else
+    it.sf = rt->current_stack_frame;
+#endif
+    while (regvm_debug_iter_next(&it, &fr)) {
+        const JSFunctionBytecode *b;
+
+        if (fr.light == NULL && fr.sf == rt->debug_quiet_frame)
+            break;
+#if QJS_REGVM
+        b = fr.light != NULL ? fr.light->b : js_quiet_bc(fr.sf->cur_func);
+#else
+        b = js_quiet_bc(fr.sf->cur_func);
+#endif
+        if (b != NULL)
+            return b;
+    }
+    return NULL;
+}
+
+/* May the function run, which is in code that JS_QUIET_CODE was said of? `by`: what called it. */
+static bool js_quiet_may_enter(JSContext *ctx, const JSFunctionBytecode *b, JSValueConst self, bool construct, const JSFunctionBytecode *by)
+{
+    switch (b->quiet) {
+    case JS_QUIET_CALL:
+        return true;
+    case JS_QUIET_RECEIVER:
+        return construct || js_quiet_may_write(ctx, self);
+    }
+    return (by != NULL && by->quiet) || js_quiet_stop(ctx);
+}
+
+#if !QJS_REGVM
+/* Does a function with JSFunctionBytecode.quiet run a call? What an instruction converts can call something as well. */
+static bool js_quiet_own_call(JSRuntime *rt)
+{
+    const JSStackFrame *sf = rt->current_stack_frame;
+    const JSFunctionBytecode *b = sf != NULL ? js_quiet_bc(sf->cur_func) : NULL;
+    int pos = 0, op = 0;
+
+    if (b == NULL || !b->quiet || sf->cur_pc == NULL)
+        return false;
+    while (pos < b->byte_code_len && b->byte_code_buf + pos < sf->cur_pc) {
+        op = b->byte_code_buf[pos];
+        pos += short_opcode_info(op).size;
+    }
+    switch (op) {
+    case OP_call: case OP_call0: case OP_call1: case OP_call2: case OP_call3: case OP_tail_call: case OP_call_method: case OP_tail_call_method:
+    case OP_call_constructor: case OP_apply:
+        return true;
+    }
+    return false;
+}
+#endif
+
 static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst self, int flags)
 {
     JSRuntime *rt = ctx->rt;
     JSObject *p = JS_VALUE_GET_OBJ(func);
-    int lo = 0, hi = rt->debug_quiet_nfns - 1, magic = 0;
+    int lo = 0, hi = rt->debug_quiet_nfns - 1, magic = 0, i;
     void *native = NULL;
+#if QJS_REGVM
+    const bool own = rt->debug_quiet->own_call;
+#else
+    const bool own = js_quiet_own_call(rt);
+#endif
 
+    rt->debug_quiet->own_call = false;      /* what the function calls is no longer the call of the program that is let through */
+    if (rt->debug_quiet->making)
+        return true;
     if (rt->debug_quiet->stopped)
         return js_quiet_stop(ctx);
     switch (p->class_id) {
@@ -271,6 +354,9 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
     case JS_CLASS_PROXY:
     case JS_CLASS_ASYNC_FUNCTION:
         return true;
+    case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
+        /* what waits for the promise would become a job, which is refused where it is made */
+        return js_quiet_may_write(ctx, p->u.promise_function_data->promise);
     case JS_CLASS_C_FUNCTION_DATA:
         native = (void *)p->u.c_function_data_record->func;
         magic = p->u.c_function_data_record->magic;
@@ -290,7 +376,7 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
             int m = (lo + hi) / 2, c = js_quiet_fn_cmp(&(JSQuietFn) { native, magic, 0 }, &rt->debug_quiet_fns[m]);
 
             if (c == 0)
-                return rt->debug_quiet_fns[m].how == QUIET_YES || (flags & JS_CALL_FLAG_CONSTRUCTOR) || js_quiet_may_write(ctx, self);
+                return own || rt->debug_quiet_fns[m].how == QUIET_YES || (flags & JS_CALL_FLAG_CONSTRUCTOR) || js_quiet_may_write(ctx, self);
             if (c < 0)
                 hi = m - 1;
             else
@@ -298,15 +384,55 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
         }
         break;
     }
+    if (own && native != NULL)
+        return true;
+    for (i = 0; i < rt->debug_quiet_nown; i++)
+        if (js_quiet_fn_cmp(&(JSQuietFn) { native, magic, 0 }, &rt->debug_quiet_own[i]) == 0)
+            return rt->debug_quiet_own[i].how != JS_QUIET_RECEIVER || (flags & JS_CALL_FLAG_CONSTRUCTOR) || js_quiet_may_write(ctx, self);
     if (rt->debug_quiet_ask != NULL && rt->debug_quiet_ask(ctx, func, native, magic, rt->debug_quiet_opaque))
         return true;
     return js_quiet_stop(ctx);
 }
 
+static void js_quiet_move(struct list_head *to, struct list_head *from);
+
+/* What the function makes counts as old. */
+static JSValue js_quiet_make(JSContext *ctx, JSValueConst func, JSValueConst self, int argc, JSValueConst *argv, int flags)
+{
+    JSRuntime *rt = ctx->rt;
+    JSQuiet *q = rt->debug_quiet;
+    struct list_head made, zero;
+    JSValue r;
+
+    init_list_head(&made);
+    init_list_head(&zero);
+    js_quiet_move(&made, &rt->gc_obj_list);
+    js_quiet_move(&zero, &rt->gc_zero_ref_count_list);
+    q->making++;
+    r = q->calls[JS_VALUE_GET_OBJ(func)->class_id](ctx, func, self, argc, argv, flags);
+    q->making--;
+    js_quiet_move(&q->old, &rt->gc_obj_list);
+    js_quiet_move(&q->old_zero, &rt->gc_zero_ref_count_list);
+    js_quiet_move(&rt->gc_obj_list, &made);
+    js_quiet_move(&rt->gc_zero_ref_count_list, &zero);
+    /* an address in there can be that of an old object now */
+    insp_free(q->made.tab);
+    q->made = (struct JSQuietSet){ 0 };
+    return r;
+}
+
 static JSValue js_quiet_call(JSContext *ctx, JSValueConst func, JSValueConst self, int argc, JSValueConst *argv, int flags)
 {
+    JSQuiet *q = ctx->rt->debug_quiet;
+    const JSObject *p = JS_VALUE_GET_OBJ(func);
+
     if (!js_quiet_may_call(ctx, func, self, flags))
         return JS_EXCEPTION;
+    if (p->class_id == JS_CLASS_C_FUNCTION && !q->making)
+        for (int i = 0; i < ctx->rt->debug_quiet_nown; i++)
+            if (ctx->rt->debug_quiet_own[i].how == JS_QUIET_MAKE && ctx->rt->debug_quiet_own[i].func == (void *)p->u.cfunc.c_function.generic &&
+                ctx->rt->debug_quiet_own[i].magic == p->u.cfunc.magic)
+                return js_quiet_make(ctx, func, self, argc, argv, flags);
     return ctx->rt->debug_quiet->calls[JS_VALUE_GET_OBJ(func)->class_id](ctx, func, self, argc, argv, flags);
 }
 
@@ -338,10 +464,45 @@ static bool js_quiet_may_advance(JSContext *ctx, JSValueConst it)
 static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JSValue *regs)
 {
 #define QUIET_REG(at) (regs[regvm_ld_u16(ip + (at)) / (int)sizeof(JSValue)])
+    JSQuiet *q = ctx->rt->debug_quiet;
+
+    q->own_call = false;
+    if (q->making)
+        return true;
     if (ctx->rt->debug_quiet->stopped)
         return js_quiet_stop(ctx);
     if (unlikely(js_atomic_load_relaxed(&ctx->rt->debug_interrupt)) && js_debug_interrupted(ctx))
         return false;
+    if (f->b->quiet) {
+        if (ip == f->b->regvm_code && !js_quiet_may_enter(ctx, f->b, f->this_obj, (f->flags & JS_CALL_FLAG_CONSTRUCTOR) != 0, js_quiet_caller(ctx->rt, f)))
+            return false;
+        switch (*ip) {
+        case ROP_call:
+        case ROP_call_method:
+        case ROP_construct:
+        case ROP_tail_call:
+        case ROP_tail_call_method:
+        case ROP_apply:
+            q->own_call = true;
+            break;
+        /* what is stored in an old object stays, too */
+        case ROP_put_field3:
+            js_quiet_keep(ctx->rt, QUIET_REG(1), QUIET_REG(25));
+            /* fall through */
+        case ROP_put_field2:
+            js_quiet_keep(ctx->rt, QUIET_REG(1), QUIET_REG(17));
+            /* fall through */
+        case ROP_put_field:
+        case ROP_put_field_xfer:
+            js_quiet_keep(ctx->rt, QUIET_REG(1), QUIET_REG(9));
+            break;
+        case ROP_put_element:
+        case ROP_put_element_xfer:
+            js_quiet_keep(ctx->rt, QUIET_REG(1), QUIET_REG(5));
+            break;
+        }
+        return true;
+    }
     switch (*ip) {
     case ROP_put_global:
     case ROP_check_define:
@@ -390,12 +551,16 @@ static bool js_quiet_op(JSContext *ctx, JSRegRun *f, const uint8_t *ip, const JS
 }
 #else
 /* The stack VM does not look at single instructions: a function that writes to objects or captured variables is refused. */
-static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b)
+static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b, JSValueConst self, bool construct)
 {
     int pos = 0;
 
+    if (ctx->rt->debug_quiet->making)
+        return true;
     if (ctx->rt->debug_quiet->stopped)
         return js_quiet_stop(ctx);
+    if (b->quiet)
+        return js_quiet_may_enter(ctx, b, self, construct, js_quiet_caller(ctx->rt));
     while (pos < b->byte_code_len) {
         const int op = b->byte_code_buf[pos];
 
@@ -570,8 +735,8 @@ static bool js_quiet_end(JSRuntime *rt)
             rt->class_array[i].call = q->calls[i];
     js_quiet_put_matches(q);
     insp_free(q->calls);
-    insp_free(q->late);
-    insp_free(q->made);
+    insp_free(q->late.tab);
+    insp_free(q->made.tab);
     insp_free(q);
     return stopped;
 }
@@ -579,12 +744,78 @@ static bool js_quiet_end(JSRuntime *rt)
 static void js_quiet_free(JSRuntime *rt)
 {
     insp_free(rt->debug_quiet_fns);
-    rt->debug_quiet_fns = NULL;
+    insp_free(rt->debug_quiet_own);
+    rt->debug_quiet_fns = rt->debug_quiet_own = NULL;
 }
 
 bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed)
 {
     return allowed ? js_quiet_end(rt) : js_quiet_begin(rt);
+}
+
+static void js_quiet_mark(JSFunctionBytecode *b)
+{
+    if (b->quiet)
+        return;
+    b->quiet = JS_QUIET_CODE;
+    js_quiet_mark_inner(b);
+}
+
+static void js_quiet_mark_inner(JSFunctionBytecode *b)
+{
+    int i;
+
+    if (b->cpool == NULL)
+        return;
+    for (i = 0; i < b->cpool_count; i++)
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE)
+            js_quiet_mark(JS_VALUE_GET_PTR(b->cpool[i]));
+}
+
+void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind)
+{
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *b = JS_VALUE_GET_TAG(func) == JS_TAG_FUNCTION_BYTECODE ? JS_VALUE_GET_PTR(func) : js_quiet_bc(func);
+    JSQuietFn fn = { NULL, 0, kind }, *v;
+    const JSObject *p;
+    int i;
+
+    if (b != NULL) {
+        if (kind == JS_QUIET_CODE)
+            js_quiet_mark(b);
+        else if (b->quiet && kind != JS_QUIET_MAKE)
+            b->quiet = kind;
+        return;
+    }
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || kind == JS_QUIET_CODE)
+        return;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id == JS_CLASS_C_FUNCTION) {
+        fn.func = (void *)p->u.cfunc.c_function.generic;
+        fn.magic = p->u.cfunc.magic;
+    } else if (p->class_id == JS_CLASS_C_FUNCTION_DATA && kind != JS_QUIET_MAKE) {
+        fn.func = (void *)p->u.c_function_data_record->func;
+        fn.magic = p->u.c_function_data_record->magic;
+    } else {
+        return;
+    }
+    for (i = 0; i < rt->debug_quiet_nown; i++)
+        if (js_quiet_fn_cmp(&fn, &rt->debug_quiet_own[i]) == 0)
+            return;
+    v = insp_calloc(i + 1, sizeof(*v));
+    if (v == NULL)
+        return;
+    if (i != 0)
+        memcpy(v, rt->debug_quiet_own, i * sizeof(*v));
+    v[i] = fn;
+    insp_free(rt->debug_quiet_own);
+    rt->debug_quiet_own = v;
+    rt->debug_quiet_nown = i + 1;
+}
+
+void JS_SetDebugCodegen(JSRuntime *rt, bool on)
+{
+    rt->debug_codegen += on ? 1 : -1;
 }
 
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque)

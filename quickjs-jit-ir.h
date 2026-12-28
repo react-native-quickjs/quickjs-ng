@@ -876,6 +876,10 @@ enum { JWC_DIRECT, JWC_SLOT, JWC_IMPORT, JWC_REF, JWC_LOCAL, JWC_HELPER, JWC_TRY
 typedef struct JWCallN { uint8_t kind; uint32_t target, nstack, pad; } JWCallN;     /* nstack: words of arguments in memory; pad: number of the JWC_TRY that gets what it throws, or 0 */
 #endif
 
+#if QJS_WASM
+/* An instruction: the byte in the module, and the place, plus one, of the call whose function was put in there; 0: it is the function's own. */
+typedef struct JWPlace { uint32_t at, up; } JWPlace;
+#endif
 typedef struct JGraph {
     JJInput *in;
     JJArena *a;
@@ -905,6 +909,9 @@ typedef struct JGraph {
     uint32_t wlocals;               /* locals in the frame */
     uint32_t max_nodes;
     JJ_VEC(JWCallN) wcalls;
+    int notes;                      /* where the code of each instruction is gets noted, for a backtrace: */
+    JJ_VEC(JWPlace) places;
+    JJ_VEC(uint32_t) placeof;       /* per node: its place, plus one. The passes' own nodes have none */
 #endif
     int failed;
     const char *why;
@@ -1047,7 +1054,8 @@ typedef struct JJOutput {
     uint64_t *consts;   uint32_t nconsts;
     JSJitPatch *patches; uint32_t npatches;
     JReloc *relocs;     uint32_t nrelocs;
-    JReloc *marks;      uint32_t nmarks;        /* debug builds: where each node's code starts */
+    JReloc *marks;      uint32_t nmarks;        /* debug builds, and with JGraph.notes: where each node's code starts */
+    uint8_t bare;                   /* a function of WebAssembly without a frame */
     uint32_t self_pos;              /* offset of the 8-byte JSJitCode address; JN_NONE: it is in the table */
     uint8_t uses_put_epoch, uses_iter, uses_ta_put;
     JLink *links;       uint32_t nlinks;

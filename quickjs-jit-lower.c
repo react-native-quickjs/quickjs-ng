@@ -143,7 +143,7 @@ typedef struct L {
     JJ_VEC(JSJitVObj) vobjs;
     JJ_VEC(uint64_t) consts;
     JJ_VEC(JSJitPatch) patches;
-    JJ_VEC(JReloc) marks;           /* debug builds */
+    JJ_VEC(JReloc) marks;           /* debug builds, and WebAssembly's notes */
     uint32_t pos;                   /* of the current node */
     uint32_t nchecks;               /* so far, for the stress mode */
     uint32_t *act, nact, actnext, actpos;   /* the values alive around the current node, and maybe some that no longer are */
@@ -6228,6 +6228,26 @@ static uint32_t place_blocks(L *l, uint32_t *emit, uint32_t ne)
     return ne;
 }
 
+/* The code of a node starts here; JN_NONE: that of none. */
+static inline void mark_code(L *l, JJOutput *out, uint32_t node)
+{
+#if QJS_JIT_DEBUG || QJS_WASM
+    JReloc at = { l->A.len, node };
+    int on = 0;
+
+#if QJS_JIT_DEBUG
+    on = l->g->in->log != NULL;
+#endif
+#if QJS_WASM
+    on |= l->g->notes;
+#endif
+    if (unlikely(on) && jj_push(l->A.a, &l->marks, at))
+        out->marks = l->marks.v, out->nmarks = l->marks.n;
+#else
+    (void)l, (void)out, (void)node;
+#endif
+}
+
 int jj_lower(JGraph *g, JAlloc *al, JJOutput *out)
 {
     L *l = jj_alloc(g->a, sizeof(*l));
@@ -6380,12 +6400,7 @@ body:
         }
         ja_bind(A, l->blabel[emit[i]]);
         for (c = g->b.v[emit[i]].first; c != JN_NONE && !A->failed; c = jj_at(g, c)->next) {
-#if QJS_JIT_DEBUG
-            JReloc at = { A->len, c };
-
-            if (g->in->log != NULL && jj_push(A->a, &l->marks, at))
-                out->marks = l->marks.v, out->nmarks = l->marks.n;
-#endif
+            mark_code(l, out, c);
             if (l->skipto != JN_NONE) {
                 if (c == l->skipto)
                     l->skipto = JN_NONE;
@@ -6412,18 +6427,16 @@ body:
     for (i = 0; i < l->colds.n && !A->failed; i++) {
         if (l->colds.v[i].exit < k && exit_of[l->colds.v[i].exit] != 0)
             l->colds.v[i].exit = exit_for(l, l->exits.v[exit_of[l->colds.v[i].exit] - 1]);
-#if QJS_JIT_DEBUG
-        JReloc at = { A->len, l->colds.v[i].node };
-
-        if (g->in->log != NULL && jj_push(A->a, &l->marks, at))
-            out->marks = l->marks.v, out->nmarks = l->marks.n;
-#endif
+        mark_code(l, out, l->colds.v[i].node);
         emit_cold(l, &l->colds.v[i]);
         exits_here(l, 0);
     }
 #if QJS_WASM
-    if (g->wasm)
+    if (g->wasm) {
+        mark_code(l, out, JN_NONE);
         wasm_stubs(l);
+        out->bare = (uint8_t)l->bare;
+    }
 #endif
 
     pad(A);                             /* before the first stub, which the others follow at once */
@@ -6472,7 +6485,7 @@ fix:
     out->at_exits = ja_moved(A, out->at_exits);
     if (out->self_pos != JN_NONE)
         out->self_pos = ja_moved(A, out->self_pos);
-#if QJS_JIT_DEBUG
+#if QJS_JIT_DEBUG || QJS_WASM
     for (i = 0; i < l->marks.n; i++)
         l->marks.v[i].pos = ja_moved(A, l->marks.v[i].pos);
 #endif

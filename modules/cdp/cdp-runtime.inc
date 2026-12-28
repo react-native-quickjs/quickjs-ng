@@ -376,6 +376,22 @@ static uint32_t running_stack(const QJSCDPAgent *agent) {
   return agent->nrunning ? agent->running[agent->nrunning - 1] : 0;
 }
 
+/* The stack of another program that led to what runs, or NULL. */
+static const ExternalStack *outer_stack(const QJSCDPAgent *agent) {
+  const ExternalStack *e = agent->nexternal ? &agent->external[agent->nexternal - 1] : NULL;
+  return e && e->running == agent->nrunning ? e : NULL;
+}
+
+/* A Runtime.StackTraceId: what the frontend can ask for. `debugger` is NULL for a stack of this program. */
+static Json *stack_id(uint32_t id, const char *debugger) {
+  Json *t = json_object();
+  char name[16];
+  snprintf(name, sizeof(name), "%u", (unsigned)id);
+  json_set_string(t, "id", name);
+  if (debugger) json_set_string(t, "debuggerId", debugger);
+  return t;
+}
+
 /* The stack `id` and what led to it, `depth` of them. */
 static Json *stored_trace(QJSCDPAgent *agent, uint32_t id, int depth) {
   Json *first = NULL, *last = NULL;
@@ -391,21 +407,15 @@ static Json *stored_trace(QJSCDPAgent *agent, uint32_t id, int depth) {
     else
       first = trace;
     last = trace;
+    if (s->outer_debugger) json_set(trace, "parentId", stack_id(s->outer, s->outer_debugger));
     /* an older one may have made room, and its place may be taken */
     s = s->parent && s->parent != s->id ? async_stack(agent, s->parent) : NULL;
   }
-  if (s && last) {
-    /* the frontend can ask for the rest */
-    Json *more = json_object();
-    char name[16];
-    snprintf(name, sizeof(name), "%u", (unsigned)s->id);
-    json_set_string(more, "id", name);
-    json_set(last, "parentId", more);
-  }
+  if (s && last) json_set(last, "parentId", stack_id(s->id, NULL)); /* the frontend can ask for the rest */
   return first;
 }
 
-/* A Runtime.StackTrace of what runs. NULL: nothing does. */
+/* A Runtime.StackTrace of what runs. NULL: nothing does. Without `async` it only names what led to it. */
 static Json *stack_trace(
     QJSCDPAgent *agent, JSContext *ctx, int skip, int max, bool async) {
   Json *frames = capture_frames(agent, ctx, skip, max);
@@ -420,6 +430,12 @@ static Json *stack_trace(
   Json *t = json_object();
   json_set(t, "callFrames", frames);
   json_set(t, "parent", parent);
+  if (agent->async_depth && !parent) {
+    const ExternalStack *outer = outer_stack(agent);
+    const AsyncStack *before = async_stack(agent, running_stack(agent));
+    if (outer) json_set(t, "parentId", stack_id(outer->id, outer->debugger));
+    else if (before) json_set(t, "parentId", stack_id(before->id, NULL));
+  }
   return t;
 }
 
@@ -1128,12 +1144,8 @@ static void report_message(Session *s, Message *m, bool preview) {
       Json *t = json_copy(m->trace);
       if (!keeps_async(m->type) && json_get(t, "parent")) {
         /* only where to ask for what was before */
-        Json *before = json_object();
-        char name[16];
-        snprintf(name, sizeof(name), "%u", (unsigned)m->behind);
-        json_set_string(before, "id", name);
         json_remove(t, "parent");
-        json_set(t, "parentId", before);
+        json_set(t, "parentId", stack_id(m->behind, NULL));
       }
       json_set(p, "stackTrace", t);
     }
@@ -1958,7 +1970,7 @@ static JSValue run_command(
       return shown_last(s, c);
     default: {
       const int k = which - CMD_NODE0;
-      if (k < s->ninspected && s->inspected_ctx[k] == ctx)
+      if (k < s->ninspected)
         return JS_DupValue(ctx, s->inspected[k]);
       return JS_UNDEFINED;
     }
@@ -2094,8 +2106,12 @@ static JSValue install_commands(Session *s, JSContext *ctx, bool quiet) {
       JS_FreeAtom(ctx, a);
     }
   }
-  if (s->agent->client.command_line_api)
+  if (s->agent->client.command_line_api) {
+    /* a pause that was asked for is for the program */
+    s->agent->quiet++;
     s->agent->client.command_line_api(s->agent->client.opaque, ctx, api);
+    s->agent->quiet--;
+  }
   if (JS_GetOwnPropertyNames(ctx, &names, &n, api, JS_GPN_STRING_MASK) == 0) {
     for (uint32_t i = 0; i < n; i++) {
       JSPropertyDescriptor d;
@@ -2205,11 +2221,17 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   const bool no_effect = json_is_true(params, "throwOnSideEffect");
   const bool quiet = no_effect || json_is_true(params, "disableBreaks");
   const bool repl = json_is_true(params, "replMode");
+  const Json *csp = json_get(params, "allowUnsafeEvalBlockedByCSP");
+  const bool codegen = !csp || json_is_true(params, "allowUnsafeEvalBlockedByCSP");
   const double timeout = json_get_double(params, "timeout", -1);
   JSValue commands = JS_UNDEFINED, v;
 
-  if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
+  if (json_is_true(params, "includeCommandLineAPI") && s->trusted) {
+    /* the client may run code of its own for that: a pause that was asked for is for the expression */
+    agent->quiet++;
     commands = install_commands(s, ctx, no_effect);
+    agent->quiet--;
+  }
   if (JS_IsException(commands)) {
     JS_FreeContext(ctx);
     send_error(s, id, NO_COMMANDS);
@@ -2223,7 +2245,9 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   if (repl) flags |= JS_EVAL_FLAG_ASYNC | JS_EVAL_FLAG_REPL;
   if (no_effect) begin_quiet(agent);
   if (repl) JS_SetDebugPrivateNames(agent->rt, true);
+  if (codegen) JS_SetDebugCodegen(agent->rt, true);
   v = JS_Eval(ctx, text, strlen(text), "", flags);
+  if (codegen) JS_SetDebugCodegen(agent->rt, false);
   JS_SetDebugPrivateNames(agent->rt, false);
   if (no_effect) v = end_quiet(agent, ctx, v);
   if (!no_effect && !JS_IsException(v)) run_jobs(agent);
@@ -2351,7 +2375,9 @@ static void runtime_call_function_on(Session *s, int id, const Json *params) {
     send_error(s, id, "Given expression does not evaluate to a function");
     goto done;
   }
+  JS_SetDebugCodegen(agent->rt, true);
   v = JS_Call(ctx, fn, recv, argc, vc(args));
+  JS_SetDebugCodegen(agent->rt, false);
   if (no_effect) v = end_quiet(agent, ctx, v);
   if (!no_effect && !JS_IsException(v)) run_jobs(agent);
   if (s->dead || !context_of(agent, ctx)) {

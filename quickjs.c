@@ -835,8 +835,10 @@ _Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CL
 #if JS_ENABLE_DEBUGGER
 /* An evaluation without side effects goes on: no compiled code runs, and nothing calls a native function past the table of classes. */
 #define JS_QUIET(rt) unlikely((rt)->debug_quiet != NULL)
+#define JS_CODEGEN_ANYWAY(rt) ((rt)->debug_codegen != 0)
 #else
 #define JS_QUIET(rt) false
+#define JS_CODEGEN_ANYWAY(rt) false
 #endif
 
 struct JSRuntime {
@@ -889,6 +891,12 @@ struct JSRuntime {
     int debug_nstarts, debug_starts_size;
     int next_col;                   /* where the next text starts, 1-based; 0: at the start of a line */
     uint32_t next_script, cur_script;   /* the number of the last script, and of the one whose functions are made */
+    uint32_t again_script;          /* the next text is that of this script, which is there already (JS_AddDebugStops); 0: a new one */
+    struct JSSourceText *again_text;
+    struct JSKeptScripts *kept_scripts; /* quickjs-stops.inc; NULL: scripts are not remembered */
+    struct JSStopsLater *stops_later;   /* functions that get other code when they do not run any more; NULL: none */
+    bool stops_busy;
+    uint32_t stops_tries;
     JSDebugScriptFunc *debug_script;
     bool debug_wasm;                /* JS_SetDebugWasm */
     JSDebugInterruptFunc *debug_interrupt_func;
@@ -902,6 +910,9 @@ struct JSRuntime {
     struct JSStackFrame *debug_quiet_frame; /* the frame it was started in */
     struct JSQuietFn *debug_quiet_fns; /* the native functions that it may call */
     int debug_quiet_nfns;           /* 0: nobody has asked yet, -1: there are none */
+    int debug_codegen;              /* JS_SetDebugCodegen */
+    struct JSQuietFn *debug_quiet_own; /* those of the host's modules: JS_SetQuietFunction */
+    int debug_quiet_nown;
     JSDebugQuietFunc *debug_quiet_ask;
     void *debug_quiet_opaque;
     JSDebugMemoryFunc *debug_memory;
@@ -2479,6 +2490,9 @@ typedef struct JSFunctionBytecode {
     uint8_t args_captured : 1;
     uint8_t has_stops : 1; /* parsed for a debugger: compiled code would run over its stops, so it has none */
     uint8_t is_builtin : 1; /* a function of the engine that is written in JavaScript: its text is that of a native one */
+#if JS_ENABLE_DEBUGGER
+    uint8_t quiet : 2;      /* 0, or JS_QUIET_CODE, _CALL or _RECEIVER */
+#endif
     /* Slack tracking: when this function is used as new.target, the inline
        capacity to reserve for its instances, learned at constructor return (see
        js_learn_instance_cap). 0 = not learned yet. In the padding before
@@ -2694,7 +2708,7 @@ typedef struct JSFunctionBytecode {
 typedef struct JSSourceText {
     int ref_count;
     bool sparse; /* copies would take less: js_unshare_source_texts makes them */
-#if QJS_EMBED
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
     bool kept; /* a script has it, whatever its functions need */
 #endif
     size_t len;
@@ -3609,6 +3623,10 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 static JSLazySource *js_lazy_source_dup(JSLazySource *src);
 static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread);
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
+#if JS_ENABLE_DEBUGGER
+/* Says of the functions in `b` what JS_SetQuietFunction said of its code. They can be made as late as at its first call. */
+static void js_quiet_mark_inner(JSFunctionBytecode *b);
+#endif
 #if QJS_REGVM
 static bool js_late_waits(const JSFunctionBytecode *b);
 static JSFunctionBytecode *js_late_program(JSRuntime *rt);
@@ -7640,6 +7658,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_prof_free(rt);
     js_debug_forget_counts(rt);
     js_quiet_free(rt);
+    JS_KeepScripts(rt, false);
 #endif
     js_eval_forget(rt);
     js_free_rt(rt, rt->evals);
@@ -8363,7 +8382,22 @@ void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque
     rt->debug_script_opaque = opaque;
 }
 
-void JS_SetDebugWasm(JSRuntime *rt, bool on) { rt->debug_wasm = on; }
+#if QJS_WASM && !QJS_JIT_TPL
+static void js_wasm_give_stops(JSRuntime *rt);
+#endif
+
+void JS_SetDebugWasm(JSRuntime *rt, bool on)
+{
+    const bool was = rt->debug_wasm;
+
+    rt->debug_wasm = on;
+#if QJS_WASM && !QJS_JIT_TPL
+    if (on != was)
+        js_wasm_give_stops(rt);
+#else
+    (void)was;
+#endif
+}
 
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { rt->next_col = col; }
 
@@ -9081,6 +9115,11 @@ const void *JS_AwaitDebugActivation(JSContext *ctx, int level) { (void)ctx; (voi
 int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info) { (void)ctx; (void)i; (void)info; return -1; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
+void JS_KeepScripts(JSRuntime *rt, bool on) { (void)rt; (void)on; }
+void JS_ListKeptScripts(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque) { (void)ctx; (void)cb; (void)opaque; }
+bool JS_KeepsScripts(JSRuntime *rt) { (void)rt; return false; }
+int JS_AddDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops) { (void)ctx; (void)script; *pstops = NULL; return -1; }
+void JS_DropDebugStops(JSContext *ctx) { (void)ctx; }
 void JS_SetDebugWasm(JSRuntime *rt, bool on) { (void)rt; (void)on; }
 void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *col) { (void)rt; (void)script_id; (void)line; (void)col; }
@@ -9102,9 +9141,12 @@ uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id) { (void)rt; (void)id; re
 JSValue JS_GetDebugThis(JSContext *ctx, int level) { (void)level; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto) { (void)proto; return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed) { (void)rt; (void)allowed; return false; }
+void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind) { (void)ctx; (void)func; (void)kind; }
+void JS_SetDebugCodegen(JSRuntime *rt, bool on) { (void)rt; (void)on; }
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 JSValue JS_ThrowSideEffect(JSContext *ctx) { return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops) { (void)ctx; (void)script; *stops = NULL; return 0; }
+void JS_GetDebugLiveScripts(JSRuntime *rt, void (*cb)(uint32_t script, void *opaque), void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetDebugCoverage(JSContext *ctx, int mode) { (void)ctx; (void)mode; }
 int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **functions, int flags) { (void)ctx; (void)flags; *functions = NULL; return 0; }
 void JS_FreeDebugCoverage(JSContext *ctx, JSDebugCoverage *functions, int n) { (void)ctx; (void)functions; (void)n; }
@@ -9305,6 +9347,9 @@ static void js_context_mark(JSRuntime *rt, JSContext *ctx,
 }
 
 static void js_gv_cell_invalidate(JSRuntime *rt);
+#if JS_ENABLE_DEBUGGER
+static void js_forget_scripts_of(JSContext *ctx);
+#endif
 static void js_release_context(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -9355,6 +9400,9 @@ static void js_release_context(JSContext *ctx)
     }
 #endif
 
+#if JS_ENABLE_DEBUGGER
+    js_forget_scripts_of(ctx);
+#endif
     js_free_modules(ctx, JS_FREE_MODULE_ALL);
 #if QJS_EMBED
     js_embed_context_gone(ctx);
@@ -19795,7 +19843,7 @@ typedef struct JSErrorStackFrame {
     JSAtom filename;     /* JS_ATOM_NULL => "<null>" */
     int line_num;        /* -1 => omit ":line:col"; LINE_UNRESOLVED => from `bc` and `key` when read */
     int col_num;
-    uint8_t kind;        /* 0 = located, 1 = "(missing)", 2 = "(native)" */
+    uint8_t kind;        /* 0 = located, 1 = "(missing)", 2 = "(native)", 3 = of WebAssembly: `filename` is the whole place */
     JSFunctionBytecode *bc; /* counted; the code whose line table resolves `key` */
     uint32_t key;
 } JSErrorStackFrame;
@@ -19884,6 +19932,16 @@ static JSValue js_error_stack_format(JSContext *ctx, JSErrorStackData *esd)
 
         if (JS_IsString(f->func_name))
             name_str = JS_ToCString(ctx, f->func_name);
+        if (f->kind == 3) {
+            const char *place = f->filename != JS_ATOM_NULL ? JS_AtomToCString(ctx, f->filename) : NULL;
+
+            dbuf_printf(&dbuf, name_str ? "    at %s (" : "    at ", name_str);
+            dbuf_putstr(&dbuf, place ? place : "wasm://wasm");
+            dbuf_putstr(&dbuf, name_str ? ")\n" : "\n");
+            JS_FreeCString(ctx, place);
+            JS_FreeCString(ctx, name_str);
+            continue;
+        }
         if (!name_str || name_str[0] == '\0')
             str1 = "<anonymous>";
         else
@@ -19977,15 +20035,19 @@ typedef struct JSRegBtFrame {
     JSFunctionBytecode *program; /* what `rpc` is an offset in, if it is not NULL: the frame's program, which can be older than the function's */
     JSStackFrame *sf;
     bool is_constructor; /* the frame was made by `new` */
+#if QJS_WASM
+    const struct JWModule *wasm; /* a function of WebAssembly, or NULL: it has nothing of the above. Its number in the module, without the */
+    uint32_t wasm_i, wasm_at;    /* imported ones, and the byte its instruction is at, or 0 when that is not known */
+#endif
 #if QJS_EMBED
     JSValueConst receiver; /* `this`, or uninitialized when it is not known */
     JSShape *receiver_shape; /* not NULL: `this` is an object with this shape that compiled code has not made; `receiver` is uninitialized */
 #endif
 } JSRegBtFrame;
 
-/* Fill `bt` innermost-first, returning the count. Defined after JSRegRun. */
+/* Fill `bt` innermost-first, returning the count. Defined after JSRegRun. `wasm`: also with functions of WebAssembly. */
 static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt,
-                                       int max);
+                                       int max, bool wasm);
 
 /* A debugger evaluates in a copy of a frame: the stack has that frame itself too. */
 #if JS_ENABLE_DEBUGGER
@@ -20011,11 +20073,12 @@ static bool js_is_forwarding_call(JSValueConst func)
    light chain saved below it in `rv_light`. Only the innermost frame uses its
    captured `cap_ip`; every outer frame is located by its callee's `ret_ip`,
    its call site. */
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
+static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     int nb = 0;
     JSStackFrame *sf;
 
+    (void)wasm; /* there is none without the register VM */
     for (sf = rt->current_stack_frame; sf != NULL && nb < max;
          sf = sf->prev_frame) {
         JSFunctionBytecode *fb = NULL;
@@ -20026,6 +20089,9 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         if (js_class_has_bytecode(fp->class_id))
             fb = fp->u.func.function_bytecode;
         bt[nb].program = NULL;
+#if QJS_WASM
+        bt[nb].wasm = NULL;
+#endif
         bt[nb].bc = NULL;
         bt[nb].func = sf->cur_func;
         bt[nb].cur_pc = sf->cur_pc;
@@ -20038,10 +20104,27 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 }
 #endif
 
+#if QJS_WASM && !QJS_JIT_TPL
+static bool js_wasm_bt_names(JSContext *ctx, const JSRegBtFrame *f, JSValue *name, JSValue *url);
+static uint32_t js_wasm_bt_number(const JSRegBtFrame *f);
+#endif
+/* Where a function of WebAssembly is, as V8 writes it. `at`: 0: not known */
+static void js_put_wasm_place(JSContext *ctx, DynBuf *d, JSValueConst url, uint32_t number, uint32_t at)
+{
+    const char *str = JS_IsString(url) ? JS_ToCString(ctx, url) : NULL;
+
+    dbuf_printf(d, "%s:wasm-function[%u]", str ? str : "wasm://wasm", number);
+    if (at != 0)
+        dbuf_printf(d, ":0x%x", at);
+    JS_FreeCString(ctx, str);
+}
+
 #if QJS_EMBED
 static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst filter_func, const char *filename, int line_num, int col_num,
                             int backtrace_flags);
 static const char *js_v8_text(const char *fmt, bool *unexpected);
+static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueConst v);
+static JSValue js_regexp_error(JSContext *ctx, JSValueConst pattern, int re_flags, const char *reason);
 static int js_unnamed_kind(const char *fmt);
 static const char *js_brief_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
 static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
@@ -20149,7 +20232,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             max_bt = countof(bt);
         else if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL)
             max_bt++;
-        nb = regvm_fill_backtrace_frames(rt, bt, min_int(max_bt, countof(bt)));
+        nb = regvm_fill_backtrace_frames(rt, bt, min_int(max_bt, countof(bt)), true);
 
         /* Find the frame we want to start from. Note that when a filter is used
            the filter function will be the first, but we also specify we want to
@@ -20169,6 +20252,51 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                 continue;
             }
 
+#if QJS_WASM && !QJS_JIT_TPL
+            if (bt[bi].wasm) {
+                const uint32_t number = js_wasm_bt_number(&bt[bi]), at = bt[bi].wasm_at;
+                JSValue name, url;
+
+                js_wasm_bt_names(ctx, &bt[bi], &name, &url);
+                if (has_prepare) {
+                    csd[i].filename = url;
+                    csd[i].func = js_int32((int)number);
+                    csd[i].func_name = name;
+                    csd[i].native = false;
+                    csd[i].constructor = false;
+                    csd[i].line_num = at != 0 ? 1 : -1;
+                    csd[i].col_num = at != 0 ? (int)at + 1 : -1;
+                } else {
+                    DynBuf text;
+
+                    js_dbuf_init(ctx, &text);
+                    js_put_wasm_place(ctx, &text, url, number, at);
+                    dbuf_putc(&text, 0);
+                    if (lazy) {
+                        JSErrorStackFrame *lzf = &lazy_frames[i];
+
+                        lzf->func_name = js_dup(name);
+                        lzf->filename = dbuf_error(&text) ? JS_ATOM_NULL : JS_NewAtom(ctx, (char *)text.buf);
+                        lzf->kind = 3;
+                        lzf->line_num = lzf->col_num = -1;
+                        lzf->bc = NULL;
+                        lzf->key = 0;
+                    } else if (!dbuf_error(&text)) {
+                        const char *str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
+
+                        dbuf_printf(&dbuf, str ? "    at %s (" : "    at ", str);
+                        dbuf_putstr(&dbuf, (char *)text.buf);
+                        dbuf_putstr(&dbuf, str ? ")\n" : "\n");
+                        JS_FreeCString(ctx, str);
+                    }
+                    dbuf_free(&text);
+                    JS_FreeValue(ctx, name);
+                    JS_FreeValue(ctx, url);
+                }
+                i++;
+                continue;
+            }
+#endif
             b = NULL;
             backtrace_barrier = false;
             if (bt[bi].bc) {
@@ -20709,6 +20837,10 @@ static no_inline __exception int js_debug_interrupted(JSContext *ctx)
     return -1;
 }
 #endif
+#if JS_ENABLE_DEBUGGER
+static void js_stops_retry(JSRuntime *rt);
+#endif
+
 static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -20730,6 +20862,11 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 #if JS_ENABLE_DEBUGGER
     if (unlikely(js_atomic_load_relaxed(&rt->debug_interrupt)) && js_debug_interrupted(ctx))
         return -1;
+    if (unlikely(rt->stops_later != NULL)) {
+        js_stops_retry(rt);
+        /* a loop whose turns have as many polls as go evenly into the usual number would always be found at the same place */
+        ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT - rt->stops_tries++ % 61;
+    }
     if (unlikely(rt->prof_cpu)) {
         js_prof_poll(ctx, false);
         ctx->interrupt_counter = JS_PROF_POLL;
@@ -32571,6 +32708,7 @@ static JSValue js_throw_type_error(JSContext *ctx, JSValueConst this_val,
 /* filename, line and column live in the deferred region, so reading them off a
    function that has not run yet has to pull the body in. These are debug
    accessors -- correctness matters, speed does not. */
+#if !QJS_EMBED
 static JSValue js_function_proto_fileName(JSContext *ctx,
                                           JSValueConst this_val)
 {
@@ -32597,6 +32735,7 @@ static JSValue js_function_proto_int32(JSContext *ctx,
     }
     return JS_UNDEFINED;
 }
+#endif
 
 static int js_arguments_define_own_property(JSContext *ctx,
                                             JSValueConst this_obj,
@@ -35757,7 +35896,7 @@ static bool needs_backtrace(JSValue exc)
 #if QJS_REGVM
 static bool js_quiet_op(JSContext *ctx, struct JSRegRun *f, const uint8_t *ip, const JSValue *regs);
 #else
-static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b);
+static bool js_quiet_code(JSContext *ctx, const JSFunctionBytecode *b, JSValueConst self, bool construct);
 #endif
 #endif
 
@@ -39915,6 +40054,9 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             if (r->ifunc != NULL) {
                 tmp[n].bc = NULL;
                 tmp[n].program = NULL;
+#if QJS_WASM
+                tmp[n].wasm = NULL;
+#endif
                 tmp[n].is_constructor = false;
                 tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->ifunc);
                 tmp[n].cur_pc = NULL;
@@ -39930,6 +40072,9 @@ static int regvm_merge_fl_records(JSRuntime *rt, JSRegBtFrame *bt, uintptr_t *an
             }
             tmp[n].bc = NULL;
             tmp[n].program = NULL;
+#if QJS_WASM
+            tmp[n].wasm = NULL;
+#endif
             tmp[n].is_constructor = false;
             tmp[n].func = JS_MKPTR(JS_TAG_OBJECT, r->func);
             tmp[n].cur_pc = NULL;
@@ -39963,7 +40108,12 @@ static bool js_jit_is_return(const uint8_t *ip);
 static int js_jit_bt_frames(JSRuntime *rt, struct JSJitAct *act, JSRegBtFrame *bt, uintptr_t *anc, int nb, int max);
 static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb);
 #endif
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
+#if QJS_WASM && !QJS_JIT_TPL
+static const struct JWOut *js_wasm_bt_outs(JSRuntime *rt);
+static int js_wasm_bt_frames(JSRuntime *rt, const struct JWOut **po, const JSStackFrame *sf, JSRegBtFrame *bt, int nb, int max);
+static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
+#endif
+static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     JSRegDebugIter it;
     JSRegDebugFrame fr;
@@ -39974,6 +40124,11 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 
 #if QJS_JIT
     struct JSJitAct *act = rt->jit_act;
+#endif
+#if QJS_WASM && !QJS_JIT_TPL
+    const struct JWOut *out = wasm ? js_wasm_bt_outs(rt) : NULL;
+#else
+    (void)wasm;
 #endif
 
     regvm_debug_iter_init(rt, &it);
@@ -39987,11 +40142,30 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         if (nb >= max)
             break;
 #endif
+#if QJS_WASM && !QJS_JIT_TPL
+        if (wasm && fr.light == NULL) {
+            const int from = nb;
+
+            nb = js_wasm_bt_frames(rt, &out, fr.sf, bt, nb, min_int(max, countof(anc)));
+            for (int i = from; i < nb; i++) {
+                anc[i] = 0;
+                run[i] = NULL;
+            }
+            if (nb >= max)
+                break;
+            /* the function object has no frame beside that of the function */
+            if (js_wasm_is_func(rt, JS_VALUE_GET_OBJ(fr.sf->cur_func)))
+                continue;
+        }
+#endif
 #if QJS_JIT
         if (fr.callee_ret != NULL && js_jit_is_return(fr.callee_ret))
             continue;                   /* `return f()`: its frame is only there because compiled code made the call */
 #endif
         bt[nb].program = NULL;
+#if QJS_WASM
+        bt[nb].wasm = NULL;
+#endif
         if (fr.light != NULL) {
             JSRegRun *lf = fr.light;
 
@@ -55840,7 +56014,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     }
 
 #if JS_ENABLE_DEBUGGER && !QJS_REGVM
-    if (JS_QUIET(rt) && !js_quiet_code(caller_ctx, b))
+    if (JS_QUIET(rt) && !js_quiet_code(caller_ctx, b, this_obj, (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0))
         return JS_EXCEPTION;
 #endif
     /* Under DRC the caller's argv may be borrowed registers. A var_ref onto a
@@ -59458,6 +59632,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
 
         if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL && !JS_JIT_BUSY(rt))
             js_drc_safepoint(rt);
+        js_end_job(rt);
         return res;
     }
 #endif
@@ -62139,6 +62314,7 @@ typedef struct JSFunctionDef {
     const JSFunctionBytecode *debug_caller; /* of a direct eval: the function that it is in, and the scope there */
     int debug_caller_scope;
     JSAtom debug_name; /* of a function without a name in its code: what the closure is called, or where it is put */
+    bool debug_passed; /* it is an argument or called at once: what it stands in gives it no name */
 #endif
     int scope_size;     /* allocated size of fd->scopes array */
     int scope_count;    /* number of entries used in the fd->scopes array */
@@ -62340,6 +62516,7 @@ typedef struct JSParseState {
     int last_col_num;   /* column number of last token */
 #if JS_ENABLE_DEBUGGER
     int last_end_line, last_end_col; /* where it ends */
+    bool keep_ends;     /* somebody debugs: the two are kept */
     int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
     bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
     bool pattern_stops; /* the pattern that is parsed next is a declaration of its own: its value is a place to stop */
@@ -62353,6 +62530,7 @@ typedef struct JSParseState {
     const uint8_t *last_ptr;
 #if QJS_EMBED
     const uint8_t *await_end; /* behind the last `await` that was taken for a variable, as last_ptr gives it */
+    int await_line, await_col;      /* and its place */
 #endif
     const uint8_t *buf_start;
     const uint8_t *buf_ptr;
@@ -62885,6 +63063,13 @@ static int js_parse_unexpected(JSParseState *s)
     char buf[ATOM_GET_STR_BUF_SIZE];
 
 #if QJS_EMBED
+#if JS_ENABLE_DEBUGGER
+    if (s->await_end != NULL && s->await_end == s->last_ptr && s->ctx->rt->debug_eval_frame != NULL) {
+        s->token.line_num = s->await_line;
+        s->token.col_num = s->await_col;
+        return js_parse_error(s, "await can not be used when evaluating code while paused in the debugger");
+    }
+#endif
     if (s->await_end != NULL && s->await_end == s->last_ptr)
         return js_parse_error(s, "await is only valid in async functions and the top level bodies of modules");
     if (s->token.val == TOK_ENUM || (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved && s->token.u.ident.atom == JS_ATOM_enum))
@@ -63532,8 +63717,10 @@ static __exception int next_token(JSParseState *s)
     free_token(s, &s->token);
 
 #if JS_ENABLE_DEBUGGER
-    s->last_end_line = s->line_num;
-    s->last_end_col = (int)(s->buf_ptr - s->eol);
+    if (unlikely(s->keep_ends)) {
+        s->last_end_line = s->line_num;
+        s->last_end_col = (int)(s->buf_ptr - s->eol);
+    }
 #endif
     p = s->last_ptr = s->buf_ptr;
     s->got_lf = false;
@@ -64058,21 +64245,105 @@ static __exception int next_token(JSParseState *s)
 
 #endif // QJS_DISABLE_PARSER
 
+/* The form for programs that expect V8 has its texts and places. */
+#if QJS_EMBED
+#define JSON_TEXT(ours, theirs) theirs
+#else
+#define JSON_TEXT(ours, theirs) ours
+#endif
+
+/* The place is counted as the program does: in units of the string. */
 static int json_parse_error(JSParseState *s, const uint8_t *curp, const char *msg)
 {
-    const uint8_t *p, *line_start;
-    int position = curp - s->buf_start;
-    int line = 1;
-    for (line_start = p = s->buf_start; p < curp; p++) {
-        /* column count does not account for TABs nor wide characters */
-        if (*p == '\r' || *p == '\n') {
-            p += 1 + (p[0] == '\r' && p[1] == '\n');
+    const uint8_t *p;
+    int position = 0, line = 1, line_start = 0;
+
+    for (p = s->buf_start; p < curp; p++) {
+        if (!s->json_latin1 && *p >= 0x80 && *p < 0xc0)
+            continue;               /* not the first byte of a character */
+        position += !s->json_latin1 && *p >= 0xf0 ? 2 : 1;
+        if (*p == '\n' || (*p == '\r' && !(p + 1 < curp && p[1] == '\n'))) {
             line++;
-            line_start = p;
+            line_start = position;
         }
     }
-    return js_parse_error(s, "%s in JSON at position %d (line %d column %d)",
-                          msg, position, line, (int)(p - line_start) + 1);
+    return js_parse_error(s, "%s%s at position %d (line %d column %d)",
+                          msg, strstr(msg, "after JSON") ? "" : " in JSON", position, line, position - line_start + 1);
+}
+
+/* What stands at `p` cannot start a value, or is no word of JSON. */
+static int json_parse_unexpected(JSParseState *s, const uint8_t *p, int depth)
+{
+#if QJS_EMBED
+    static const char *const words[] = { "true", "false", "null" }, *const special[] = { "undefined", "NaN", "Infinity", "[object Object]" };
+    enum { AROUND = 10 };           /* so many characters before the place, and from it on, are shown of a long text */
+    const uint8_t *start, *end, *q, *from = s->buf_start, *to = s->buf_end;
+    const size_t len = s->buf_end - s->buf_start;
+    char ch[8], part[2 * AROUND * 4 + 1], *o = part;
+    int i, before = 0, after = 0, total = 0;
+
+    for (i = 0; i < countof(special); i++)
+        if (len == strlen(special[i]) && memcmp(s->buf_start, special[i], len) == 0)
+            return js_parse_error(s, "\"%s\" is not valid JSON", special[i]);
+    for (i = 0; i < countof(words); i++) {
+        if (p < s->buf_end && *p == (uint8_t)words[i][0]) {
+            const char *w = words[i];
+
+            while (*w != '\0' && p < s->buf_end && *p == (uint8_t)*w)
+                w++, p++;
+            if (*w == '\0' && p < s->buf_end && depth == 0)
+                return json_parse_error(s, p, "Unexpected non-whitespace character after JSON");
+            break;
+        }
+    }
+    if (p >= s->buf_end)
+        return js_parse_error(s, "Unexpected end of JSON input");
+#define JSON_FIRST(c) (s->json_latin1 || (c) < 0x80 || (c) >= 0xc0)
+    for (q = s->buf_start; q < s->buf_end && total <= 2 * AROUND; q++)
+        total += JSON_FIRST(*q);
+    start = end = p;
+    while (start > from && before < AROUND) {
+        start--;
+        before += JSON_FIRST(*start);
+    }
+    while (end < to && (after < AROUND || !JSON_FIRST(*end))) {
+        after += JSON_FIRST(*end);
+        end++;
+    }
+    if (total <= 2 * AROUND)
+        start = from, end = to;
+    for (i = 0, q = start; q < end; q++) {
+        char one[2];
+        int n = 1;
+
+        if (s->json_latin1 && *q >= 0x80) {
+            one[0] = 0xc0 | *q >> 6;
+            one[1] = 0x80 | (*q & 0x3f);
+            n = 2;
+        } else {
+            one[0] = *q;
+        }
+        if (o + n < part + sizeof(part)) {
+            memcpy(o, one, n);
+            o += n;
+        }
+        if (q >= p && i + n < (int)sizeof(ch) && (q == p || !JSON_FIRST(*q)) && (q == p || i > 0)) {
+            memcpy(ch + i, one, n);
+            i += n;
+        } else if (q > p && i > 0) {
+            ch[i] = '\0';
+            i = -(int)sizeof(ch);    /* it is complete */
+        }
+    }
+    if (i > 0)
+        ch[i] = '\0';
+    *o = '\0';
+#undef JSON_FIRST
+    return js_parse_error(s, "Unexpected token '%s', %s\"%s\"%s is not valid JSON", ch, start > from ? "..." : "", part, end < to ? "..." : "");
+#else
+    (void)depth;
+    return js_parse_error(s, "unexpected token: '%.*s'", (int)(s->buf_ptr - p), p);
+#endif
 }
 
 /* The first byte in [q, end) that ends a run a JSON string copies as it is: a quote, a backslash, a control character, or (unless
@@ -64197,7 +64468,11 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     return 0;
 
  end_of_input:
+#if QJS_EMBED
+    json_parse_error(s, s->buf_end, "Unterminated string");
+#else
     js_parse_error(s, "Unexpected end of JSON input");
+#endif
  fail:
     string_buffer_free(b);
     return -1;
@@ -64351,7 +64626,7 @@ static int json_parse_number(JSParseState *s, const uint8_t **pp)
         return js_parse_error(s, "Unexpected token '%c'", *p_start);
 
     if (p[0] == '0' && is_digit(p[1]))
-        return json_parse_error(s, p, "Unexpected number");
+        return json_parse_error(s, p + JSON_TEXT(0, 1), "Unexpected number");
 
     while (is_digit(*p)) {
         if (w != 0 || *p != '0') {
@@ -64671,13 +64946,13 @@ static __exception int json_next_token(JSParseState *s)
         break;
     case '-':
         if (!is_digit(p[1])) {
-            json_parse_error(s, p, "No number after minus sign");
+            json_parse_error(s, p + JSON_TEXT(0, 1), "No number after minus sign");
             goto fail;
         }
         goto parse_number;
     case '0':
         if (is_digit(p[1])) {
-            json_parse_error(s, p, "Unexpected number");
+            json_parse_error(s, p + JSON_TEXT(0, 1), "Unexpected number");
             goto fail;
         }
         goto parse_number;
@@ -64692,6 +64967,10 @@ static __exception int json_next_token(JSParseState *s)
     default:
         if (c >= 0x80) {
             c = utf8_decode(p, &p_next);
+#if QJS_EMBED
+            json_parse_unexpected(s, p, 1);
+            goto fail;
+#endif
             if (p_next == p + 1) {
                 js_parse_error(s, "Unexpected token '\\x%02x' in JSON", *p);
             } else {
@@ -65400,12 +65679,14 @@ static int cpool_add(JSParseState *s, JSValue val)
 static __exception int emit_push_const(JSParseState *s, JSValue val,
                                        bool as_atom);
 
-/* On the stack are the object that a private method belongs to and the method. A debugger is told of it. */
+enum { INSP_PRIVATE_FIELD = 3 };   /* the other kinds are those of JS_GetDebugPrivates() */
+/* On the stack are the object that a private method belongs to and the method; or, for kind INSP_PRIVATE_FIELD, the one that the methods would
+   belong to and the symbol of a field. A debugger is told of it, and where the class is. */
 static __exception int emit_debug_private(JSParseState *s, JSAtom name, int kind)
 {
 #if JS_ENABLE_DEBUGGER
     if (unlikely(s->ctx->debug_trace)) {
-        JSValue f = JS_NewCFunction(s->ctx, js_debug_private_method, "", 4);
+        JSValue f = JS_NewCFunction(s->ctx, js_debug_private_method, "", 6);
         int r;
 
         if (JS_IsException(f))
@@ -65420,8 +65701,12 @@ static __exception int emit_debug_private(JSParseState *s, JSAtom name, int kind
         emit_atom(s, name);
         emit_op(s, OP_push_i32);
         emit_u32(s, kind);
+        emit_op(s, OP_push_i32);
+        emit_u32(s, s->cur_func->scopes[s->cur_func->scope_level].line);
+        emit_op(s, OP_push_i32);
+        emit_u32(s, s->cur_func->scopes[s->cur_func->scope_level].col);
         emit_op(s, OP_call);
-        emit_u16(s, 4);
+        emit_u16(s, 6);
         emit_op(s, OP_drop);
     }
 #endif
@@ -67703,6 +67988,9 @@ static bool js_parse_is_pattern(JSParseState *s, int *pbits)
 }
 
 #if JS_ENABLE_DEBUGGER
+/* The value that is parsed next starts here: for js_debug_name_since. */
+#define JS_VALUE_FROM(s) const uint8_t *const value_from = (s)->token.ptr
+
 /* The function that was parsed last is called `name`, after "get " or "set " for an accessor. Coverage and profiles have only its code to ask. */
 static void js_debug_name(JSParseState *s, int func_type, JSAtom name)
 {
@@ -67729,15 +68017,37 @@ static void js_debug_name(JSParseState *s, int func_type, JSAtom name)
     f->debug_name = JS_NewAtom(s->ctx, buf);
 }
 
-/* A function without a name is assigned to what the source says from `p` to `end`, such as a.b.c: the debugger calls it that, as V8 does. */
-static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t *end)
+/* The functions without a name that were parsed since `from`, except for those that are arguments or called at once, are called `name`, as in
+   a = b || function() {}. JS_ATOM_NULL: they stay without one. */
+static void js_debug_name_since(JSParseState *s, const uint8_t *from, JSAtom name)
+{
+    struct list_head *el;
+
+    if (likely(s->ctx->debug_trace == NULL))
+        return;
+    list_for_each_prev(el, &s->cur_func->child_list) {
+        JSFunctionDef *f = list_entry(el, JSFunctionDef, link);
+
+        if (f->source == NULL || (const uint8_t *)f->source < from)
+            break;
+        if (name == JS_ATOM_NULL)
+            f->debug_passed = true;
+        else if (!f->debug_passed && f->func_name == JS_ATOM_NULL && f->debug_name == JS_ATOM_NULL &&
+                 (f->func_type == JS_PARSE_FUNC_EXPR || f->func_type == JS_PARSE_FUNC_ARROW))
+            f->debug_name = JS_DupAtom(s->ctx, name);
+    }
+}
+
+/* The functions without a name since `from` are assigned to what the source says from `p` to `end`, such as a.b.c: the debugger calls them that,
+   as V8 does. */
+static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t *end, const uint8_t *since)
 {
     const JSFunctionDef *fd = s->cur_func;
     char buf[256];
     size_t n = 0;
     JSAtom name;
 
-    if (likely(s->ctx->debug_trace == NULL) || get_prev_opcode(s->cur_func) != OP_set_name)
+    if (likely(s->ctx->debug_trace == NULL) || list_empty(&s->cur_func->child_list))
         return;
     /* a function that looks like a constructor is a part of the names in it */
     if (fd->func_name != JS_ATOM_NULL) {
@@ -67774,11 +68084,13 @@ static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t
     if (n == 0)
         return;
     name = JS_NewAtomLen(s->ctx, buf, n);
-    js_debug_name(s, JS_PARSE_FUNC_EXPR, name);
+    js_debug_name_since(s, since, name);
     JS_FreeAtom(s->ctx, name);
 }
 #else
 #define js_debug_name(s, func_type, name) ((void)0)
+#define js_debug_name_since(s, from, name) ((void)0)
+#define JS_VALUE_FROM(s) ((void)0)
 #endif
 
 static void set_object_name(JSParseState *s, JSAtom name)
@@ -68035,6 +68347,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
         } else {
             if (js_parse_expect(s, ':'))
                 goto fail;
+            JS_VALUE_FROM(s);
             if (js_parse_assign_expr(s))
                 goto fail;
             if (name == JS_ATOM_NULL) {
@@ -68054,6 +68367,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 if (objlit_add(s, lit_idx, name) < 0)
                     goto fail;
                 set_object_name(s, name);
+                js_debug_name_since(s, value_from, name);
                 emit_op(s, OP_define_field);
                 objlit_def(s, lit_idx);
                 emit_atom(s, name);
@@ -68580,6 +68894,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                     goto fail;
                 emit_op(s, OP_private_symbol);
                 emit_atom(s, name);
+                if (emit_debug_private(s, name, INSP_PRIVATE_FIELD))
+                    goto fail;
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, name);
                 emit_scope(s, s->cur_func->scope_level);
@@ -68633,8 +68949,11 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (next_token(s))
                     goto fail;
                 const int stop = JS_STOP_HERE(s);
+                JS_VALUE_FROM(s);
                 if (js_parse_assign_expr(s))
                     goto fail;
+                if (name != JS_ATOM_NULL)
+                    js_debug_name_since(s, value_from, name);
                 JS_STOP_AT_EXPR(s, stop);
             } else {
                 emit_op(s, OP_undefined);
@@ -70400,8 +70719,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     return -1;
                 }
 #if QJS_EMBED
-                if (name == JS_ATOM_await)
+                if (name == JS_ATOM_await) {
                     s->await_end = s->last_ptr;
+                    s->await_line = s->last_line_num;
+                    s->await_col = s->last_col_num;
+                }
 #endif
             do_get_var:
                 if (name != JS_ATOM_undefined || !JS_DEBUG_TEXT(s))
@@ -70612,6 +70934,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (call_type == FUNC_CALL_NORMAL) {
             parse_func_call2:
                 emit_source_loc(s);
+#if JS_ENABLE_DEBUGGER
+                if (get_prev_opcode(fd) == OP_set_name && !list_empty(&fd->child_list))
+                    list_entry(fd->child_list.prev, JSFunctionDef, link)->debug_passed = true;
+#endif
                 switch(opcode = get_prev_opcode(fd)) {
                 case OP_get_field:
                     /* keep the object on the stack */
@@ -70739,6 +71065,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             }
 
             /* parse arguments */
+            JS_VALUE_FROM(s);
             arg_count = 0;
             while (s->token.val != ')') {
                 if (arg_count >= 65535) {
@@ -70786,6 +71113,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 }
                 if (next_token(s))
                     return -1;
+                js_debug_name_since(s, value_from, JS_ATOM_NULL);
                 /* drop the index */
                 emit_op(s, OP_drop);
 
@@ -70837,6 +71165,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             } else {
                 if (next_token(s))
                     return -1;
+                js_debug_name_since(s, value_from, JS_ATOM_NULL);
             emit_func_call:
 #if JS_ENABLE_DEBUGGER
                 chain_call(s, &chain, at_line, at_col, arg_count);
@@ -71728,6 +72057,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, (op != '='), op) < 0)
             return -1;
 
+        JS_VALUE_FROM(s);
         if (js_parse_assign_expr2(s, parse_flags)) {
             JS_FreeAtom(s->ctx, name);
             return -1;
@@ -71736,10 +72066,11 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         if (op == '=') {
             if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) && name == name0) {
                 set_object_name(s, name);
+                js_debug_name_since(s, value_from, name);
             }
 #if JS_ENABLE_DEBUGGER
             else if (opcode == OP_get_field) {
-                js_debug_infer_name(s, debug_from, debug_to);
+                js_debug_infer_name(s, debug_from, debug_to, value_from);
             }
 #endif
         } else {
@@ -72260,11 +72591,13 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     if (get_lvalue(s, &opcode, &scope, &name1, &label, NULL, false, '=') < 0)
                         goto var_error;
                     JS_STOP_HERE(s);
+                    JS_VALUE_FROM(s);
                     if (js_parse_assign_expr2(s, parse_flags)) {
                         JS_FreeAtom(ctx, name1);
                         goto var_error;
                     }
                     set_object_name(s, name);
+                    js_debug_name_since(s, value_from, name);
                     put_lvalue(s, opcode, scope, name1, label,
                                PUT_LVALUE_NOKEEP, false);
                 } else {
@@ -72297,9 +72630,11 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     const int init_line = s->token.line_num, init_col = s->token.col_num;
 #endif
                     JS_STOP_HERE(s);
+                    JS_VALUE_FROM(s);
                     if (js_parse_assign_expr2(s, parse_flags))
                         goto var_error;
                     set_object_name(s, name);
+                    js_debug_name_since(s, value_from, name);
 
                     if (tok == TOK_USING) {
                         /* the check of the value, and what the end of the block calls if nothing with a place comes in between */
@@ -73903,7 +74238,13 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                      fd->eval_type == JS_EVAL_TYPE_DIRECT ||
                      fd->eval_type == JS_EVAL_TYPE_INDIRECT) &&
                     fd->scope_level == fd->body_scope) {
+#if QJS_EMBED
+                    /* `using` is a name there */
+                    if (next_token(s) == 0)
+                        js_parse_unexpected(s);
+#else
                     js_parse_error(s, "using declaration is not allowed at the top level of a script");
+#endif
                     goto fail;
                 }
                 emit_source_loc(s);
@@ -101004,12 +101345,20 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
 {
     JSRuntime *rt = ctx->rt;
     const bool owned = rt->owned_source && (const uint8_t *)rt->owned_source == s->buf_start;
+    const char *start = (const char *)s->fn_start;
     size_t len = s->fn_end - s->fn_start;
-    JSSourceText *t;
+    JSSourceText *t = NULL;
+    bool whole = false; /* a debugger can ask for all of it */
 
 #if QJS_EMBED
     fd->script_start = (const char *)s->buf_start;
     t = rt->embed.text;
+#endif
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->again_text != NULL))
+        t = rt->again_text;
+    whole = rt->kept_scripts != NULL;
+#endif
     if (t && (const uint8_t *)t->buf == s->buf_start) {
         if (s->fn_total != 0) {
             t->ref_count++;
@@ -101018,9 +101367,12 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
         }
         return 0;
     }
-#endif
-    if (owned ? s->fn_total == 0 : s->fn_total <= len)
+    if (unlikely(whole)) {
+        start = (const char *)s->buf_start;
+        len = s->buf_end - s->buf_start;
+    } else if (owned ? s->fn_total == 0 : s->fn_total <= len) {
         return 0;
+    }
     t = js_malloc(ctx, sizeof(*t) + (owned ? 0 : len + 1));
     if (!t)
         return -1;
@@ -101037,9 +101389,9 @@ static __exception int js_new_source_text(JSContext *ctx, JSParseState *s, JSFun
         return 0;
     }
     t->len = len;
-    t->buf = memcpy(t + 1, s->fn_start, len);
+    t->buf = memcpy(t + 1, start, len);
     ((char *)(t + 1))[len] = '\0';
-    fd->source_start = (const char *)s->fn_start;
+    fd->source_start = start;
     return 0;
 }
 
@@ -101392,7 +101744,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if JS_ENABLE_DEBUGGER
     if (unlikely(JS_DEBUG_STOPS(ctx)) && !fd->names_resolved &&
-        (js_debug_resolve_names(ctx, fd) || js_debug_add_outer(ctx, fd)))
+        (js_debug_resolve_names(ctx, fd) || (ctx->rt->again_text == NULL && js_debug_add_outer(ctx, fd))))
         goto fail;
     if (likely(!fd->names_resolved)) {
 #endif
@@ -101820,7 +102172,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 
         t->used -= b->source_len;
         if (t->used < t->len / 2
-#if QJS_EMBED
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
             && !t->kept
 #endif
             )
@@ -103170,6 +103522,9 @@ static void js_parse_init(JSContext *ctx, JSParseState *s,
     s->buf_end = s->buf_ptr + input_len;
     s->line_start = s->buf_ptr;
     s->mark = s->buf_ptr + min_int(1, input_len);
+#if JS_ENABLE_DEBUGGER
+    s->keep_ends = ctx->debug_trace != NULL;
+#endif
 #if QJS_EMBED
     s->eol = s->buf_ptr - 1; /* columns count from 1 in the first line too */
 #elif JS_ENABLE_DEBUGGER
@@ -103467,6 +103822,10 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
         memcpy(block, fd->cpool, vardefs);
     b->cpool = (JSValue *)block;
     b->cpool_count = fd->cpool_count;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(b->quiet))
+        js_quiet_mark_inner(b);
+#endif
     b->vardefs = (JSVarDef *)(block + vardefs);
     if (fd->arg_count)
         memcpy(b->vardefs, fd->args, fd->arg_count * sizeof(b->vardefs[0]));
@@ -103584,6 +103943,10 @@ static __exception int js_debug_may_declare(JSContext *ctx, JSFunctionDef *fd, c
 }
 #endif
 
+#if JS_ENABLE_DEBUGGER
+static void js_keep_script(JSRuntime *rt, uint32_t id, JSContext *ctx, JSSourceText *text, const char *name, int line, int col, int flags, int body);
+#endif
+
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                                  const char *input, size_t input_len,
                                  const char *filename, int line, int flags, int scope_idx)
@@ -103621,16 +103984,21 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSRuntime *const rt = ctx->rt;
     const uint32_t cur = rt->cur_script;
     const int start_col = rt->next_col > 0 ? rt->next_col - 1 : 0;
-    JSDebugScript info = { ++rt->next_script, ctx, input, input_len, filename, false, line, start_col + 1,
+    const uint32_t again = rt->again_script;
+    JSDebugScript info = { again != 0 ? again : ++rt->next_script, ctx, input, input_len, filename, false, line, start_col + 1,
                            (flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE, (flags & JS_EVAL_TYPE_MASK) >= JS_EVAL_TYPE_DIRECT, false, filename };
     char *own_name = NULL;
 
+    info.older = ctx->debug_trace == NULL;
+
     rt->next_col = 0;
+    rt->again_script = 0;
     if (unlikely(rt->debug_script != NULL)) {
         own_name = js_debug_source_name(input, input_len);
         if (own_name != NULL) {
             info.filename = filename = own_name;
             info.named_by_source = true;
+            if (again == 0)
 #if QJS_EMBED
             js_debug_note_start(rt, info.id, line, start_col + column + 1);
 #else
@@ -103859,6 +104227,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     }
     source_text = fd->source_text;
 #if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->kept_scripts != NULL) && source_text != NULL)
+        source_text->ref_count++; /* until the script is remembered */
     rt->cur_script = info.id;
     if (unlikely(ctx->debug_trace != NULL))
         js_debug_begin_text(rt, input, input_len);
@@ -103877,6 +104247,18 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     js_free_source_text(ctx->rt, source_text); /* the functions have it */
 #if JS_ENABLE_DEBUGGER
     rt->cur_script = cur;
+    if (unlikely(rt->kept_scripts != NULL)) {
+        JSSourceText *text = source_text;
+
+#if QJS_EMBED
+        if (text == NULL && rt->embed.text != NULL && rt->embed.text->buf == input)
+            text = rt->embed.text; /* it has no functions */
+#endif
+        if (again == 0 && text != NULL && !JS_IsException(fun_obj) && info.id < JS_DEBUG_OWN_SCRIPTS)
+            js_keep_script(rt, info.id, ctx, text, info.given_name, line, info.col, flags | (is_strict_mode && m == NULL ? JS_EVAL_FLAG_STRICT : 0),
+                           scope_idx);
+        js_free_source_text(rt, source_text);
+    }
 #endif
 #if QJS_REGVM
     js_skim_free(ctx, skim);
@@ -103899,12 +104281,15 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             m->resolve_tried = true;
         } else
 #endif
+#if JS_ENABLE_DEBUGGER
+        if (likely(again == 0))
+#endif
         if (js_resolve_module(ctx, m) < 0)
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
 #if JS_ENABLE_DEBUGGER
-    if (unlikely(rt->debug_script != NULL))
+    if (unlikely(rt->debug_script != NULL) && again == 0)
         rt->debug_script(&info, rt->debug_script_opaque);
     insp_free(own_name);
     own_name = NULL;
@@ -103928,7 +104313,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
  fail1:
 #if JS_ENABLE_DEBUGGER
     rt->cur_script = cur;
-    if (unlikely(rt->debug_script != NULL)) {
+    if (unlikely(rt->debug_script != NULL) && again == 0) {
         JSValue exc = JS_GetException(ctx);
 
         info.failed = true;
@@ -104129,7 +104514,7 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 #if QJS_EMBED
     JSValue replaced = JS_UNDEFINED;
 
-    if (ctx->rt->embed.codegen_hook) {
+    if (ctx->rt->embed.codegen_hook && !JS_CODEGEN_ANYWAY(ctx->rt)) {
         int r = js_embed_codegen(ctx, val, &replaced);
 
         if (r <= 0)
@@ -109350,6 +109735,8 @@ static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b)
     rt->cur_script = b->script_id;
     ret = js_materialize_function_body1(ctx, b);
     rt->cur_script = cur;
+    if (unlikely(b->quiet) && ret == 0)
+        js_quiet_mark_inner(b);
     return ret;
 #else
     return js_materialize_function_body1(ctx, b);
@@ -109509,19 +109896,24 @@ static JSValue js_read_object1(JSContext *ctx, const uint8_t *buf, size_t buf_le
     return obj;
 }
 
+#if JS_ENABLE_DEBUGGER
+static void js_keep_read_script(JSContext *ctx, uint32_t id, JSValueConst v);
+#endif
+
 static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags, JSSABTab *psab_tab,
                               JSFreeBytecodeFunc *free_buf, void *free_buf_opaque)
 {
 #if JS_ENABLE_DEBUGGER
     /* the functions of a file have a number of their own, like those of a script */
     JSRuntime *rt = ctx->rt;
-    const uint32_t cur = rt->cur_script;
+    const uint32_t cur = rt->cur_script, id = flags & JS_READ_OBJ_BYTECODE ? ++rt->next_script : cur;
     JSValue v;
 
-    if (flags & JS_READ_OBJ_BYTECODE)
-        rt->cur_script = ++rt->next_script;
+    rt->cur_script = id;
     v = js_read_object1(ctx, buf, buf_len, flags, psab_tab, free_buf, free_buf_opaque);
     rt->cur_script = cur;
+    if (unlikely(rt->kept_scripts != NULL) && (flags & JS_READ_OBJ_BYTECODE) && !JS_IsException(v))
+        js_keep_read_script(ctx, id, v);
     return v;
 #else
     return js_read_object1(ctx, buf, buf_len, flags, psab_tab, free_buf, free_buf_opaque);
@@ -112481,11 +112873,13 @@ static const JSCFunctionListEntry js_function_proto_funcs[] = {
     JS_CFUNC_DEF("bind", 1, js_function_bind ),
     JS_CFUNC_DEF("toString", 0, js_function_toString ),
     JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance ),
+#if !QJS_EMBED                      /* V8 has none of these */
     JS_CGETSET_DEF("fileName", js_function_proto_fileName, NULL ),
     JS_CGETSET_MAGIC_DEF("lineNumber", js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, line_num)),
     JS_CGETSET_MAGIC_DEF("columnNumber", js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, col_num)),
+#endif
 };
 
 /* Error class */
@@ -119600,7 +119994,7 @@ static JSValue js_string_match_body(JSContext *ctx, JSValueConst this_val,
         return JS_ThrowTypeError(ctx, "cannot convert to object");
 
     if (JS_IsObject(regexp)) {
-        if (atom == JS_ATOM_Symbol_match && JS_IsString(O) && js_regexp_fast(ctx, regexp)) {
+        if (atom == JS_ATOM_Symbol_match && JS_IsString(O) && js_regexp_fast(ctx, regexp) && !JS_QUIET(ctx->rt)) {
             /* the regexp's Symbol.match is the builtin one and nothing it reads can run user code */
             S = JS_ToString(ctx, O);
             if (JS_IsException(S))
@@ -119811,7 +120205,7 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
                 return JS_EXCEPTION;
         }
         if (JS_VALUE_GET_TAG(O) == JS_TAG_STRING && JS_VALUE_GET_TAG(replaceValue) == JS_TAG_STRING && !re_st_on &&
-            js_regexp_fast(ctx, searchValue)) {
+            js_regexp_fast(ctx, searchValue) && !JS_QUIET(ctx->rt)) {
             /* the builtin it would find, with nothing left to convert */
             str = js_regexp_replace_fast(ctx, JS_VALUE_GET_OBJ(searchValue), O, replaceValue, false);
             if (!JS_IsUninitialized(str))
@@ -121683,8 +122077,13 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
             }
             if ((re_flags & mask) != 0) {
             bad_flags:
+#if QJS_EMBED
+                JS_ThrowSyntaxError(ctx, "Invalid flags supplied to RegExp constructor '%s'", str);
+#else
+                JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+#endif
                 JS_FreeCString(ctx, str);
-                return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+                return JS_EXCEPTION;
             }
             re_flags |= mask;
         }
@@ -121693,7 +122092,17 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
 
     if (re_flags & LRE_FLAG_UNICODE)
         if (re_flags & LRE_FLAG_UNICODE_SETS)
+#if QJS_EMBED
+        {
+            str = JS_ToCString(ctx, flags);
+            if (str)
+                JS_ThrowSyntaxError(ctx, "Invalid flags supplied to RegExp constructor '%s'", str);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
+#else
             return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+#endif
 
     /* The v flag implies full Unicode, like u, so the pattern must be
        UTF-8 (not CESU-8) for both. */
@@ -121714,8 +122123,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     if (!re_bytecode_buf) {
         if (re_bytecode_len < 0)
             return JS_ThrowOutOfMemory(ctx);
+#if QJS_EMBED
+        return js_regexp_error(ctx, pattern, re_flags, error_msg);
+#else
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
         return JS_EXCEPTION;
+#endif
     }
 
     ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
@@ -126552,7 +126965,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
                         if (prop_name == JS_ATOM_NULL)
                             goto fail;
                     } else {
-                        json_parse_error(s, s->token.ptr, "Expected property name or '}'");
+                        json_parse_error(s, s->token.ptr, JSON_TEXT("Expected property name or '}'", k > 0 ? "Expected double-quoted property name" : "Expected property name or '}'"));
                         goto fail;
                     }
                     if (json_next_token(s))
@@ -126739,8 +127152,7 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
         if (s->token.val == TOK_EOF) {
             js_parse_error(s, "Unexpected end of JSON input");
         } else {
-            js_parse_error(s, "unexpected token: '%.*s'",
-                           (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
+            json_parse_unexpected(s, s->token.ptr, depth);
         }
         goto fail;
     }
@@ -127076,7 +127488,11 @@ static JSValue JS_ParseJSON_internal2(JSContext *ctx, const char *buf, size_t bu
     if (JS_IsException(val))
         goto fail;
     if (s->token.val != TOK_EOF) {
+#if QJS_EMBED
+        if (json_parse_error(s, s->token.ptr, "Unexpected non-whitespace character after JSON")) {
+#else
         if (js_parse_error(s, "unexpected data at the end")) {
+#endif
             json_free_parse_record(ctx, pr);
             goto fail;
         }
@@ -133817,7 +134233,11 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
     if (js_promise_then_is_plain(ctx, this_val))
         return js_promise_then_ctor(ctx, this_val, JS_UNDEFINED, argv);
     if (js_promise_of(this_val) == NULL)
+#if QJS_EMBED
+        return js_wrong_receiver(ctx, "Promise.prototype.then", this_val);
+#else
         return JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
+#endif
 
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
@@ -133939,6 +134359,10 @@ static JSValue js_promise_finally(JSContext *ctx, JSValueConst this_val,
     JSValueConst func_data[2];
     int i;
 
+#if QJS_EMBED
+    if (!JS_IsObject(this_val))
+        return JS_ThrowTypeError(ctx, "Promise.prototype.finally called on non-object");
+#endif
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
         return ctor;
@@ -143773,6 +144197,7 @@ int JS_RestartFrame(JSContext *ctx, int level)
 
 #include "quickjs-inspect.inc"
 #include "quickjs-quiet.inc"
+#include "quickjs-stops.inc"
 #endif /* JS_ENABLE_DEBUGGER */
 
 #if QJS_WASM && !QJS_JIT_TPL
