@@ -32561,6 +32561,7 @@ static JSValue js_throw_type_error(JSContext *ctx, JSValueConst this_val,
 /* filename, line and column live in the deferred region, so reading them off a
    function that has not run yet has to pull the body in. These are debug
    accessors -- correctness matters, speed does not. */
+#if !QJS_EMBED
 static JSValue js_function_proto_fileName(JSContext *ctx,
                                           JSValueConst this_val)
 {
@@ -32587,6 +32588,7 @@ static JSValue js_function_proto_int32(JSContext *ctx,
     }
     return JS_UNDEFINED;
 }
+#endif
 
 static int js_arguments_define_own_property(JSContext *ctx,
                                             JSValueConst this_obj,
@@ -112546,11 +112548,13 @@ static const JSCFunctionListEntry js_function_proto_funcs[] = {
     JS_CFUNC_DEF("bind", 1, js_function_bind ),
     JS_CFUNC_DEF("toString", 0, js_function_toString ),
     JS_CFUNC_DEF("[Symbol.hasInstance]", 1, js_function_hasInstance ),
+#if !QJS_EMBED                      /* V8 has none of these */
     JS_CGETSET_DEF("fileName", js_function_proto_fileName, NULL ),
     JS_CGETSET_MAGIC_DEF("lineNumber", js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, line_num)),
     JS_CGETSET_MAGIC_DEF("columnNumber", js_function_proto_int32, NULL,
                          offsetof(JSFunctionBytecode, col_num)),
+#endif
 };
 
 /* Error class */
