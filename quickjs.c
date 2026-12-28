@@ -9121,6 +9121,7 @@ bool JS_SetDebugSideEffects(JSRuntime *rt, bool allowed) { (void)rt; (void)allow
 void JS_SetDebugQuietFilter(JSRuntime *rt, JSDebugQuietFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 JSValue JS_ThrowSideEffect(JSContext *ctx) { return JS_ThrowInternalError(ctx, "debugger not compiled in"); }
 int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops) { (void)ctx; (void)script; *stops = NULL; return 0; }
+void JS_GetDebugLiveScripts(JSRuntime *rt, void (*cb)(uint32_t script, void *opaque), void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetDebugCoverage(JSContext *ctx, int mode) { (void)ctx; (void)mode; }
 int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **functions, int flags) { (void)ctx; (void)flags; *functions = NULL; return 0; }
 void JS_FreeDebugCoverage(JSContext *ctx, JSDebugCoverage *functions, int n) { (void)ctx; (void)functions; (void)n; }

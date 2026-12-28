@@ -55,6 +55,8 @@ typedef struct {
   bool internal;     /* the agent's own: nobody is told */
   bool fresh;        /* it has not run yet */
   bool temporary;    /* a text given to eval(), forgotten when there are many */
+  bool collected;    /* none of its functions is left */
+  bool alive;        /* for forget_scripts() */
   bool instrumented; /* the program stops before it runs */
   bool have_stops;
   JSDebugStop *stops;
@@ -230,6 +232,7 @@ struct QJSCDPSession {
   bool skip_pauses, skip_by_host;
   bool stays; /* has not let the pause before a script go yet */
   int instrumentation, async_depth;
+  double cache_size; /* how much text it keeps of scripts that are gone, in bytes */
   Breakpoint **bps;
   int nbps;
   Json *reasons; /* why it asked for a pause */
@@ -262,6 +265,7 @@ struct QJSCDPAgent {
   Context *gone; /* taken out, but a call may still hold them */
   Script **scripts;
   int nscripts;
+  double new_text; /* how much text came since somebody looked for scripts that are gone */
   Script hidden[64]; /* the numbers of the agent's own latest scripts */
   unsigned next_hidden;
   uint32_t last_hidden, last_script, failed_script;
@@ -883,6 +887,7 @@ static Session *new_session(QJSCDPAgent *agent, int group, void *handle, bool tr
   s->number = ++agent->last_session;
   s->stack_size = -1;
   s->breakpoints_active = true;
+  s->cache_size = INFINITY;
   s->sampling_interval = 1000;
   s->bindings = json_array();
   while (*end) end = &(*end)->next;

@@ -1177,6 +1177,8 @@ typedef struct JSDebugStop {
     int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
+/* Calls `cb` with the script of each function that is there, a script's own code included: often more than once with the same one. */
+JS_EXTERN void JS_GetDebugLiveScripts(JSRuntime *rt, void (*cb)(uint32_t script, void *opaque), void *opaque);
 
 /* What was run, of the functions compiled while a trace handler was there. Calls of functions are always counted. In mode 1 all counts start at
    zero, and those of functions that are freed are kept; in mode 2 the functions compiled from now on count their parts too: branches, loop

@@ -401,6 +401,7 @@ static void heap_collect(Session *s, int id, const Json *params) {
   (void)params;
   JS_RunGC(s->agent->rt);
   JS_RunGC(s->agent->rt);
+  forget_scripts(s->agent);
   send_result(s, id, NULL);
 }
 

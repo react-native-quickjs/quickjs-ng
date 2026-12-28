@@ -669,6 +669,30 @@ TEST_F(CDPWaitTest, AStackNamesTheOneOfAnotherProgramThatLedToIt) {
   EXPECT_NE(find(R"J("id":41)J").find(R"J("parentId":{"id":"5","debuggerId":"7.1"})J"), std::string::npos) << find(R"J("id":41)J");
 }
 
+// The texts of scripts that no function is left of are kept up to the size that the frontend asks for, and a new frontend is not told of them.
+TEST_F(CDPTest, AScriptWithoutFunctionsIsForgotten) {
+  send(R"J({"id":1,"method":"Debugger.enable","params":{"maxScriptsCacheSize":3000}})J");
+  std::vector<std::string> ids;
+  for (int i = 0; i < 4; i++) {
+    sent_.clear();
+    run((i == 0 ? "function stays() {} 0;" : "0;") + std::string(1000, ' '), ("gone" + std::to_string(i) + ".js").c_str());
+    const std::string parsed = find("Debugger.scriptParsed");
+    const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+    ids.push_back(parsed.substr(at, parsed.find('"', at) - at));
+  }
+  send(R"J({"id":2,"method":"HeapProfiler.collectGarbage"})J");
+  for (int i = 0; i < 4; i++) {
+    send(R"J({"id":1)J" + std::to_string(i) + R"J(,"method":"Debugger.getScriptSource","params":{"scriptId":")J" + ids[i] + "\"}}");
+    const std::string answer = find(R"J("id":1)J" + std::to_string(i));
+    EXPECT_EQ(answer.find("scriptSource") != std::string::npos, i == 0 || i == 3) << answer;
+  }
+  send(R"J({"id":3,"method":"Debugger.disable"})J");
+  sent_.clear();
+  send(R"J({"id":4,"method":"Debugger.enable"})J");
+  EXPECT_NE(find("gone0.js"), "");
+  EXPECT_EQ(find("gone3.js"), "");
+}
+
 // A module is compiled without places to stop as long as nobody debugs. It gets them later, with its instances and those that it calls.
 TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStops) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;

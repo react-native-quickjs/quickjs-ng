@@ -3728,6 +3728,16 @@ static int insp_cmp_stops(const void *a, const void *b)
     return x->kind - y->kind;
 }
 
+void JS_GetDebugLiveScripts(JSRuntime *rt, void (*cb)(uint32_t script, void *opaque), void *opaque)
+{
+    for (uint32_t k = 0; k < rt->debug_infos.size; k++) {
+        const JSDebugFnInfo *f = rt->debug_infos.tab[k];
+
+        if (f != NULL)
+            cb(f->script_id, opaque);
+    }
+}
+
 int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops)
 {
     JSRuntime *rt = ctx->rt;

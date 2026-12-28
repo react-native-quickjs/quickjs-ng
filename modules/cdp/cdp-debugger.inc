@@ -661,6 +661,40 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
   return false;
 }
 
+static void script_lives(uint32_t id, void *opaque) {
+  Script *k = script_by_id(opaque, id);
+  if (k) k->alive = true;
+}
+
+/* Looks which scripts have no function any more. The oldest of those go when their texts are more than what a frontend wants to keep. */
+static void forget_scripts(QJSCDPAgent *agent) {
+  double limit = -1, size = 0;
+  int n = 0;
+  agent->new_text = 0;
+  for (int i = 0; i < agent->nscripts; i++) agent->scripts[i]->alive = false;
+  JS_GetDebugLiveScripts(agent->rt, script_lives, agent);
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    /* of the others the engine does not know which are left */
+    k->collected = !k->alive && !k->wasm && !k->bytecode && !k->fresh && k->id < FIRST_TOLD_SCRIPT;
+    if (k->collected) size += k->units * 2.0;
+  }
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead && s->debugger_enabled && s->cache_size > limit) limit = s->cache_size;
+  if (limit < 0) return;
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->collected && size > limit) {
+      size -= k->units * 2.0;
+      if (k->instrumented) agent->ninstrumented--;
+      free_script(k);
+    } else {
+      agent->scripts[n++] = k;
+    }
+  }
+  agent->nscripts = n;
+}
+
 /* The engine compiled something. */
 static void on_script(const JSDebugScript *info, void *opaque) {
   QJSCDPAgent *agent = opaque;
@@ -695,6 +729,13 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   k->group = c->group;
   if (info->wasm) describe_wasm(k, info);
   else describe_text(agent, k, info);
+  /* before it is in the list: it has no function yet */
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead && s->debugger_enabled && agent->new_text > 1e6 && agent->new_text > s->cache_size / 2) {
+      forget_scripts(agent);
+      break;
+    }
+  agent->new_text += k->units * 2.0;
   if (!k->url || !k->name || !k->map_url || !k->build_id || (info->wasm && !k->wasm) ||
       !grow(&agent->scripts, agent->nscripts, sizeof(Script *))) {
     free_script(k);
@@ -1967,14 +2008,16 @@ static void start_debugger(Session *s) {
   s->only_asker = s->shared;
   for (int i = 0; i < agent->nscripts && !s->dead; i++) {
     Script *k = agent->scripts[i];
-    if (!k->failed && (s->shared || k->group == s->group)) announce_script(s, k, NULL);
+    bool there = s->shared;
+    for (int c = 0; c < agent->ncontexts && !there; c++) there = agent->contexts[c]->id == k->context;
+    if (!k->failed && !k->collected && there && (s->shared || k->group == s->group)) announce_script(s, k, NULL);
   }
   s->only_asker = false;
 }
 
 static void debugger_enable(Session *s, int id, const Json *params) {
   QJSCDPAgent *agent = s->agent;
-  (void)params;
+  s->cache_size = json_get_double(params, "maxScriptsCacheSize", INFINITY);
   if (s->stopping) {
     send_error(s, id, "Debugger is stopping");
     return;
