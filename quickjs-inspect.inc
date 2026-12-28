@@ -2240,6 +2240,10 @@ JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_UNDEFINED;
     n = insp_class_name(ctx->rt, JS_VALUE_GET_OBJ(v), tmp, sizeof(tmp));
+    /* these two are shown under the name of their class and not of their tag */
+    if (n == 12 && (memcmp(tmp, "Map Iterator", 12) == 0 || memcmp(tmp, "Set Iterator", 12) == 0) &&
+        JS_GetDebugKind(v) == JS_DEBUG_KIND_COLLECTION_ITERATOR)
+        return JS_NewString(ctx, tmp[0] == 'M' ? "MapIterator" : "SetIterator");
     if (n == 6 && memcmp(tmp, "Object", 6) == 0 && JS_VALUE_GET_TAG(ctx->global_obj) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(v) == JS_VALUE_GET_OBJ(ctx->global_obj))
         return JS_NewString(ctx, "global");

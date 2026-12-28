@@ -1281,6 +1281,16 @@ TEST_F(CDPWaitTest, TheScopeOfAModuleIsAllOfIt) {
   EXPECT_NE(paused.find(R"J("lineNumber":2,"columnNumber":2})J"), std::string::npos) << paused;
 }
 
+TEST_F(CDPWaitTest, AnIteratorOfACollectionHasTheNameOfItsClass) {
+  const std::string head = R"J(,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":")J";
+  answers_ = {R"J({"id":5)J" + head + "new Map([[1, 2]]).entries()\"}}", R"J({"id":6)J" + head + "new Set([1]).values()\"}}",
+              R"J({"id":7)J" + head + "({[Symbol.toStringTag]: 'Map Iterator'})\"}}"};
+  run("debugger; 1", "iterators.js");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("className":"MapIterator")J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("className":"SetIterator")J"), std::string::npos) << find(R"J("id":6)J");
+  EXPECT_NE(find(R"J("id":7)J").find(R"J("className":"Map Iterator")J"), std::string::npos) << find(R"J("id":7)J");
+}
+
 // Two scripts of one file in the same line: a breakpoint is only in the one that has the place.
 TEST_F(CDPWaitTest, ABreakpointIsOnlyInAScriptThatHasItsPlace) {
   run("var first = 1; 0", "two.html");
