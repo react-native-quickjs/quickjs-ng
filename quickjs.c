@@ -65443,12 +65443,14 @@ static int cpool_add(JSParseState *s, JSValue val)
 static __exception int emit_push_const(JSParseState *s, JSValue val,
                                        bool as_atom);
 
-/* On the stack are the object that a private method belongs to and the method. A debugger is told of it. */
+enum { INSP_PRIVATE_FIELD = 3 };   /* the other kinds are those of JS_GetDebugPrivates() */
+/* On the stack are the object that a private method belongs to and the method; or, for kind INSP_PRIVATE_FIELD, the one that the methods would
+   belong to and the symbol of a field. A debugger is told of it, and where the class is. */
 static __exception int emit_debug_private(JSParseState *s, JSAtom name, int kind)
 {
 #if JS_ENABLE_DEBUGGER
     if (unlikely(s->ctx->debug_trace)) {
-        JSValue f = JS_NewCFunction(s->ctx, js_debug_private_method, "", 4);
+        JSValue f = JS_NewCFunction(s->ctx, js_debug_private_method, "", 6);
         int r;
 
         if (JS_IsException(f))
@@ -65463,8 +65465,12 @@ static __exception int emit_debug_private(JSParseState *s, JSAtom name, int kind
         emit_atom(s, name);
         emit_op(s, OP_push_i32);
         emit_u32(s, kind);
+        emit_op(s, OP_push_i32);
+        emit_u32(s, s->cur_func->scopes[s->cur_func->scope_level].line);
+        emit_op(s, OP_push_i32);
+        emit_u32(s, s->cur_func->scopes[s->cur_func->scope_level].col);
         emit_op(s, OP_call);
-        emit_u16(s, 4);
+        emit_u16(s, 6);
         emit_op(s, OP_drop);
     }
 #endif
@@ -68652,6 +68658,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                     goto fail;
                 emit_op(s, OP_private_symbol);
                 emit_atom(s, name);
+                if (emit_debug_private(s, name, INSP_PRIVATE_FIELD))
+                    goto fail;
                 emit_op(s, OP_scope_put_var_init);
                 emit_atom(s, name);
                 emit_scope(s, s->cur_func->scope_level);

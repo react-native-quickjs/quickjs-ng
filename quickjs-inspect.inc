@@ -2625,8 +2625,23 @@ JSValue JS_GetDebugEntries(JSContext *ctx, JSValueConst v, bool *ppairs)
 /*
  * The private methods and accessors of a class are variables of its code, and an instance has nothing but the class's brand. Code that is
  * compiled for a debugger therefore keeps a list of them on the object they belong to, the prototype or, if they are static, the class:
- * four of each, as JS_GetDebugPrivates() has them.
+ * four of each, as JS_GetDebugPrivates() has them, and then the script and the place of the class. The fields are in it too, with their symbol
+ * for the method: two classes can have the same name for different ones.
  */
+enum { INSP_PRIVATE_SIZE = 7 };
+
+/* The script of the function that called the native one that runs. */
+static uint32_t insp_caller_script(JSContext *ctx)
+{
+    JSDebugFrameInfo info;
+    int level;
+
+    for (level = 0; level < 2 && JS_GetFrameInfoAtLevel(ctx, level, &info) == 0; level++)
+        if (!info.is_native)
+            return info.script_id;
+    return 0;
+}
+
 static JSValue js_debug_private_method(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
@@ -2664,8 +2679,8 @@ static JSValue js_debug_private_method(JSContext *ctx, JSValueConst this_val, in
     }
     if (js_get_length32(ctx, &n, list))
         goto fail;
-    if (kind != 0) {
-        for (i = 0; i < n; i += 4) {
+    if (kind == 1 || kind == 2) {
+        for (i = 0; i < n; i += INSP_PRIVATE_SIZE) {
             JSValue name = JS_GetPropertyUint32(ctx, list, i);
             const bool same = js_strict_eq(ctx, name, argv[2]);
 
@@ -2677,9 +2692,12 @@ static JSValue js_debug_private_method(JSContext *ctx, JSValueConst this_val, in
         }
     }
     r |= insp_add(ctx, list, &n, js_dup(argv[2]));
-    r |= insp_add(ctx, list, &n, js_int32(kind == 0 ? 1 : 2));
+    r |= insp_add(ctx, list, &n, js_int32(kind == 0 ? 1 : kind == INSP_PRIVATE_FIELD ? kind : 2));
     r |= insp_add(ctx, list, &n, kind == 2 ? JS_UNDEFINED : js_dup(argv[1]));
     r |= insp_add(ctx, list, &n, kind == 2 ? js_dup(argv[1]) : JS_UNDEFINED);
+    r |= insp_add(ctx, list, &n, js_int32((int32_t)insp_caller_script(ctx)));
+    r |= insp_add(ctx, list, &n, js_dup(argv[4]));
+    r |= insp_add(ctx, list, &n, js_dup(argv[5]));
 done:
     if (r < 0)
         goto fail;
@@ -2721,8 +2739,16 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
         count = 0;
         if (JS_VALUE_GET_TAG(methods) == JS_TAG_OBJECT)
             r |= js_get_length32(ctx, &count, methods);
-        for (k = 0; k < count && r == 0; k++)
+        for (k = 0; k < count && r == 0; k += INSP_PRIVATE_SIZE) {
+            JSValue kind = JS_GetPropertyUint32(ctx, methods, k + 1);
+
+            if (JS_VALUE_GET_INT(kind) == INSP_PRIVATE_FIELD)
+                continue;
             r |= insp_add(ctx, list, &n, JS_GetPropertyUint32(ctx, methods, k));
+            r |= insp_add(ctx, list, &n, kind);
+            r |= insp_add(ctx, list, &n, JS_GetPropertyUint32(ctx, methods, k + 2));
+            r |= insp_add(ctx, list, &n, JS_GetPropertyUint32(ctx, methods, k + 3));
+        }
         JS_FreeValue(ctx, methods);
     }
     for (i = 0; i < p->shape->prop_count; i++) {
@@ -2778,6 +2804,57 @@ static JSValue insp_private_error(JSContext *ctx, bool type, const char *fmt, JS
     return JS_EXCEPTION;
 }
 
+static bool insp_class_of_private(JSContext *ctx, JSValueConst name, uint32_t *script, int *line, int *col, uint32_t n);
+
+/* More than one class has given `obj` a private member with that name: that of the innermost class around the evaluated code. What
+   JS_GetDebugPrivates() has of it, but for a field its symbol. false: there is none, or an exception. */
+static bool insp_own_private(JSContext *ctx, JSObject *obj, JSValueConst name, int *kind, JSValue *got, JSValue *setter)
+{
+    uint32_t script = 0, nth, k, count;
+    int line = 0, col = 0, i;
+
+    for (nth = 0; insp_class_of_private(ctx, name, &script, &line, &col, nth); nth++) {
+        JSObject *h = obj;
+
+        for (i = 0; h != NULL && i < 1000; h = h->shape->proto, i++) {
+            const int64_t want[] = { (int32_t)script, line, col };
+            JSProperty *pr;
+            JSValue list;
+
+            if (find_own_property(&pr, h, ctx->rt->debug_methods) == NULL)
+                continue;
+            list = js_dup(pr->u.value);
+            count = 0;
+            if (JS_VALUE_GET_TAG(list) == JS_TAG_OBJECT && js_get_length32(ctx, &count, list)) {
+                JS_FreeValue(ctx, list);
+                return false;
+            }
+            for (k = 0; k < count; k += INSP_PRIVATE_SIZE) {
+                JSValue v = JS_GetPropertyUint32(ctx, list, k);
+                bool same = js_strict_eq(ctx, v, name);
+                int j;
+
+                JS_FreeValue(ctx, v);
+                for (j = 0; same && j < countof(want); j++) {
+                    v = JS_GetPropertyUint32(ctx, list, k + 4 + j);
+                    same = JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) == want[j];
+                    JS_FreeValue(ctx, v);
+                }
+                if (!same)
+                    continue;
+                v = JS_GetPropertyUint32(ctx, list, k + 1);
+                *kind = JS_VALUE_GET_INT(v);
+                *got = JS_GetPropertyUint32(ctx, list, k + 2);
+                *setter = JS_GetPropertyUint32(ctx, list, k + 3);
+                JS_FreeValue(ctx, list);
+                return true;
+            }
+            JS_FreeValue(ctx, list);
+        }
+    }
+    return false;
+}
+
 /* object.#name, object.#name = value and #name in object where no class declares the name: magic 0, 1 and 2 */
 static JSValue js_debug_private(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
 {
@@ -2805,6 +2882,20 @@ static JSValue js_debug_private(JSContext *ctx, JSValueConst this_val, int argc,
         }
         JS_FreeValue(ctx, s);
     }
+    if (found > 1 && insp_own_private(ctx, JS_VALUE_GET_OBJ(obj), name, &kind, &got, &setter)) {
+        if (magic == 2) {
+            ret = JS_TRUE;
+            goto done;
+        }
+        if (kind == INSP_PRIVATE_FIELD) {
+            if (magic == 0)
+                ret = JS_GetPrivateField(ctx, obj, got);
+            else
+                ret = JS_SetPrivateField(ctx, obj, got, js_dup(argv[1])) < 0 ? JS_EXCEPTION : JS_UNDEFINED;
+            goto done;
+        }
+        goto use;
+    }
     if (found > 1) {
         ret = insp_private_error(ctx, false, "Operation is ambiguous because there are more than one private name'%s' on the object", name, obj);
         goto done;
@@ -2821,6 +2912,7 @@ static JSValue js_debug_private(JSContext *ctx, JSValueConst this_val, int argc,
         goto done;
     got = JS_GetPropertyUint32(ctx, list, at + 2);
     setter = JS_GetPropertyUint32(ctx, list, at + 3);
+use:
     if (magic == 0) {
         if (kind != 2)
             ret = js_dup(got);
@@ -2909,6 +3001,41 @@ static uint32_t insp_info_slot(JSRuntime *rt, const JSFunctionBytecode *b)
 static JSDebugFnInfo *insp_info(JSRuntime *rt, const JSFunctionBytecode *b)
 {
     return rt->debug_infos.count ? rt->debug_infos.tab[insp_info_slot(rt, b)] : NULL;
+}
+
+/* The places of the classes around the evaluated code that declare the private name, the innermost one first: that of number `n`. */
+static bool insp_class_of_private(JSContext *ctx, JSValueConst name, uint32_t *script, int *line, int *col, uint32_t n)
+{
+    const JSStackFrame *sf = ctx->rt->debug_eval != NULL ? ctx->rt->debug_eval->copy : NULL;
+    const JSDebugFnInfo *f = sf != NULL ? insp_info(ctx->rt, JS_GetFunctionBytecode(sf->cur_func)) : NULL;
+
+    for (; f != NULL && f->parent != NULL; f = f->parent) {
+        const JSDebugFnInfo *p = f->parent;
+        int scope, i;
+
+        for (scope = f->parent_scope; scope > 0 && scope < p->nscopes; scope = p->scopes[scope].parent) {
+            for (i = 0; i < p->nvars; i++) {
+                bool same;
+                JSValue v;
+
+                if (p->vars[i].scope != scope || p->vars[i].var_kind < JS_VAR_PRIVATE_FIELD || p->vars[i].var_kind > JS_VAR_PRIVATE_GETTER_SETTER)
+                    continue;
+                v = JS_AtomToString(ctx, p->vars[i].name);
+                same = js_strict_eq(ctx, v, name);
+                JS_FreeValue(ctx, v);
+                if (same) {
+                    if (n-- == 0) {
+                        *script = p->script_id;
+                        *line = p->scopes[scope].line;
+                        *col = p->scopes[scope].col;
+                        return true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /* The name of a function of which only the code is known, or JS_ATOM_NULL. */

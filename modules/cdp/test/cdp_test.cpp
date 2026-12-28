@@ -1109,6 +1109,25 @@ TEST_F(CDPWaitTest, AnEvaluationReadsTheArgumentsOfAResumedGenerator) {
   EXPECT_NE(find(R"J("id":5)J").find(R"J("value":4)J"), std::string::npos) << find(R"J("id":5)J");
 }
 
+// Both classes have a method, a getter and a field of the same names: the evaluated code has those of the class it is in.
+TEST_F(CDPWaitTest, APrivateNameIsThatOfTheClassAroundIt) {
+  const std::string members = "[this.#m(), this.#g, this.#f, this.#f = this.#f + '!', this.#f, #m in this].join()";
+  run("class A { #f = 'af'; #m() { return 'am'; } get #g() { return 'ag'; } inA() { debugger; return [this.#m, this.#g, this.#f]; } }\n"
+      "class B extends A { #f = 'bf'; #m() { return 'bm'; } get #g() { return 'bg'; } inB() { debugger; } arrow() { [1].forEach(() => { this; debugger; }); } }\n"
+      "class C { static #f = 'cf'; static #m() { return 'cm'; } }\n"
+      "class D extends C { static #f = 'df'; static #m() { return 'dm'; } static inD() { debugger; } }\n"
+      "const b = new B; 0", "private.js");
+  int id = 5;
+  for (const char *call : {"b.inB()", "b.arrow()", "b.inA()", "D.inD()"}) {
+    answers_ = {evaluate_command(id, "0", id == 8 ? "this.#m() + this.#f" : members)};
+    run(std::string(call) + "; 0", ("call" + std::to_string(id++) + ".js").c_str());
+  }
+  EXPECT_NE(find(R"J("id":5)J").find("bm,bg,bf,bf!,bf!,true"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find("bm,bg,bf!,bf!!,bf!!,true"), std::string::npos) << find(R"J("id":6)J");
+  EXPECT_NE(find(R"J("id":7)J").find("am,ag,af,af!,af!,true"), std::string::npos) << find(R"J("id":7)J");
+  EXPECT_NE(find(R"J("id":8)J").find("dmdf"), std::string::npos) << find(R"J("id":8)J");
+}
+
 TEST_F(CDPWaitTest, AStepInAnAsyncFunctionOutlivesAnotherPause) {
   answers_ = {R"J({"id":5,"method":"Debugger.stepOver"})J", R"J({"id":6,"method":"Debugger.stepOver"})J"};
   run("async function f() { debugger; await 1;\n"
