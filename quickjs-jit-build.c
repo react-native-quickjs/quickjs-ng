@@ -6256,6 +6256,9 @@ static void translate(JB *jb, Inst *in, const JIns *s)
             }
             a = jb_node(jb, J_LOAD_ABS, R_TAG, JT_ANY, JN_NONE, JN_NONE, JN_NONE,
                         jb_const_index(jb, (uint64_t)(uintptr_t)st->w[0].holder));
+        } else if (st != NULL && st->n == 1 && st->w[0].kind == JP_GETTER && !jb->effect) {
+            JJ_USE(&st->w[0], JU_ANY);
+            a = jb_getter(jb, &st->w[0], jb_const(jb, (uint64_t)(uintptr_t)st->w[0].holder));
         } else {
             args[0] = jb_atom(jb, (uint32_t)v[1]);
             args[1] = jb_num(jb, (uint32_t)v[2]);

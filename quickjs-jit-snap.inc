@@ -1380,12 +1380,27 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
     }
 }
 
-/* Where a global's value is, if it is a plain one; to be written, too. The code is thrown away when that changes. */
-static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
+/* The code names the global `atom`: it is thrown away when what that is changes, also while it is made. */
+static int jit_names_global(JSRuntime *rt, JSJitJob *job, JSAtom atom)
 {
     JSJitRefs *r = &job->co->refs;
-    JSProperty *pr;
     uint32_t i;
+
+    for (i = 0; i < r->nga && r->ga[i] != atom; i++)
+        ;
+    if (i == r->nga) {
+        if (!jit_room(rt, &r->ga, sizeof(r->ga[0]), &r->cga, r->nga + 1))
+            return 0;
+        r->ga[r->nga++] = atom;
+    }
+    job->globals = 1;
+    return 1;
+}
+
+/* Where a global's value is, if it is a plain one; to be written, too. */
+static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
+{
+    JSProperty *pr;
     int k;
 
     for (k = 0; k < 2; k++) {
@@ -1400,17 +1415,33 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;
         if (write && ((prs->flags & (JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE || js_aot_gwatched(ctx->rt, atom)))
             return NULL;
-        for (i = 0; i < r->nga && r->ga[i] != atom; i++)
-            ;
-        if (i == r->nga) {
-            if (!jit_room(ctx->rt, &r->ga, sizeof(r->ga[0]), &r->cga, r->nga + 1))
-                return NULL;
-            r->ga[r->nga++] = atom;
-        }
-        job->globals = 1;
-        return pr;
+        return jit_names_global(ctx->rt, job, atom) ? pr : NULL;
     }
     return NULL;
+}
+
+/* A global that is an accessor of the global object, as hosts define `process`: its getter is called, or built in, like that of any object. Code
+   for later runs asks the engine: the function is only good here. */
+static int jit_global_getter(JSContext *ctx, JSJitJob *job, JSAtom atom, JJPicWay *w)
+{
+    JSObject *vars = JS_VALUE_GET_OBJ(ctx->global_var_obj), *p = JS_VALUE_GET_OBJ(ctx->global_obj), *f;
+    JSRuntime *rt = ctx->rt;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (rt->jit->save != NULL || p->is_exotic || !vars->gv_watched || !p->gv_watched || find_own_property(&pr, vars, atom) != NULL ||
+        (prs = find_own_property(&pr, p, atom)) == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(pr).getter) == NULL ||
+        (f->class_id == JS_CLASS_C_FUNCTION && (jit_native_getter(f) != 0 || f->u.cfunc.cproto == JS_CFUNC_field)) ||
+        !jit_ref(rt, &job->co->refs, JIT_OBJVAL(p)) || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !jit_names_global(rt, job, atom))
+        return 0;
+    memset(w, 0, sizeof(*w));
+    w->shape = w->mshape = w->hshape = -1;
+    w->kind = JP_GETTER;
+    w->holder = p;
+    w->atom = atom;
+    w->own = w->watched = 1;
+    take_getter(ctx, job, f, w);
+    return 1;
 }
 
 /*
@@ -1502,9 +1533,12 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             JIns s;
             JSProperty *pr;
 
-            if (jj_decode(&job->lay, fn->code, fn->len, pc, &s) < 0 || (uint32_t)s.v[3] >= fn->nsites || fn->sites == NULL ||
-                (pr = jit_global_slot(ctx, job, (JSAtom)s.v[1], 0)) == NULL)
+            if (jj_decode(&job->lay, fn->code, fn->len, pc, &s) < 0 || (uint32_t)s.v[3] >= fn->nsites || fn->sites == NULL)
                 continue;
+            if ((pr = jit_global_slot(ctx, job, (JSAtom)s.v[1], 0)) == NULL) {
+                fn->sites[s.v[3]].n = (uint8_t)jit_global_getter(ctx, job, (JSAtom)s.v[1], &fn->sites[s.v[3]].w[0]);
+                continue;
+            }
             fn->sites[s.v[3]].w[0].kind = JP_GLOBAL;
             fn->sites[s.v[3]].w[0].holder = &pr->u.value;
             fn->sites[s.v[3]].w[0].atom = (JSAtom)s.v[1];

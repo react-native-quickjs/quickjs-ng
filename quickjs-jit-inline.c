@@ -1077,7 +1077,8 @@ static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o)
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
         (op == ROP_get_field || op == ROP_get_field_own || op == ROP_get_field2 || op == ROP_get_field2_own || op == ROP_get_local_field ||
          op == ROP_get_local_field_0 || op == ROP_get_local_field_1 || op == ROP_get_local_field_2 || op == ROP_get_local_field_3 ||
-         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
+         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2 ||
+         op == ROP_get_global))
         return call_target(jb, &t, jb_obj(jb, f), o, NULL, 0, jb->ins->v[0], 0);
     if ((r = native_call(jb, w->nat, f, o, NULL, 0)) != JN_NONE)
         return r;
