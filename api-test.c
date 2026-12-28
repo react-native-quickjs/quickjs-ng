@@ -4179,12 +4179,22 @@ static void collection_bound(void)
     };
     int i;
 
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < 8; i++) {
         JSContext *ctx = new_list_program();
         JSRuntime *rt = JS_GetRuntime(ctx);
         JSValue global = JS_GetGlobalObject(ctx), ret;
         size_t live;
         int32_t last;
+        int k = i & 3;
+
+        /* the second time in pieces; where they are refused the bound holds as without them */
+        if (i >= 4) {
+#if defined(QJS_REGVM) && QJS_REGVM
+            assert(JS_SetGCPieces(rt, 1000) == 0);
+#else
+            assert(JS_SetGCPieces(rt, 1000) == -1);
+#endif
+        }
 
         JS_SetPropertyStr(ctx, global, "bound", JS_NewCFunction(ctx, set_bound, "bound", 1));
         JS_SetPropertyStr(ctx, global, "forget", JS_NewCFunction(ctx, forget_peak, "forget", 0));
@@ -4192,17 +4202,17 @@ static void collection_bound(void)
         JS_RunGC(rt);
         live = JS_GetMallocSize(rt);
         gc_peak = 0;
-        ret = eval(ctx, programs[i]);
+        ret = eval(ctx, programs[k]);
         assert(!JS_IsException(ret));
         JS_FreeValue(ctx, ret);
         /* all of the garbage is more than 90 MB; the nursery is part of the memory in use */
-        if (i > 0) {
+        if (k > 0) {
             assert(gc_peak > live);
             assert(gc_peak < (live * 3 + ((size_t)40 << 20)) * BOUND_TIMES);
         }
         ret = eval(ctx, check);
         assert(!JS_ToInt32(ctx, &last, ret));
-        assert(last == (i < 2 ? 599999 : i == 2 ? 398999 : 198999));
+        assert(last == (k < 2 ? 599999 : k == 2 ? 398999 : 198999));
         JS_FreeValue(ctx, ret);
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);

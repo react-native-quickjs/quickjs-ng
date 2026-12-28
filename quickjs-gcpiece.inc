@@ -1301,6 +1301,10 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
 {
     if (us < 0)
         return -1;
+#if !QJS_REGVM
+    if (us != 0)
+        return -1;          /* nothing would begin a piece, and the collections in one stop would wait for them */
+#endif
 #if QJS_DRC
     if (us == 0) {
         if (rt->gcp.on && !rt->gcp.leaving) {
