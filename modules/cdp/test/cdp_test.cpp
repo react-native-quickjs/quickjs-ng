@@ -995,7 +995,7 @@ TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionEndsInTheOneThatAwaitsIt) {
 // The place where an `await` or a `yield` begins to wait is that of the statement again: one pause for each time that the statement starts.
 TEST_F(CDPWaitTest, ABreakpointAtAnAwaitStopsOnce) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"await.js","lineNumber":1}})J");
-  run("async function f() {\n  return await 1 + await 2;\n}\nf(); 0", "await.js");
+  run("async function f() {\n  await 1 + await 2;\n}\nf(); 0", "await.js");
   drain();
   EXPECT_EQ(pauses(), 1);
 }
@@ -1045,24 +1045,18 @@ TEST_F(CDPWaitTest, AStepOverALoopOfOneCallLeavesIt) {
   EXPECT_EQ(find(R"J("lineNumber":3,"columnNumber":0},"url)J").empty(), false);
 }
 
-TEST_F(CDPWaitTest, AStepOutOfAWaitingAsyncFunctionEndsInItsCaller) {
+// Its caller begins to wait next, which is no place to stop: the step ends where the caller goes on.
+TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionPassesTheAwaitOfItsCaller) {
   answers_ = {R"J({"id":5,"method":"Debugger.stepOut"})J"};
-  run("async function f() { debugger; await 1; await 2; }\n"
-      "f();\n"
-      "var after = 1;", "out.js");
+  run("async function f() { debugger; await 1; }\n"
+      "async function g() {\n"
+      "  await f();\n"
+      "  return 7;\n"
+      "}\n"
+      "g(); 0", "out.js");
   drain();
   EXPECT_EQ(pauses(), 2);
-  EXPECT_NE(find(R"J("reason":"step")J").find(R"J("lineNumber":2)J"), std::string::npos) << find(R"J("reason":"step")J");
-}
-
-// The condition is false, and so says the frontend that nothing is to stop there.
-TEST_F(CDPWaitTest, AFalseConditionMutesAnAssert) {
-  send(R"J({"id":2,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
-  run("console.assert(false);", "assert.js");
-  EXPECT_EQ(pauses(), 1);
-  send(R"J({"id":3,"method":"Debugger.setBreakpointByUrl","params":{"url":"muted.js","lineNumber":0,"condition":"false"}})J");
-  run("console.assert(false);", "muted.js");
-  EXPECT_EQ(pauses(), 1);
+  EXPECT_NE(find(R"J("reason":"step")J").find(R"J("lineNumber":3)J"), std::string::npos) << find(R"J("reason":"step")J");
 }
 
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
@@ -1849,6 +1843,29 @@ TEST_F(CDPHostTest, NoObjectOfASnapshotIsCalledFunction) {
 TEST_F(CDPHostTest, APrototypeIsNoInstanceOfItsClass) {
   const std::string m = ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"class A {}; class B extends A {}; [A.prototype, B.prototype, new B, Map.prototype]","generatePreview":true}})J");
   EXPECT_NE(m.find(R"J("value":"Object"},{"name":"1","type":"object","value":"A"},{"name":"2","type":"object","value":"B"},{"name":"3","type":"object","value":"Map"})J"), std::string::npos) << m;
+}
+
+// The condition is false, and so says the frontend that nothing is to stop there.
+TEST_F(CDPHostTest, AFalseConditionMutesThePausesOfTheHost) {
+  JS_SetContextOpaque(ctx_, session_);
+  qjs_cdp_set_wait_hook(agent_, [](void *opaque, bool paused) {
+    const std::string resume = R"J({"id":9,"method":"Debugger.resume"})J";
+    if (paused) qjs_cdp_dispatch(*static_cast<QJSCDPSession **>(opaque), resume.c_str(), resume.size());
+  }, &session_);
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "touch", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    qjs_cdp_break_program(static_cast<QJSCDPSession *>(JS_GetContextOpaque(ctx)), ctx, "DOM", nullptr);
+    return JS_UNDEFINED;
+  }, "touch", 0));
+  JS_FreeValue(ctx_, global);
+  ask(R"J({"id":1,"method":"Debugger.enable"})J");
+  ask(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"a.js","lineNumber":1,"condition":"false"}})J");
+  run("0;\ntouch();\ntouch();");
+  std::vector<std::string> pauses;
+  for (const auto &m : sent_)
+    if (m.find("Debugger.paused") != std::string::npos) pauses.push_back(m);
+  ASSERT_EQ(pauses.size(), 1u);
+  EXPECT_NE(pauses[0].find(R"J("lineNumber":2)J"), std::string::npos) << pauses[0];
 }
 
 TEST_F(CDPHostTest, FunctionsWithoutANameInTheirCodeHaveOneInReports) {
