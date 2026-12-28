@@ -2550,6 +2550,11 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
         r |= insp_add2(ctx, list, &n, "[[ArrayBufferByteLength]]", js_int64(ab->byte_length));
         snprintf(tmp, sizeof(tmp), "%" PRIu64, hs_id(p));
         r |= insp_add2(ctx, list, &n, "[[ArrayBufferData]]", JS_NewString(ctx, tmp));
+#if QJS_WASM && !QJS_JIT_TPL
+        JSValue memory = js_wasm_debug_memory_of(ab);
+        if (!JS_IsUndefined(memory))
+            r |= insp_add2(ctx, list, &n, "[[WebAssemblyMemory]]", memory);
+#endif
         break;
     }
     default:

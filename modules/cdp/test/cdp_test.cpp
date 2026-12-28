@@ -625,6 +625,28 @@ TEST_F(CDPWaitTest, AModuleOfWebAssemblyIsAScript) {
   EXPECT_NE(find("\"WebAssembly\"").find(R"J("scriptId":")J" + id + "\""), std::string::npos);
 }
 
+// The buffer of a memory names the memory, which is what DevTools calls it; another buffer does not.
+TEST_F(CDPWaitTest, TheBufferOfAMemoryNamesIt) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  int id = 40;
+  auto internals = [&](const std::string &code) {
+    sent_.clear();
+    const std::string n = std::to_string(id++), m = std::to_string(id++);
+    send(R"J({"id":)J" + n + R"J(,"method":"Runtime.evaluate","params":{"expression":")J" + code + "\"}}");
+    const std::string made = find("\"id\":" + n);
+    const size_t at = made.find(R"J("objectId":")J") + 12;
+    send(R"J({"id":)J" + m + R"J(,"method":"Runtime.getProperties","params":{"ownProperties":true,"objectId":")J" +
+         made.substr(at, made.find('"', at) - at) + "\"}}");
+    return find("\"id\":" + m);
+  };
+  const std::string held = internals("globalThis.held = new WebAssembly.Memory({ initial: 2 }); held.buffer");
+  EXPECT_NE(held.find("[[WebAssemblyMemory]]"), std::string::npos) << held;
+  EXPECT_NE(held.find("Memory(2)"), std::string::npos) << held;
+  const std::string plain = internals("new ArrayBuffer(8)");
+  EXPECT_NE(plain.find("[[ArrayBufferData]]"), std::string::npos) << plain;
+  EXPECT_EQ(plain.find("[[WebAssemblyMemory]]"), std::string::npos) << plain;
+}
+
 // A module made before the debugger was enabled runs code that cannot stop: a breakpoint in it is refused, not shown as set.
 TEST_F(CDPTest, AModuleFromBeforeTheDebuggerTakesNoBreakpoints) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;

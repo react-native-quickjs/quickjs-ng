@@ -19887,6 +19887,24 @@ static int regvm_ip_pc(JSFunctionBytecode *b, const uint8_t *ip)
     return (int)(ip - b->regvm_code);
 }
 
+static bool regvm_rop_unobserved(int op);
+
+/* A frame that is interrupted is at the first instruction of a loop, `pc`, which has no position if nothing else ever asks for it. The next
+   one that has is in the loop as well: the jump back to the start is one at the latest. */
+static int regvm_loop_place(const JSFunctionBytecode *b, int pc)
+{
+    const JSRegRopInfo *ri = b->realm->rt->regvm_rop_info;
+    int at = pc, n;
+
+    while (at < b->regvm_len && regvm_rop_unobserved(b->regvm_code[at])) {
+        n = regvm_rop_wsize(ri, b->regvm_code[at]);
+        if (n < 0 || b->regvm_code[at] == ROP_return || b->regvm_code[at] == ROP_return_undefined)
+            return pc;
+        at += 1 + n;
+    }
+    return at < b->regvm_len ? at : pc;
+}
+
 /* A callee's `ret_ip` is one instruction past its caller's call, and pc2line
    is keyed by instruction start, so step back one byte to resolve the
    caller's position. */
@@ -40322,7 +40340,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_free_slow(REGVM_ARGS)
    safepoint inside it) and re-enter at the branch target. A tail call. */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_interrupt_slow(REGVM_ARGS)
 {
-    REGVM_CAPTURE_IP(); /* a handler of a debugger shows the place */
+    f->cap_ip = f->b->regvm_code + regvm_loop_place(f->b, (int)(ip - f->b->regvm_code)); /* a handler of a debugger shows the place */
     if (__js_poll_interrupts(ctx) < 0)
         T_FAIL();
 #if QJS_JIT
@@ -88315,12 +88333,9 @@ static bool regvm_rop_unobserved(int op)
 }
 
 #if QJS_REGVM_PC2LINE
-#define REGVM_AT_LOOP 0x80 /* in the size of an instruction: one behind it jumps to it */
-
 /* Writes the table of positions of the register program: an entry at each instruction whose position can be asked for and is not that of the
-   entry before, and at each store in ROP_put_field2/3. The first instruction of a loop is one of these, whatever it does: the frame is there
-   while an interrupt is handled. A failed allocation just omits the positions. */
-static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR *ir, const int *insn_pc, const uint8_t *insn_size)
+   entry before, and at each store in ROP_put_field2/3. A failed allocation just omits the positions. */
+static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR *ir, const int *insn_pc)
 {
     SourceLocSlot *slots = fd->source_loc_slots;
     int i, j, n = 0, at = 0, prev = 0, last_line = fd->line_num, last_col = fd->col_num, last_pc = 0;
@@ -88347,7 +88362,7 @@ static void regvm_write_pc2line(JSContext *ctx, JSFunctionDef *fd, const JSRegIR
         const JSRegInsn *in = &ir->insns[i];
         int n_pos = in->rop == ROP_put_field2 ? 2 : in->rop == ROP_put_field3 ? 3 : 1;
 
-        if ((ir->ri[in->rop].flags & REGVM_INFO_UNOBSERVED) && !(insn_size[i] & REGVM_AT_LOOP))
+        if (ir->ri[in->rop].flags & REGVM_INFO_UNOBSERVED)
             continue;
         for (j = 0; j < n_pos; j++) {
             int spc = in->src_pc + (j == 0 ? 0 : j == 1 ? in->src_diff1 : in->src_diff2);
@@ -88677,8 +88692,6 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                     rc = REGVM_REFUSED;
                     goto done;
                 }
-                if (ti <= i)
-                    insn_size[ti] |= REGVM_AT_LOOP;
                 off = insn_pc[ti] - (insn_pc[i] + 1 + ir->ri[in->rop].size[wide != 0]);
                 if (nar)
                     code[p++] = (uint8_t)(int8_t)off;
@@ -88910,7 +88923,7 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
     n_decoded = ir->n_insns;
 #endif
 #if QJS_REGVM_PC2LINE
-    regvm_write_pc2line(ctx, fd, ir, insn_pc, insn_size);
+    regvm_write_pc2line(ctx, fd, ir, insn_pc);
 #endif
 #if QJS_REGVM
     /* Register source positions: one stack pc per register-bytecode offset,
@@ -142702,6 +142715,7 @@ static const char *js_wasm_debug_class(JSRuntime *rt, const JSObject *p);
 static JSValue js_wasm_debug_name(JSContext *ctx, const JSDebugFrame *f);
 static JSValue js_wasm_debug_text(JSContext *ctx, JSValueConst v);
 static int js_wasm_debug_internals(JSContext *ctx, JSValue list, uint32_t *pn, JSValueConst v);
+static JSValue js_wasm_debug_memory_of(const JSArrayBuffer *ab);
 static JSValue js_wasm_debug_body(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
 static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
