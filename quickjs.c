@@ -92138,7 +92138,7 @@ static int regvm_sim_replay(const JSRegSimLog *log, const JSFunctionDef *fd,
     regvm_simlog_check(log, r, ev, pv, pdef);
 #endif
     *ev = r->ev;
-    ev->pop = &log->val[r->off];
+    ev->pop = log->val != NULL ? &log->val[r->off] : NULL;     /* a function without a value has no list */
     for (i = 0; i < r->ev.ns; i++) {
         pv[i] = log->val[r->off + r->ev.np + i];
         pdef[i] = log->def[r->off + r->ev.np + i];
@@ -92173,7 +92173,7 @@ static int regvm_sim_encode(const JSRegSimLog *log, const JSFunctionDef *fd,
     return 0;
 #endif
     *ev = r->ev;
-    ev->pop = &log->val[r->off];
+    ev->pop = log->val != NULL ? &log->val[r->off] : NULL;     /* a function without a value has no list */
     d = ev->depth;
     for (i = 0; i < ev->ns; i++) {
         pv[i] = log->val[r->off + ev->np + i];
