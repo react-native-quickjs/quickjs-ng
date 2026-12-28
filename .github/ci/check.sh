@@ -57,6 +57,10 @@ build() { # CONFIGURATION
         embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
+        # with the statistics and the switches that the collector's own tests need
+        collector) target="all gc-run"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_GC_TRACE=ON;;
+        # the arenas stay, for the thread that reads the heap needs them, so a small block that is used after it was freed is not seen here
+        collector-asan) target="all gc-run"; flags="$regvm -O1 -g1 -DQJS_SANITIZED_ARENAS"; set -- $asan -DQJS_EMBED=ON -DQJS_GC_TRACE=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
         # the 32-bit phones: the stack VM
         android-32) target=qjs; flags=; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24;;
@@ -104,6 +108,14 @@ for name in "$@"; do
             run "saved code" saved
             run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
+        collector*)
+            run "collector" env JOBS="$jobs" bash tests/gc/run.sh "$b/gc-run$exe" "$b/qjs$exe"
+            for gc in "QJS_GC_PIECES=1000 QJS_GC_LOCAL=1" "QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1"; do
+                run "engine tests, $gc" env $gc "$b/run-test262$exe" -c tests.conf -x tests/embed-excluded.txt
+                run "API, $gc" env $gc "$b/api-test$exe"
+                run "interface for hosts, $gc" env $gc "$b/embed-host-test$exe"
+                run "memory, calls and WebAssembly of hosts, $gc" env $gc "$b/embed-mem-test$exe"
+            done;;
         embed*)
             basic -x tests/embed-excluded.txt
             run "interface for hosts" "$b/embed-host-test$exe"
