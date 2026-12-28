@@ -100915,6 +100915,9 @@ static bool js_debug_no_code(const JSFunctionDef *fd, size_t at, size_t end)
         case OP_push_i32:
         case OP_push_true:
         case OP_push_false:
+        case OP_push_atom_value: /* 'use strict' */
+        case OP_push_empty_string:
+        case OP_null:
             values++;
             continue;
         case OP_add:

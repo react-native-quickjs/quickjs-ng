@@ -1059,6 +1059,18 @@ TEST_F(CDPWaitTest, AStepOutOfAnAsyncFunctionPassesTheAwaitOfItsCaller) {
   EXPECT_NE(find(R"J("reason":"step")J").find(R"J("lineNumber":3)J"), std::string::npos) << find(R"J("reason":"step")J");
 }
 
+TEST_F(CDPWaitTest, ADirectiveIsNoPlaceToStop) {
+  answers_ = {R"J({"id":5,"method":"Debugger.stepOver"})J", R"J({"id":6,"method":"Debugger.stepInto"})J"};
+  run("function f(a) {\n"
+      "  'use strict';\n"
+      "  return a + 1;\n"
+      "}\n"
+      "debugger;\n"
+      "f(1);", "strict.js");
+  EXPECT_EQ(pauses(), 3);
+  EXPECT_FALSE(find(R"J("lineNumber":2,"columnNumber":2},"url)J").empty());
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");
