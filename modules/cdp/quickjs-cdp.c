@@ -1217,6 +1217,11 @@ void qjs_cdp_break_program(QJSCDPSession *s, JSContext *ctx, const char *reason,
   leave(agent);
 }
 
+const char *qjs_cdp_script_url(QJSCDPAgent *agent, uint32_t id) {
+  const Script *k = script_by_id(agent, id);
+  return k ? script_url(agent, k) : NULL;
+}
+
 bool qjs_cdp_is_paused(QJSCDPAgent *agent) { return agent->paused; }
 
 void qjs_cdp_set_skip_pauses(QJSCDPSession *s, bool skip) { s->skip_by_host = skip; }

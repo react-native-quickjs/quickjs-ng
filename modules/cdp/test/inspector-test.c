@@ -388,11 +388,13 @@ static void client_console(
   JSDebugFrameInfo f;
   for (int i = 0; JS_GetFrameInfoAtLevel(ctx, i, &f) == 0; i++) {
     if (f.is_native) continue;
-    const char *name = f.func_name ? JS_AtomToCString(ctx, f.func_name) : NULL;
-    const char *file = f.filename ? JS_AtomToCString(ctx, f.filename) : NULL;
-    printf("\n    at %s (%s:%d:%d)", name && *name != '<' ? name : "(anonymous function)", file ? file : "", f.line, f.col);
+    JSValue v = JS_GetDebugFrameName(ctx, i);
+    const char *name = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    const char *file = f.filename ? JS_AtomToCString(ctx, f.filename) : NULL, *url = file ? NULL : qjs_cdp_script_url(r->agent, f.script_id);
+    printf("\n    at %s (%s:%d:%d)", name && *name && *name != '<' ? name : "(anonymous function)", file ? file : url ? url : "", f.line, f.col);
     JS_FreeCString(ctx, name);
     JS_FreeCString(ctx, file);
+    JS_FreeValue(ctx, v);
   }
   printf("\n");
 }
