@@ -23,6 +23,7 @@
 #define GCO_AGE_MIN ((size_t)1 << 20)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
 #define GCO_OLDER   4               /* and so many times that for the second time */
+#define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
 #define GCO_MAX_MIN 2000            /* one stop looks at so many objects at least */
 #define GCO_MAX_MAX 200000
 
@@ -299,6 +300,7 @@ static bool gco_room(JSRuntime *rt, uint32_t n)
     return true;
 }
 
+#define GCO_PART(k) do { uint64_t c_ = js_cycles(); rt->gco.st_part[k] += c_ - part_t; part_t = c_; } while (0)
 #define GCO_PF(i, k, w) do { if ((i) + (k) < n) __builtin_prefetch(js_rc(m[(i) + (k)]), w, 3); } while (0)
 
 static inline void gco_pass(JSGCObjectHeader *p, struct list_head *next, int age)
@@ -315,17 +317,9 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     JSGCObjectHeader **m = rt->gco.m;
     uint32_t i, k = 0, dead = 0, slow = 0;
     JSFreeAcc acc = { 0 };
+    uint64_t part_t = js_cycles();
 
     GC_TRACE_LOOKED(n);
-    if (gco_dbg) {
-        static int shown; int k[8] = { 0 }, x = 0;
-        for (i = 0; i < n; i++) {
-            int cl = JS_GC_TYPE(m[i]) != JS_GC_OBJ_TYPE_JS_OBJECT ? 5 : ((JSObject *)m[i])->class_id == JS_CLASS_ARRAY ? 1 : ((JSObject *)m[i])->class_id == JS_CLASS_OBJECT ? 0 : ((JSObject *)m[i])->class_id == JS_CLASS_BYTECODE_FUNCTION ? 2 : 3;
-            if (JS_REF_COUNT(m[i]) & GCO_COUNT) k[cl]++, x += JS_REF_COUNT(m[i]) & GCO_COUNT;
-        }
-        if (shown++ % 6 == 0) fprintf(stderr, "phase %d n %u held: objects %d arrays %d functions %d other %d vars %d, refs %d classes", rt->gcp.phase, n, k[0], k[1], k[2], k[3], k[5], x);
-        if (shown % 6 == 1) { static int cc[256]; memset(cc, 0, sizeof(cc)); for (i = 0; i < n; i++) if (JS_GC_TYPE(m[i]) == 0 && (JS_REF_COUNT(m[i]) & GCO_COUNT)) cc[((JSObject *)m[i])->class_id & 255]++; for (i = 0; i < 256; i++) if (cc[i]) fprintf(stderr, " %d:%d", i, cc[i]); fprintf(stderr, "\n"); }
-    }
     rt->gco.stk_n = 0;
     for (i = 0; i < n; i++) {
         int r = JS_REF_COUNT(m[i]);
@@ -333,18 +327,12 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         GCO_PF(i, 12, 1);
         if ((r & GCO_COUNT) == 0 || (r & GCO_LIVE))
             continue;
-        uint32_t reached = 0;
         JS_REF_COUNT(m[i]) = r | GCO_LIVE;
         gco_holds(rt, m[i], gco_in);
         while (rt->gco.stk_n != 0)
-            reached++, gco_holds(rt, rt->gco.stk[--rt->gco.stk_n], gco_in);
-        if (gco_dbg && reached > 1000) {
-            JSObject *p = (JSObject *)m[i];
-            fprintf(stderr, "held: at %u of %u type %d class %d count %d reached %u", i, n, JS_GC_TYPE(p), JS_GC_TYPE(p) ? 0 : p->class_id, r & GCO_COUNT, reached);
-            if (JS_GC_TYPE(p) == 0) for (int q = 0; q < p->shape->prop_count && q < 6; q++) fprintf(stderr, " %u", get_shape_prop(p->shape)[q].atom);
-            fprintf(stderr, "\n");
-        }
+            gco_holds(rt, rt->gco.stk[--rt->gco.stk_n], gco_in);
     }
+    GCO_PART(1);
     for (i = 0; i < n; i++) {
         int r = JS_REF_COUNT(m[i]);
 
@@ -360,6 +348,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         while (rt->gco.stk_n != 0)
             gco_holds(rt, rt->gco.stk[--rt->gco.stk_n], gco_slow);
     }
+    GCO_PART(2);
     if (dead == 0) {
         for (i = 0; i < n; i++) {
             GCO_PF(i, 12, 1);
@@ -373,6 +362,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         if (!(JS_REF_COUNT(m[i]) & (GCO_LIVE | GCO_SLOW)))
             gco_cut(m[i]);
     }
+    GCO_PART(3);
     /* No member is held by one that goes the short way any more, so the counts are what they have to be again. */
     init_list_head(&rt->tmp_obj_list);
     for (i = 0; i < n; i++) {
@@ -396,6 +386,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         list_add_tail(&p->link, &rt->tmp_obj_list);
     }
     n = k;
+    GCO_PART(4);
     /* The registers are pinned: whatever falls to zero is freed at once, as in the reconcile that this is part of. */
     rt->drc_in_reconcile = 1;
     rt->gc_phase = JS_GC_PHASE_DECREF;
@@ -420,10 +411,12 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     rt->malloc_state.malloc_size -= acc.size;
     rt->gc_phase = JS_GC_PHASE_NONE;
     rt->drc_in_reconcile = 0;
+    GCO_PART(5);
     if (slow != 0)
         gcl_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
     if (gcp_busy(rt))
         gcp_dead_free(rt);
+    GCO_PART(6);
     return dead;
 }
 
@@ -478,6 +471,7 @@ static void gco_look(JSRuntime *rt, int age)
     }
     if ((n = rt->gco.n) == 0)
         return;
+    rt->gco.st_part[0] += js_cycles() - t;
     dead = gco_trial(rt, n, &next, age + 1);
     live = n - dead;
     rt->gco.st_n[age]++;
@@ -513,6 +507,7 @@ static void gco_look(JSRuntime *rt, int age)
     }
     t = js_cycles() - t;
     rt->gco.st_t += t;
+    rt->gco.st_look_t += t;
     if (t > rt->gco.st_most)
         rt->gco.st_most = t;
     if (n >= max || t > rt->gcp.slice) {
@@ -523,25 +518,47 @@ static void gco_look(JSRuntime *rt, int age)
     }
 }
 
-static int gco_one;
-/* In a reconcile, the nursery empty, the registers pinned and nothing parked. */
+/* So much was made old since the first cohort of this age became due that nobody has come to yet: 0 if none is due. */
+static size_t gco_behind(JSRuntime *rt, int age)
+{
+    const GCOCohort *c = rt->gco.age[age].first;
+    uint64_t by;
+
+    if (c == NULL || (by = rt->gco.made - c->stamp) < gco_need(rt, age))
+        return 0;
+    return by - gco_need(rt, age) + 1;
+}
+static bool gco_wants(JSRuntime *rt)
+{
+    int age;
+
+    for (age = 0; age < GCO_AGES; age++)
+        if (gco_behind(rt, age) != 0)
+            return true;
+    return false;
+}
+
+/* In a reconcile, the nursery empty, the registers pinned and nothing parked. This has what is left of the reconcile's time, and once a piece. When too much waits
+   it goes on until it has looked at more than was made old since the last time: then no more than that piles up, however fast the program is. */
 static void gco_in_reconcile(JSRuntime *rt)
 {
+    size_t looked = 0, much = max_int64(GCO_MUCH, js_old_size(rt) / 4), behind;
+    uint64_t seen;
     int age;
 
     gco_close(rt);
     if (!gcp_able(rt) || rt->gcp.ending)
         return;
     for (age = 0; age < GCO_AGES; ) {
-        GCOCohort *c = rt->gco.age[age].first;
-
-        if (c == NULL || rt->gco.made - c->stamp < gco_need(rt, age)) {
+        if ((behind = gco_behind(rt, age)) == 0) {
             age++;
             continue;
         }
-        gco_look(rt, age);
-        if (gco_one && gcp_over(rt))
+        if (gcp_over(rt) && looked != 0 && (behind < much || looked > rt->gco.fresh * 2))
             break;
+        seen = rt->gco.st_seen[age];
+        gco_look(rt, age);
+        looked += (rt->gco.st_seen[age] - seen + 1) * 64;       /* about so many bytes */
     }
 }
 
@@ -555,11 +572,27 @@ static void gco_begin(JSRuntime *rt)
     for (i = 0; i < GCO_AGES; i++)
         rt->gco.age[i].first = rt->gco.age[i].last = NULL;
     gco_dbg = js_env("GCO_DBG") != NULL;
-    gco_one = js_env("GCO_ONE") != NULL;
+
     rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : 4) << 20;
     rt->gco.fixed = js_env("GCO_W") != NULL;
     rt->gco.max = 8000;
     rt->gco.on = rt->gco.mixed = true;
+}
+
+static void gco_note_stop(JSRuntime *rt, uint64_t t)
+{
+    int i = 0;
+
+    while (i < 7 && t > (uint64_t)3000000 << i)
+        i++;
+    rt->gco.st_stops[i]++;
+    rt->gco.st_rec += t;
+    rt->gco.st_young_t += rt->gcp.young_t;
+    if (t > rt->gco.st_young)
+        rt->gco.st_young = t;
+    if (gco_dbg && t > 15000000)
+        fprintf(stderr, "held: stop %.2f ms: nursery %.2f (%u of %u lived), freeing %u parked %.2f, looks %.2f, room %u\n", t / 3e6, rt->gcp.young_t / 3e6, rt->gco.st_young_n,
+                rt->gco.st_young_c, rt->gco.st_dead_n, rt->gco.st_dead_t / 3e6, rt->gco.st_look_t / 3e6, rt->nursery ? rt->nursery->max : 0);
 }
 
 static void gco_stats(JSRuntime *rt)
@@ -568,6 +601,17 @@ static void gco_stats(JSRuntime *rt)
 
     if (!rt->gco.on)
         return;
+    {
+        static const char *const what[] = { "find", "live", "special", "cut", "sort", "free", "free special" };
+        fprintf(stderr, "gc age parts, G cycles: nursery %.3f, parked %.3f (%" PRIu64 " objects)", rt->gco.st_young_t / 1e9, rt->gco.st_dead_all / 1e9, rt->gco.st_dead_nall);
+        for (i = 0; i < 7; i++)
+            fprintf(stderr, ", %s %.3f", what[i], rt->gco.st_part[i] / 1e9);
+        fprintf(stderr, "\n");
+    }
+    fprintf(stderr, "gc age stops up to 1 2 4 8 ... ms:");
+    for (i = 0; i < 8; i++)
+        fprintf(stderr, " %" PRIu64, rt->gco.st_stops[i]);
+    fprintf(stderr, "; longest %.2f ms, all %.3f G, of it nursery %.3f G; its room now %u chunks\n", rt->gco.st_young / 3e6, rt->gco.st_rec / 1e9, rt->gco.st_young_t / 1e9, rt->nursery ? rt->nursery->max : 0);
     for (i = 0; i < GCO_AGES; i++)
         fprintf(stderr, "gc age %d: %" PRIu64 " looks, %" PRIu64 " objects, %" PRIu64 " garbage\n", i, rt->gco.st_n[i], rt->gco.st_seen[i], rt->gco.st_dead[i]);
     fprintf(stderr, "gc ages: %.3f G cycles, longest %.2f ms, made old %.1f MB, wait %.1f MB, at most %u objects\n", (double)rt->gco.st_t / 1e9,

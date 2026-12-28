@@ -469,6 +469,7 @@ static void gcp_give_up(JSRuntime *rt)
 /* When a search of the whole heap is due (gcp_due), and how much of the time it gets. Each search looks at every object, so the heap has to grow by a part of what
    lives, and by some MB because a small heap grows by that all the time. Most garbage in cycles is found near suspects, for less. */
 #define GCP_GROW (gcp_small ? 5 : 25)   /* in percent: the heap is so much larger than what the last search left, and there is time */
+#define GCO_FLOOR ((size_t)(gcp_small ? 0 : 24) << 20)   /* so much more when garbage is looked for by age (quickjs-gcage.inc) */
 #define GCP_FLOOR ((size_t)(gcp_small ? 1 : 8) << 20)   /* ... and by so many bytes */
 #define GCP_BOUND 100           /* in percent: then it is searched whatever time that takes */
 #define GCP_SHARE 16            /* else the searches have one part in so many of the time */
@@ -1210,8 +1211,8 @@ static bool gcp_due(JSRuntime *rt)
     grow = after / 100 * GCP_GROW << rt->gcp.idle;
     bound = after / 100 * GCP_BOUND;
     if (rt->gco.on) {           /* garbage that does not get old is found without it */
-        grow = bound + 2 * rt->gco.wait;
-        bound = 2 * bound + 2 * rt->gco.wait;
+        grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
+        bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
         size = js_old_size(rt);
     }
     if (size < after + (grow < bound ? grow : bound) + GCP_FLOOR)
@@ -1297,6 +1298,7 @@ static bool gcp_leave_now(JSRuntime *rt)
     return true;
 }
 
+static bool gco_wants(JSRuntime *rt);
 /* What only a reconcile can do is worth one now. It empties the nursery, and what had no time to die there is made old: so not in the middle of its time,
    unless nothing has happened for a tenth of a second or the heap has grown by an eighth since nothing was left to be freed. */
 static bool gcp_worth(JSRuntime *rt)
@@ -1406,7 +1408,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         gcw_leave(rt);
         if (gcp_leave_now(rt))
             return -1;
-        empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt));
+        empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (rt->gco.on && gco_wants(rt) && gcp_worth(rt));
 
         if (!empty && !((rt->gcp.more || rt->gcp.fell || gcw_wants(rt) || gcp_due(rt)) &&
                         (gcp_has_rest(rt) || rt->gcp.leaving || gcw_open(rt) || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))
