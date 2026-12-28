@@ -4723,18 +4723,61 @@ static inline void *arena_get_block(JSArena *ar, unsigned int idx,
 
 /* The span of addresses the allocator has ever returned a block from, so the native-stack scan can skip a word that cannot point into a heap block
    (a return address, a stack address, a small integer). A block only ever lies inside it. */
-static uintptr_t js_heap_lo = ~(uintptr_t)0, js_heap_hi;
-/* Runtimes on other threads widen the span at the same time: an update lost there would leave a block outside it, and the scan would miss its
-   root. A block is new memory far less often than the span already holds it, so the test is a plain load and only a widening takes a CAS. */
-static inline void js_heap_note(const void *p, size_t size)
+typedef struct JSHeapSpan {
+    uintptr_t lo, hi;
+} JSHeapSpan;
+#define JS_HEAP_SPAN_NONE { ~(uintptr_t)0, 0 }
+static JSHeapSpan js_heap_all = JS_HEAP_SPAN_NONE;
+/* The same for each part of 4 GB that has blocks. An allocator that takes memory from below the libraries and from the program's own end has blocks
+   on both sides of the native stack, and then nothing on the stack lies outside the one span. */
+enum { JS_HEAP_PARTS = 6 };
+static uint32_t js_heap_part[JS_HEAP_PARTS];    /* js_heap_page of its addresses; 0: not in use */
+static JSHeapSpan js_heap_span[JS_HEAP_PARTS] = { JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE, JS_HEAP_SPAN_NONE,
+                                                  JS_HEAP_SPAN_NONE };
+static uint32_t js_heap_many;                   /* there are more parts than that: only the one span holds all */
+
+static inline uint32_t js_heap_page(uintptr_t a)
 {
-    uintptr_t a = (uintptr_t)p, e = a + size, o;
-    o = __atomic_load_n(&js_heap_lo, __ATOMIC_RELAXED);
-    while (a < o && !__atomic_compare_exchange_n(&js_heap_lo, &o, a, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+#if INTPTR_MAX > INT32_MAX
+    return (uint32_t)(a >> 32) + 1;
+#else
+    return 1;
+#endif
+}
+
+/* Runtimes on other threads widen a span at the same time: an update lost there would leave a block outside it, and the scan would miss its
+   root. A block is new memory far less often than the span already holds it, so the test is a plain load and only a widening takes a CAS. */
+static inline void js_heap_widen(JSHeapSpan *s, uintptr_t a, uintptr_t e)
+{
+    uintptr_t o = __atomic_load_n(&s->lo, __ATOMIC_RELAXED);
+
+    while (a < o && !__atomic_compare_exchange_n(&s->lo, &o, a, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
-    o = __atomic_load_n(&js_heap_hi, __ATOMIC_RELAXED);
-    while (e > o && !__atomic_compare_exchange_n(&js_heap_hi, &o, e, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+    o = __atomic_load_n(&s->hi, __ATOMIC_RELAXED);
+    while (e > o && !__atomic_compare_exchange_n(&s->hi, &o, e, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         ;
+}
+
+static void js_heap_note(const void *p, size_t size)
+{
+    uintptr_t a = (uintptr_t)p, e = a + size;
+    uint32_t page, last = js_heap_page(e - 1);
+    int i;
+
+    js_heap_widen(&js_heap_all, a, e);
+    for (page = js_heap_page(a); page <= last; page++) {
+        for (i = 0; i < JS_HEAP_PARTS; i++) {
+            uint32_t k = __atomic_load_n(&js_heap_part[i], __ATOMIC_RELAXED);
+
+            if (k == page || (k == 0 && (__atomic_compare_exchange_n(&js_heap_part[i], &k, page, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) || k == page)))
+                break;
+        }
+        /* a block over the end of a part is in the spans of both */
+        if (i < JS_HEAP_PARTS)
+            js_heap_widen(&js_heap_span[i], a, e);
+        else
+            __atomic_store_n(&js_heap_many, 1, __ATOMIC_RELAXED);
+    }
 }
 
 #if JS_ARENA_REGIONS
@@ -16911,35 +16954,81 @@ static void ss_scan_coro_frames(JSRuntime *rt, uintptr_t lo, uintptr_t hi)
 #ifndef SS_NO_ASAN
 #define SS_NO_ASAN
 #endif
-/* Goes over words of the stack that point neither into the nursery nor between the lowest and the highest block of the heap: small numbers, tagged
-   values, return addresses. Four at a time, by the upper halves; one that is not told apart that way is left to the caller. */
-static inline SS_NO_ASAN __attribute__((always_inline)) uintptr_t *ss_skip(uintptr_t *w, uintptr_t *end)
+/* The upper halves of the addresses that the scan looks for: those of the nursery and of the parts of the heap. */
+typedef struct SSHalves {
+    uint32_t v[4][4];           /* each four times */
+    int none;                   /* there are more: every word is looked at */
+} SSHalves;
+
+static void ss_halves(SSHalves *q)
+{
+    int i, k, n = 0;
+
+    memset(q, 0, sizeof(*q));
+#if INTPTR_MAX > INT32_MAX
+    for (i = -1; i < JS_HEAP_PARTS; i++) {
+        uint32_t page = i < 0 ? js_heap_page((uintptr_t)Y_BASE) : __atomic_load_n(&js_heap_part[i], __ATOMIC_RELAXED);
+
+        if (page == 0 || (i >= 0 && page == js_heap_page((uintptr_t)Y_BASE)))
+            continue;
+        if (n == 4) {
+            q->none = 1;
+            return;
+        }
+        for (k = 0; k < 4; k++)
+            q->v[n][k] = page - 1;
+        n++;
+    }
+    for (; n < 4; n++)
+        memcpy(q->v[n], q->v[0], sizeof(q->v[0]));
+#endif
+    q->none = js_heap_many;
+}
+
+/* Whether a block of the heap can be at `v`. */
+static inline bool ss_in_heap(uintptr_t v)
+{
+    uint32_t page = js_heap_page(v);
+    int i;
+
+    if (unlikely(js_heap_many))
+        return v - js_heap_all.lo < js_heap_all.hi - js_heap_all.lo;
+    for (i = 0; i < JS_HEAP_PARTS && js_heap_part[i] != 0; i++)
+        if (js_heap_part[i] == page)
+            return v - js_heap_span[i].lo < js_heap_span[i].hi - js_heap_span[i].lo;
+    return false;
+}
+
+/* Goes over words of the stack that point neither into the nursery nor to a part of the heap: small numbers, tagged values, addresses on the stack
+   itself. Four at a time, by the upper halves; one that is not told apart that way is left to the caller. */
+static inline SS_NO_ASAN __attribute__((always_inline)) uintptr_t *ss_skip(uintptr_t *w, uintptr_t *end, const SSHalves *q)
 {
 #if defined(JS_SIMD) && INTPTR_MAX > INT32_MAX
-    uintptr_t a = js_heap_lo < Y_BASE ? js_heap_lo : (uintptr_t)Y_BASE, b = js_heap_hi > Y_BASE ? js_heap_hi : (uintptr_t)Y_BASE;
+    if (unlikely(q->none))
+        return w;
 #if defined(__SSE2__)
-    __m128i lo = _mm_set1_epi32((int)(a >> 32)), hi = _mm_set1_epi32((int)(b >> 32));       /* both below 2^31: user addresses have 47 bits */
-
     for (; end - w >= 4; w += 4) {
         __m128i x = _mm_loadu_si128((const __m128i *)w), y = _mm_loadu_si128((const __m128i *)(w + 2));
         __m128i h = _mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(x), _mm_castsi128_ps(y), _MM_SHUFFLE(3, 1, 3, 1)));
-        int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(_mm_cmplt_epi32(h, lo), _mm_cmpgt_epi32(h, hi)))) ^ 15;
+        __m128i a = _mm_or_si128(_mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[0])), _mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[1])));
+        __m128i b = _mm_or_si128(_mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[2])), _mm_cmpeq_epi32(h, _mm_loadu_si128((const __m128i *)q->v[3])));
+        int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(a, b)));
 
         if (m != 0)
             return w + ctz32((unsigned)m);
     }
 #else
-    uint32x4_t lo = vdupq_n_u32((uint32_t)(a >> 32)), hi = vdupq_n_u32((uint32_t)(b >> 32));
-
     for (; end - w >= 4; w += 4) {
         uint32x4_t h = vuzp2q_u32(vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)w)), vreinterpretq_u32_u64(vld1q_u64((const uint64_t *)w + 2)));
 
-        if (vmaxvq_u32(vandq_u32(vcgeq_u32(h, lo), vcleq_u32(h, hi))) != 0)
+        if (vmaxvq_u32(vorrq_u32(vorrq_u32(vceqq_u32(h, vld1q_u32(q->v[0])), vceqq_u32(h, vld1q_u32(q->v[1]))),
+                                 vorrq_u32(vceqq_u32(h, vld1q_u32(q->v[2])), vceqq_u32(h, vld1q_u32(q->v[3]))))) != 0)
             break;
     }
 #endif
 #else
     (void)end;
+    (void)q;
 #endif
     return w;
 }
@@ -16949,6 +17038,7 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     uintptr_t lo, hi = rt->stack_top, *w;
     uint32_t i, k;
     struct list_head *el;
+    SSHalves q;
     __builtin_unwind_init();
 #if defined(__x86_64__)
     __asm__ volatile("mov %%rsp, %0" : "=r"(lo));
@@ -16965,18 +17055,19 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     ss_sw_sorted = 0;
     memset(ss_bl, 0, sizeof ss_bl);
     if (++ss_hep == 0) { memset(ss_hs, 0, sizeof ss_hs); ss_hep = 1; }
+    ss_halves(&q);
     w = (uintptr_t *)(lo & ~(uintptr_t)7);
     ss_stat[0] += (hi - (uintptr_t)w) / sizeof(*w);
     for (; (uintptr_t)w < hi; w++) {
         uintptr_t v;
 
-        w = ss_skip(w, (uintptr_t *)hi);
+        w = ss_skip(w, (uintptr_t *)hi, &q);
         if ((uintptr_t)w >= hi)
             break;
         v = *w;
         if (Y_REG((void *)v) && ss_young_word(rt->nursery, v))
             continue;
-        if (ss_on == 1 && (v - js_heap_lo < js_heap_hi - js_heap_lo || Y_REG((void *)v))) {
+        if (ss_on == 1 && (ss_in_heap(v) || Y_REG((void *)v))) {
             if (!y_table_room(&ss_sw, &ss_sw_cap, ss_sw_n + 1, 4096)) { ss_failed = true; return; }
             ss_sw[ss_sw_n++] = v; ss_stat[2]++;
             if (ss_sw_n <= (1u << (SS_HT_BITS - 1))) ss_hadd(v);
