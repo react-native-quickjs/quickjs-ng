@@ -3401,6 +3401,36 @@ uint32_t jb_split(JB *jb, uint32_t cond, uint32_t *taken)
     return f;
 }
 
+/* What a branch on the way to the current block has found the condition to be: 1 or 0, or -1 when there was none. `a || b` tests `a` once for itself
+   and, where `b` was never needed, once more for what the whole is used for. */
+static int found_before(JB *jb, uint32_t cond)
+{
+    enum { FAR = 16 };
+    const JGraph *g = jb->g;
+    uint32_t b = jb->cur, i;
+    int not = 0;
+
+    for (; jj_at(jb->g, cond)->op == J_BNOT; not ^= 1)
+        cond = jj_at(jb->g, cond)->in[0];
+    for (i = 0; i < FAR && b != JN_NONE && b != 0; b = g->b.v[b].idom, i++) {
+        const JNode *br;
+        uint32_t q, c;
+        int yes;
+
+        if (g->b.v[b].npreds != 1)
+            continue;
+        q = g->pool.v[g->b.v[b].preds];
+        if (g->b.v[q].last == JN_NONE || (br = jj_at(jb->g, g->b.v[q].last))->op != J_BRANCH || g->b.v[q].succ[0] == g->b.v[q].succ[1])
+            continue;
+        yes = g->b.v[q].succ[0] == b;
+        for (c = br->in[0]; jj_at(jb->g, c)->op == J_BNOT; yes ^= 1)
+            c = jj_at(jb->g, c)->in[0];
+        if (c == cond)
+            return yes ^ not;
+    }
+    return -1;
+}
+
 /* A conditional branch of the program. */
 static void branch(JB *jb, uint32_t cond, uint32_t tgt)
 {
@@ -3410,6 +3440,7 @@ static void branch(JB *jb, uint32_t cond, uint32_t tgt)
     const uint8_t *fb = in->fn->fb;
     int never_t = !JF_BR_TAKEN(fb, pc) && JF_BR_NEXT(fb, pc), never_f = JF_BR_TAKEN(fb, pc) && !JF_BR_NEXT(fb, pc);
     uint32_t next = jb->ins->next;
+    int found;
 
     if (jb->cur == JN_NONE || jb->g->failed || jb->dead)
         return;
@@ -3425,6 +3456,11 @@ static void branch(JB *jb, uint32_t cond, uint32_t tgt)
     c = jj_at(jb->g, cond);
     if (c->op == J_CONST_BOOL) {
         edge_to(jb, c->aux ? tgt : next, pc);
+        return;
+    }
+    found = found_before(jb, cond);
+    if (found >= 0) {
+        edge_to(jb, found ? tgt : next, pc);
         return;
     }
     env = in->env;
