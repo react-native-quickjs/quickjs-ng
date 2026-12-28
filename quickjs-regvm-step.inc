@@ -5933,7 +5933,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
                 else if (type == JS_THROW_VAR_REFUSED)
                     js_throw_refused(ctx, atom);
                 else
-                    JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
+                    js_throw_call_target(ctx, type);
                 goto exception;
             }
  exception:

@@ -39234,6 +39234,28 @@ static __exception int regvm_cmp_take(JSContext *ctx, int sub, JSValue a,
 #define JS_THROW_ERROR_ITERATOR_THROW 4
 #define JS_THROW_VAR_HIDDEN           5 /* a debugger evaluates a name whose variable cannot be reached */
 #define JS_THROW_VAR_REFUSED          6 /* ... or declares one that the frame has no place for */
+/* a call where a variable or property is needed, in sloppy code; the texts of the errors are those of the parser */
+#define JS_THROW_CALL_ASSIGNED        7
+#define JS_THROW_CALL_INCREMENTED     8
+#define JS_THROW_CALL_FOR             9
+
+static no_inline void js_throw_call_target(JSContext *ctx, int type)
+{
+    switch (type) {
+    case JS_THROW_CALL_ASSIGNED:
+        JS_ThrowReferenceError(ctx, "invalid assignment left-hand side");
+        break;
+    case JS_THROW_CALL_INCREMENTED:
+        JS_ThrowReferenceError(ctx, "invalid increment/decrement operand");
+        break;
+    case JS_THROW_CALL_FOR:
+        JS_ThrowReferenceError(ctx, "invalid for in/of left hand-side");
+        break;
+    default:
+        JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
+        break;
+    }
+}
 
 #if JS_ENABLE_DEBUGGER
 static JS_PRINTF_FORMAT_ATTR(3, 4) int js_debug_refuse(JSContext *ctx, JSErrorEnum kind, const char *fmt, ...);
@@ -51255,7 +51277,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 else if (type == JS_THROW_VAR_REFUSED)
                     js_throw_refused(ctx, atom);
                 else
-                    JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
+                    js_throw_call_target(ctx, type);
                 goto exception;
             }
             L_ROP_object_template: {
@@ -54351,7 +54373,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     else if (type == JS_THROW_VAR_REFUSED)
                         js_throw_refused(ctx, atom);
                     else
-                        JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
+                        js_throw_call_target(ctx, type);
                     goto exception;
                 }
 
@@ -56917,7 +56939,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 else if (type == JS_THROW_VAR_REFUSED)
                     js_throw_refused(ctx, atom);
                 else
-                    JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
+                    js_throw_call_target(ctx, type);
             }
             goto exception;
 
@@ -62482,6 +62504,7 @@ typedef struct JSFunctionDef {
 
     DynBuf byte_code;
     int last_opcode_pos; /* negative if no last opcode: -1, or LAST_OPCODE_PRIVATE_CHAIN */
+    int template_call_pos; /* the last call of a template's tag, or 0 */
 #define LAST_OPCODE_PRIVATE_CHAIN (-2) /* after an optional chain that ends in a private name */
     int source_loc_pos; /* the OP_source_loc whose position the next instruction has, or -1 if it is not known (emit_source_loc_at) */
 #if QJS_EMBED || JS_ENABLE_DEBUGGER
@@ -69704,6 +69727,28 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
     case OP_get_super_value:
         depth = 3;
         break;
+    case OP_call:
+    case OP_call_method:
+    case OP_apply:
+    case OP_scope_eval:
+    case OP_scope_apply_eval:
+        /* Sloppy code may have a call there, which is an error only when it has returned (web compatibility of ECMA-262); a template with a
+           tag, a pattern and a logical assignment may not. */
+        if (fd->is_strict_mode || fd->last_opcode_pos == fd->template_call_pos || tok == '[' || tok == '{' ||
+            (tok >= TOK_LAND_ASSIGN && tok <= TOK_DOUBLE_QUESTION_MARK_ASSIGN))
+            goto invalid_lvalue;
+        if (opcode == OP_apply && get_u16(fd->byte_code.buf + fd->last_opcode_pos + 1) != 0)
+            goto invalid_lvalue; /* new f(...x) */
+        emit_op(s, OP_throw_error);
+        emit_atom(s, JS_ATOM_empty_string);
+        emit_u8(s, tok == TOK_FOR ? JS_THROW_CALL_FOR : tok == TOK_INC || tok == TOK_DEC ? JS_THROW_CALL_INCREMENTED : JS_THROW_CALL_ASSIGNED);
+        /* what follows is never run: a property of the call's value */
+        emit_op(s, OP_get_field);
+        emit_atom(s, JS_ATOM_empty_string);
+        opcode = OP_get_field;
+        name = JS_ATOM_empty_string;
+        depth = 1;
+        break;
     default:
     invalid_lvalue:
         /* the last opcode may be missing */
@@ -71368,6 +71413,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     }
                     break;
                 }
+                if (call_type == FUNC_CALL_TEMPLATE)
+                    fd->template_call_pos = fd->last_opcode_pos;
             }
             /* as the operand of another 'new', arguments that follow are that one's */
             if (call_type == FUNC_CALL_NEW)
