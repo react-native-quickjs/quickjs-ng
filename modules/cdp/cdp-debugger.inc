@@ -27,7 +27,7 @@ static void update_armed(QJSCDPAgent *agent) {
   JS_SetDebugWasm(agent->rt, armed);
   armed = armed && (agent->nplaces || agent->step != STEP_NONE ||
                     agent->pause_next || agent->pause_task || agent->waits_for ||
-                    agent->ninstrumented || agent->restarting || agent->no_memory || agent->pause_async || agent->to_place.script);
+                    agent->ninstrumented || agent->restarting || agent->terminating || agent->no_memory || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
     JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed && agent->tracing);
 }
@@ -1398,6 +1398,7 @@ static void on_run_end(JSContext *ctx, void *opaque) {
 /* What runs is ended from outside: what waits for its turn never gets it. */
 static void end_run(QJSCDPAgent *agent) {
   agent->ended = true;
+  update_armed(agent);
   JS_SetDebugRunEndHandler(agent->rt, on_run_end, agent);
   JS_DropPendingJobs(agent->rt);
 }
@@ -1721,6 +1722,15 @@ static int on_statement(
   if (agent->paused || agent->dead || agent->quiet) return 0;
   /* the pause was in a function of the embedder, which could not end the frames itself */
   if (agent->restarting) return throw_end(agent, ctx);
+  if (agent->terminating) {
+    /* the end can have been asked for in what the agent ran for itself, and that is over */
+    if (agent->busy == 0 && run_is_over(agent)) {
+      forget_end(agent);
+    } else {
+      end_run(agent);
+      return throw_end(agent, ctx);
+    }
+  }
   if (JS_GetFrameInfoAtLevel(ctx, 0, &f) < 0) return 0;
   const Context *c = context_of(agent, ctx);
   const int group = c ? c->group : 0;

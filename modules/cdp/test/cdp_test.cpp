@@ -1293,6 +1293,29 @@ TEST_F(CDPWaitTest, AnEvaluationWithoutSideEffectsReadsOnlyWhatChangesNothing) {
   EXPECT_EQ(pauses(), 0);
 }
 
+// The program is ended in a getter that the agent asked, for the report of a rejected promise: what rejected it ends too, at its next statement.
+TEST_F(CDPWaitTest, AnEndInsideOfTheAgentEndsTheProgram) {
+  JS_SetHostPromiseRejectionTracker(rt_, [](JSContext *ctx, JSValueConst, JSValueConst reason, bool handled, void *agent) {
+    if (!handled) qjs_cdp_exception_thrown(static_cast<QJSCDPAgent *>(agent), ctx, reason, false);
+  }, agent_);
+  QJSCDPSession *s = qjs_cdp_connect(agent_, 0, this, nullptr, true);
+  ASSERT_NE(s, nullptr);
+  static const char enable[] = R"J({"id":4,"method":"Runtime.enable"})J";
+  qjs_cdp_dispatch(s, enable, sizeof(enable) - 1);
+  answers_ = {R"J({"id":5,"method":"Runtime.terminateExecution"})J", R"J({"id":6,"method":"Debugger.resume"})J"};
+  static const char source[] = "var after = 1, once = true; const e = new Error('b');\n"
+                               "Object.setPrototypeOf(e, {get name() { if (once) { once = false; debugger; for (;;) {} } return 'E'; }});\nPromise.reject(e);\nafter = 2;";
+  JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "end.js", JS_EVAL_TYPE_GLOBAL);
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_TRUE(JS_IsException(v));
+  JS_FreeValue(ctx_, v);
+  JS_FreeValue(ctx_, JS_GetException(ctx_));
+  EXPECT_EQ(run("after", "after.js"), 1);
+  EXPECT_EQ(run("after = 3; after", "next.js"), 3);
+  JS_SetHostPromiseRejectionTracker(rt_, nullptr, nullptr);
+  qjs_cdp_disconnect(s);
+}
+
 TEST_F(CDPWaitTest, TheScopeOfAModuleIsAllOfIt) {
   static const char source[] = "export let m = 1;\ndebugger;\nm;";
   JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "whole.mjs", JS_EVAL_TYPE_MODULE);

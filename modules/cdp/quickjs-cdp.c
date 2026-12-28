@@ -355,6 +355,7 @@ static QJSCDPAgent *agents;
 
 static void destroy_agent(QJSCDPAgent *agent);
 static void sweep_sessions(QJSCDPAgent *agent);
+static void update_armed(QJSCDPAgent *agent);
 
 /* The agent can be freed by what it calls, and a session end: their memory goes
    when the last call has returned. */
@@ -363,6 +364,7 @@ static void enter(QJSCDPAgent *agent) { agent->busy++; }
 /* Nothing is ended any more. */
 static void forget_end(QJSCDPAgent *agent) {
   agent->terminating = agent->ended = false;
+  update_armed(agent);
   JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
 }
 
