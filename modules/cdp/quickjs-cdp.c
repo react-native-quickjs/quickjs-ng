@@ -59,6 +59,8 @@ typedef struct {
   bool alive;        /* for forget_scripts() */
   bool instrumented; /* the program stops before it runs */
   bool have_stops;
+  bool older;        /* than the debugger: its functions have no stops before need_stops() */
+  bool told;         /* its text is from the embedder */
   JSDebugStop *stops;
   int nstops;
 } Script;
@@ -265,6 +267,9 @@ struct QJSCDPAgent {
   Context *gone; /* taken out, but a call may still hold them */
   Script **scripts;
   int nscripts;
+  bool knows;        /* the scripts there are */
+  bool listing;      /* it is told of older ones */
+  bool tracing;      /* new code gets stops */
   double new_text; /* how much text came since somebody looked for scripts that are gone */
   Script hidden[64]; /* the numbers of the agent's own latest scripts */
   unsigned next_hidden;
@@ -409,6 +414,9 @@ static JSValue run_internal(
 static void start_timeout(QJSCDPAgent *agent, double ms);
 static void stop_timeout(QJSCDPAgent *agent);
 static void watch_exceptions(QJSCDPAgent *agent);
+static void know_scripts(QJSCDPAgent *agent);
+static void forget_known(QJSCDPAgent *agent);
+static void update_tracing(QJSCDPAgent *agent);
 static void let_go(Session *s);
 static void set_async_depth(Session *s, int depth);
 static uint32_t record_stack(
@@ -652,6 +660,7 @@ static bool check_params(Session *s, int id, const char *spec, const Json *param
 static void dispatch(Session *s, const char *text, size_t len) {
   QJSCDPAgent *agent = s->agent;
   if (run_is_over(agent)) forget_end(agent);
+  know_scripts(agent);
   Json *m = json_parse(text, len);
   if (!m || m->kind != J_OBJECT) {
     /* nobody can be told which request this was */
@@ -736,6 +745,8 @@ QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
   agent->thrown.value = JS_UNINITIALIZED;
   agent->keep_messages = true;
   agent->max_stacks = MAX_ASYNC_STACKS;
+  /* else nothing is done before a frontend asks for something: what the agent needs then the runtime remembers */
+  agent->knows = agent->tracing = !JS_KeepsScripts(rt);
   js_mutex_init(&agent->lock);
   js_cond_init(&agent->cond);
   agent->next_agent = agents;
@@ -796,7 +807,7 @@ int qjs_cdp_context_created(
     return 0;
   }
   agent->contexts[agent->ncontexts++] = c;
-  JS_SetDebugTraceHandler(ctx, on_statement, agent);
+  if (agent->tracing) JS_SetDebugTraceHandler(ctx, on_statement, agent);
   update_armed(agent);
   watch_exceptions(agent);
   enter(agent);
@@ -806,6 +817,7 @@ int qjs_cdp_context_created(
     add_bindings_to(s, c);
     report_context(s, c);
   }
+  if (agent->knows) JS_ListKeptScripts(ctx, on_script, agent);
   leave(agent);
   return id;
 }
@@ -821,6 +833,7 @@ static void drop_context(QJSCDPAgent *agent, Context *c, bool tell) {
   JSContext *ctx = JS_DupContext(c->ctx);
   enter(agent);
   unhook(ctx);
+  JS_DropDebugStops(ctx);
   for (int i = 0; i < agent->ncontexts; i++)
     if (agent->contexts[i] == c) {
       memmove(agent->contexts + i, agent->contexts + i + 1,
@@ -1074,6 +1087,7 @@ static void close_session(Session *s) {
   }
   s->ncompiled = 0;
   watch_exceptions(agent);
+  forget_known(agent);
 }
 
 static void free_session(Session *s) {
@@ -1481,6 +1495,7 @@ uint32_t qjs_cdp_script_loaded_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *url, const char *source) {
   const Context *c = agent->dead ? NULL : context_of(agent, ctx);
   if (!c) return 0;
+  know_scripts(agent);
   const char *name = url ? url : "", *text = source ? source : "";
   const size_t len = strlen(text);
   for (int i = agent->nscripts - 1; i >= 0; i--) {
@@ -1491,6 +1506,7 @@ uint32_t qjs_cdp_script_loaded_in(
       k->source = copy_string(text);
       k->len = k->source ? len : 0;
       k->bytecode = false;
+      k->told = true;
       *k->hash = 0;
       measure_script(k);
       return k->id;

@@ -29,7 +29,7 @@ static void update_armed(QJSCDPAgent *agent) {
                     agent->pause_next || agent->pause_task || agent->waits_for ||
                     agent->ninstrumented || agent->restarting || agent->pause_async || agent->to_place.script);
   for (int i = 0; i < agent->ncontexts; i++)
-    JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed);
+    JS_SetDebugTraceArmed(agent->contexts[i]->ctx, armed && agent->tracing);
 }
 
 /* ---- scripts ---- */
@@ -234,6 +234,23 @@ static void script_place(const Script *k, int64_t offset, int *line, int *col) {
   while (start < at) *col += next_char(&start, at) >= 0x10000 ? 2 : 1;
 }
 
+static void keep_stops(Script *k, const JSDebugStop *stops, int n) {
+  free(k->stops);
+  k->nstops = 0;
+  k->stops = n > 0 ? malloc(sizeof(*stops) * (size_t)n) : NULL;
+  for (int i = 0; k->stops && i < n; i++) {
+    JSDebugStop *last = k->nstops ? &k->stops[k->nstops - 1] : NULL;
+    if (last && last->line == stops[i].line && last->col == stops[i].col &&
+        last->func_line == stops[i].func_line &&
+        last->func_col == stops[i].func_col) {
+      /* one place for the frontend: the call at the start of a statement */
+      if (last->kind == 0) last->kind = stops[i].kind;
+    } else {
+      k->stops[k->nstops++] = stops[i];
+    }
+  }
+}
+
 /* Where the program can stop in the script, in the order of its text. What the
    engine has of code that ran once goes with the code, so the text is compiled
    again when somebody asks later. */
@@ -251,6 +268,14 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     return;
   }
   k->have_stops = true;
+  if (k->older) {
+    agent->quiet++;
+    const int n = JS_AddDebugStops(ctx, k->id, &stops);
+    agent->quiet--;
+    keep_stops(k, stops, n);
+    js_free(ctx, stops);
+    return;
+  }
   if (!k->fresh && !k->module && k->source) {
     /* an exception of the program's can be on its way */
     const bool had = JS_HasException(ctx);
@@ -277,23 +302,17 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     if (had) JS_Throw(ctx, outer);
   }
   const int n = JS_GetDebugStops(ctx, id, &stops);
-  if (n > 0 && (k->stops = malloc(sizeof(*stops) * (size_t)n))) {
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-      JSDebugStop *last = m ? &k->stops[m - 1] : NULL;
-      if (last && last->line == stops[i].line && last->col == stops[i].col &&
-          last->func_line == stops[i].func_line &&
-          last->func_col == stops[i].func_col) {
-        /* one place for the frontend: the call at the start of a statement */
-        if (last->kind == 0) last->kind = stops[i].kind;
-      } else {
-        k->stops[m++] = stops[i];
-      }
-    }
-    k->nstops = m;
-  }
+  if (n > 0) keep_stops(k, stops, n);
   js_free(ctx, stops);
   JS_FreeValue(ctx, again);
+}
+
+/* The program is to stop wherever it goes next. */
+static void need_all_stops(QJSCDPAgent *agent, int group) {
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->older && k->group == group) need_stops(agent, k);
+  }
 }
 
 /* The first place at or behind it where the program can stop, in the innermost
@@ -676,7 +695,7 @@ static void forget_scripts(QJSCDPAgent *agent) {
   for (int i = 0; i < agent->nscripts; i++) {
     Script *k = agent->scripts[i];
     /* of the others the engine does not know which are left */
-    k->collected = !k->alive && !k->wasm && !k->bytecode && !k->fresh && k->id < FIRST_TOLD_SCRIPT;
+    k->collected = !k->alive && !k->wasm && !k->bytecode && !k->fresh && !k->older && k->id < FIRST_TOLD_SCRIPT;
     if (k->collected) size += k->units * 2.0;
   }
   for (const Session *s = agent->sessions; s; s = s->next)
@@ -706,6 +725,8 @@ static void on_script(const JSDebugScript *info, void *opaque) {
     agent->last_hidden = info->id;
     return;
   }
+  /* the runtime remembers it for when somebody is there */
+  if (!agent->knows || script_by_id(agent, info->id)) return;
   if (info->wasm && on_known_wasm(agent, c, info)) return;
   if (info->failed) agent->failed_script = info->id;
   else if (!info->wasm) agent->last_script = info->id;
@@ -727,6 +748,7 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   k->id = info->id;
   k->context = c->id;
   k->group = c->group;
+  k->older = info->older && !info->wasm && k->id < FIRST_TOLD_SCRIPT;
   if (info->wasm) describe_wasm(k, info);
   else describe_text(agent, k, info);
   /* before it is in the list: it has no function yet */
@@ -746,14 +768,70 @@ static void on_script(const JSDebugScript *info, void *opaque) {
   for (; at > 0 && agent->scripts[at - 1]->id > k->id; at--) agent->scripts[at] = agent->scripts[at - 1];
   agent->scripts[at] = k;
   enter(agent);
-  k->fresh = k->id < FIRST_TOLD_SCRIPT;
+  k->fresh = k->id < FIRST_TOLD_SCRIPT && !agent->listing;
   EACH_SESSION(s, agent, c->group) {
     if (!s->debugger_enabled) continue;
-    announce_script(s, k, info->ctx);
-    instrument(s, k);
+    announce_script(s, k, agent->listing ? NULL : info->ctx);
+    if (!agent->listing) instrument(s, k);
   }
   k->fresh = false;
   leave(agent);
+}
+
+/* ---- a frontend comes and goes ----
+
+   With JS_KeepScripts() the runtime remembers the scripts, and the program runs
+   as if there were no agent until a frontend asks for something. Then the agent
+   has the runtime tell of them. New code gets stops, and that of the program has
+   to be able to, while a session has the debugger on or counts what runs. */
+
+static void know_scripts(QJSCDPAgent *agent) {
+  if (agent->knows || agent->dead) return;
+  agent->knows = agent->listing = true;
+  for (int i = 0; i < agent->ncontexts; i++) JS_ListKeptScripts(agent->contexts[i]->ctx, on_script, agent);
+  agent->listing = false;
+}
+
+/* The last session has gone, and the texts can go. Those of the embedder nobody else has. */
+static void forget_known(QJSCDPAgent *agent) {
+  int n = 0;
+  if (!agent->knows || !JS_KeepsScripts(agent->rt)) return;
+  for (const Session *s = agent->sessions; s; s = s->next)
+    if (!s->dead) return;
+  for (int i = 0; i < agent->nscripts; i++) {
+    Script *k = agent->scripts[i];
+    if (k->told || k->id >= FIRST_TOLD_SCRIPT) agent->scripts[n++] = k;
+    else free_script(k);
+  }
+  agent->nscripts = n;
+  agent->ninstrumented = 0;
+  agent->knows = false;
+}
+
+static int on_statement(
+    JSContext *ctx, JSAtom filename, JSAtom funcname, int line, int col,
+    int flags, void *opaque);
+
+static void update_tracing(QJSCDPAgent *agent) {
+  bool on = !JS_KeepsScripts(agent->rt);
+  for (const Session *s = agent->sessions; s; s = s->next) on |= !s->dead && (s->debugger_enabled || s->coverage);
+  if (on == agent->tracing) return;
+  agent->tracing = on;
+  agent->quiet++;
+  for (int i = 0; i < agent->ncontexts; i++) {
+    JSContext *ctx = agent->contexts[i]->ctx;
+    JS_SetDebugTraceHandler(ctx, on ? on_statement : NULL, on ? agent : NULL);
+    if (!on) JS_DropDebugStops(ctx);
+  }
+  agent->quiet--;
+  for (int i = 0; i < agent->nscripts && !on; i++) {
+    Script *k = agent->scripts[i];
+    if (k->wasm || k->id >= FIRST_TOLD_SCRIPT) continue;
+    k->older = true;
+    k->have_stops = false;
+    keep_stops(k, NULL, 0);
+  }
+  update_armed(agent);
 }
 
 /* ---- black boxes ---- */
@@ -2003,6 +2081,8 @@ static void send_debugger_id(Session *s, int id) {
 static void start_debugger(Session *s) {
   QJSCDPAgent *agent = s->agent;
   s->debugger_enabled = true;
+  know_scripts(agent);
+  update_tracing(agent);
   update_armed(agent);
   watch_exceptions(agent);
   s->only_asker = s->shared;
@@ -2099,6 +2179,7 @@ static void stop_debugger(Session *s) {
   }
   if (!any) agent->exceptions = 0;
   if (agent->paused && (!wants || (agent->instrumentation_pause && !still_held(agent)))) end_pause(agent);
+  update_tracing(agent);
   update_armed(agent);
   watch_exceptions(agent);
 }
@@ -2398,6 +2479,7 @@ static void debugger_skip_pauses(Session *s, int id, const Json *params) {
    program runs. */
 static void ask_next_call(QJSCDPAgent *agent, int group) {
   if (agent->paused) return;
+  need_all_stops(agent, group);
   agent->pause_next = true;
   agent->target_group = group;
   agent->pause_depth = agent->ncontexts ? JS_GetStackDepth(agent->contexts[0]->ctx) : 0;
@@ -2424,6 +2506,7 @@ static void debugger_pause(Session *s, int id, const Json *params) {
 static void go_on(Session *s, int id, StepKind kind) {
   QJSCDPAgent *agent = s->agent;
   release_group(s, "backtrace");
+  if (kind != STEP_NONE) need_all_stops(agent, s->group);
   if (kind != STEP_NONE && agent->paused_ctx && !agent->instrumentation_pause)
     prepare_step(agent, agent->paused_ctx, kind, agent->stop_flags);
   send_result(s, id, NULL);
