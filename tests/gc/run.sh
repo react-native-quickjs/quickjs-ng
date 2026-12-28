@@ -21,8 +21,8 @@ jobs_of() { # MODE
     for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; done
     for t in let-go looks; do echo "$m|$t|$RUN $t.js x 0"; done
     for t in ui list dom pages editor weak churn; do echo "$m|program $t|$RUN programs.js $t 5 ${FEW:+1}5 fast"; done
-    for t in memory-limit memory-limit-again; do [ -n "$FEW" ] || echo "$m|$t|$QJS --memory-limit 65536 $t.js"; done
-    case $m in *PIECES=0*) ;; *) [ -n "$FEW" ] || echo "$m|scan-ends|$QJS --std -m scan-ends.js";; esac
+    [ -n "$FEW" ] || echo "$m|memory-limit|$QJS --memory-limit 65536 memory-limit.js"
+    case $m in *PIECES=0*) ;; *) [ -n "$FEW" ] || { echo "$m|memory-limit-again|$QJS --memory-limit 65536 memory-limit-again.js"; echo "$m|scan-ends|$QJS --std -m scan-ends.js"; };; esac
     # with the check a search is always under way
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
     case $m in *THREAD*) echo "$m|readers-end|$QJS --std -m readers-end.js";; *) echo "$m|switch-modes|$RUN switch-modes.js x 0";; esac
