@@ -16,17 +16,19 @@ jobs_of() { # MODE
     local m=$1 t s
     for t in drop-then-collect large-dead-array running-generator large-blocks big-map keys-of-garbage held-then-collect hand-over open-variable; do echo "$m|$t|$QJS --std -m $t.js"; done
     echo "$m|names-again|$QJS --std -m names-again.js"
+    case $m in *LOCAL=1*) echo "$m QJS_GC_NOTES=1|last-holder|$QJS --std -m last-holder.js";; esac
     echo "$m|wasm-objects|$QJS --std -m wasm-objects.js"
     for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; done
     for t in let-go looks; do echo "$m|$t|$RUN $t.js x 0"; done
     for t in ui list dom pages editor weak churn; do echo "$m|program $t|$RUN programs.js $t 5 ${FEW:+1}5 fast"; done
-    for t in memory-limit memory-limit-again; do [ -n "$FEW" ] || echo "$m|$t|$QJS --memory-limit 65536 $t.js"; done
-    case $m in *PIECES=0*) ;; *) [ -n "$FEW" ] || echo "$m|scan-ends|$QJS --std -m scan-ends.js";; esac
+    [ -n "$FEW" ] || echo "$m|memory-limit|$QJS --memory-limit 65536 memory-limit.js"
+    case $m in *PIECES=0*) ;; *) [ -n "$FEW" ] || { echo "$m|memory-limit-again|$QJS --memory-limit 65536 memory-limit-again.js"; echo "$m|scan-ends|$QJS --std -m scan-ends.js"; };; esac
     # with the check a search is always under way
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
     echo "$m|switch-modes|$RUN switch-modes.js x 0"
     # how much memory is used and how often the heap is searched, which says nothing about a slow build
     case $m in *CHECK=1*) ;; *LOCAL=1*) for t in cycles grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
+    case $m in *THREAD*) echo "$m|readers-end|$QJS --std -m readers-end.js";; esac
 }
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
