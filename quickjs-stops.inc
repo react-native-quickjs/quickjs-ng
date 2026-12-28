@@ -508,6 +508,46 @@ static void js_stops_put(JSRuntime *rt, JSFunctionBytecode *in, JSValue *at, JSF
     JS_FreeValueRT(rt, old);
 }
 
+/* The next object of a tagged template in the constant pool, from `i` on; its length if there is none. No other array in there is sealed: those of
+   array literals are only copied. */
+static int js_stops_template(const JSFunctionBytecode *b, int i)
+{
+    for (; i < b->cpool_count; i++)
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(b->cpool[i])->class_id == JS_CLASS_ARRAY &&
+            !JS_VALUE_GET_OBJ(b->cpool[i])->extensible)
+            break;
+    return i;
+}
+
+/* A place in the source has one template object for as long as the program runs, and the program can use it as a key: `to` gets those of `from`.
+   The rest of the two pools can differ, as code with stops has functions for the debugger in there. A body that was never made has none yet. */
+static void js_stops_share_templates(JSRuntime *rt, JSFunctionBytecode *from, JSFunctionBytecode *to)
+{
+    int i, j, n = 0;
+
+    if (from->is_lazy || to->is_lazy || from->cpool == NULL || to->cpool == NULL)
+        return;
+    for (i = js_stops_template(from, 0); i < from->cpool_count; i = js_stops_template(from, i + 1))
+        n++;
+    for (j = js_stops_template(to, 0); j < to->cpool_count; j = js_stops_template(to, j + 1))
+        n--;
+    if (n != 0)
+        return;
+    i = js_stops_template(from, 0);
+    j = js_stops_template(to, 0);
+    for (; i < from->cpool_count && j < to->cpool_count; i = js_stops_template(from, i + 1), j = js_stops_template(to, j + 1)) {
+        const JSValue old = to->cpool[j];
+
+        if (JS_VALUE_GET_OBJ(old) == JS_VALUE_GET_OBJ(from->cpool[i]))
+            continue;
+        if (Y_YOUNG(JS_VALUE_GET_PTR(from->cpool[i])))
+            y_promote_now(JS_VALUE_GET_OBJ(from->cpool[i]));
+        js_fnbc_gc_force_trace(rt, to);
+        to->cpool[j] = js_dup(from->cpool[i]);
+        JS_FreeValueRT(rt, old);
+    }
+}
+
 #if QJS_EMBED
 /* The host's script that has the functions, or NULL */
 static JSObject *js_stops_embed_script(JSRuntime *rt, uint32_t script)
@@ -773,15 +813,16 @@ done:
 static no_inline void js_stops_retry(JSRuntime *rt)
 {
     struct JSStopsLater *l = rt->stops_later;
-    JSStopSwap *swaps;
+    JSStopSwap *swaps, *held;
     JSContext *ctx = NULL;
     uint32_t id = 0;
     int count, n = 0, left = 0;
 
-    if (l == NULL || rt->stops_busy || (swaps = insp_malloc(sizeof(*swaps) * l->count)) == NULL)
+    if (l == NULL || rt->stops_busy || (swaps = insp_malloc(2 * sizeof(*swaps) * l->count)) == NULL)
         return;
     rt->stops_busy = true;
     count = l->count;
+    held = swaps + count;
     qsort(l->tab, count, sizeof(*swaps), js_stops_compare_swaps);
     memcpy(swaps, l->tab, sizeof(*swaps) * count);
     js_stops_keep_running(rt, swaps, count);
@@ -802,19 +843,15 @@ static no_inline void js_stops_retry(JSRuntime *rt)
         insp_free(l);
     }
     if (n != 0) {
-        JSStopSwap *held = insp_malloc(sizeof(*held) * n);
         const JSValue pending = JS_GetException(ctx);
 
-        if (held != NULL) {
-            memcpy(held, swaps, sizeof(*held) * n);
-            js_stops_settle(rt);
-            js_stops_apply(ctx, swaps, n);
-            for (int i = 0; i < n; i++) {
-                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, held[i].from));
-                JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, held[i].to));
-            }
+        memcpy(held, swaps, sizeof(*held) * n);
+        js_stops_settle(rt);
+        js_stops_apply(ctx, swaps, n);
+        for (int i = 0; i < n; i++) {
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, held[i].from));
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, held[i].to));
         }
-        insp_free(held);
         if (!JS_IsUninitialized(pending))
             JS_Throw(ctx, pending);
     }
@@ -904,6 +941,10 @@ static JSValue js_stops_remake(JSContext *ctx, uint32_t script, bool stops)
         for (i = 0; i < old.count; i++)
             swaps[i] = (JSStopSwap){ old.b[i], js_stops_find(&made, old.b[i], (k.flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_DIRECT) };
         qsort(swaps, old.count, sizeof(*swaps), js_stops_compare_swaps);
+        /* also for those that run or wait: both codes are in use then */
+        for (i = 0; i < old.count; i++)
+            if (swaps[i].to != NULL)
+                js_stops_share_templates(rt, swaps[i].from, swaps[i].to);
         js_stops_apply(ctx, swaps, old.count);
     }
     for (i = 0; i < old.count; i++)

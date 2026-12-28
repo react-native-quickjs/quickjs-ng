@@ -2012,6 +2012,11 @@ class CDPLateTest : public CDPWaitTest {
     send(R"J({"id":1,"method":"Debugger.enable"})J");
   }
 
+  void detach() {
+    qjs_cdp_free(agent_);
+    agent_ = nullptr;
+  }
+
   void module(const std::string &source, const char *name) {
     JSValue v = JS_Eval(ctx_, source.c_str(), source.size(), name, JS_EVAL_TYPE_MODULE);
     ASSERT_FALSE(JS_IsException(v));
@@ -2352,6 +2357,61 @@ TEST_F(CDPLateTest, FunctionsKeepWhatTheyCaptured) {
 }
 
 // What was read from bytecode is listed, without a source, and has no place to stop.
+// A tagged template has one object for each place in the source, whatever code the function has, and the program can use it as a key.
+TEST_F(CDPLateTest, ATemplateKeepsItsObject) {
+  static CDPLateTest *self;
+  static bool on;
+  self = this;
+  on = false;
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "change", JS_NewCFunction(ctx_, [](JSContext *, JSValueConst, int, JSValueConst *) {
+    if (on) {
+      self->detach();
+    } else {
+      self->attach();
+      EXPECT_TRUE(self->stopAt("t.js", 19));
+    }
+    on = !on;
+    return JS_UNDEFINED;
+  }, "change", 0));
+  JS_FreeValue(ctx_, global);
+  run("const seen = new Map(), id = (o) => { if (!seen.has(o)) seen.set(o, seen.size); return seen.get(o); };\n"
+      "function tag(s) { return s; }\n"
+      "function f(x) { return tag`a${x}b`; }\n"
+      "const g = () => { const h = () => tag`x`; return h(); };\n"
+      "class A {\n"
+      "  #p = 1; #q() { return tag`q`; }\n"
+      "  static s = () => tag`st`;\n"
+      "  own = tag`own`;\n"
+      "  m() { return tag`m${this.#p}`; }\n"
+      "  q() { return this.#q(); }\n"
+      "}\n"
+      "function two(x) { const list = [1, 2, 3, 4, 5, 6, 7, 8]; return x ? tag`one` : tag`two${list.length}`; }\n"
+      "function* gen() { for (;;) yield tag`gen`; }\n"
+      "function busy(c) { const a = tag`busy`; if (c) change(); return a === tag`busy` ? -1 : id(a) * 100 + id(place()); }\n"
+      "function place() { return tag`place`; }\n"
+      "function runs(c) { let r; for (let i = 0; i < 2; i++) { const o = tag`runs`; if (i == 1 && r !== o) return -1; r = o; if (c && i == 0) change(); } return id(r); }\n"
+      "const make = () => () => tag`made`;\n"
+      "globalThis.only = new WeakRef(make()());\n"
+      "globalThis.key = new WeakMap([[make()(), 'kept']]);\n"
+      "const a = new A, waits = gen();\n"
+      "waits.next();\n"
+      "globalThis.look = (c) => [f(1), g(), a.m(), new A().m(), a.q(), A.s(), a.own, new A().own, two(0), two(1), waits.next().value, gen().next().value].map(id)\n"
+      "  .concat(runs(c), busy(false), runs(false), key.get(make()())).join(' ');\n"
+      "globalThis.first = look(false);\n"
+      "0",
+      "t.js");
+  for (int i = 0; i < 5; i++) {
+    EXPECT_EQ(run("look(false) === first ? 1 : 0", "look.js"), 1) << i;
+    // the functions get other code while one of them runs
+    EXPECT_EQ(run("look(true) === first ? 1 : 0", "look.js"), 1) << i;
+    drain();
+    JS_RunGC(rt_);
+    EXPECT_EQ(run("look(false) === first && new Set(first.split(' ')).size === 12 ? 1 : 0", "look.js"), 1) << i;
+  }
+  EXPECT_EQ(on, true);
+}
+
 TEST_F(CDPLateTest, AScriptFromBytecodeIsListed) {
   size_t size = 0;
   const char *source = "function b() {\n  return 1;\n}\n0";
