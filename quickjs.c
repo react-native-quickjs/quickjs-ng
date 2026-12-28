@@ -33191,14 +33191,13 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
     {
         /* A chain of non-proxy links is read in place: each link holds the next, nothing
            here runs JavaScript, and an ordinary chain is finite (no interrupt poll needed).
-           A proxy on the way, or a link whose keys need the general enumeration, takes the
-           walk below. */
+           A link whose keys need the general enumeration takes the walk below. */
         JSObject *q = JS_VALUE_GET_OBJ(obj);
         int r = 0;
 
         for (;;) {
             if (q->class_id == JS_CLASS_PROXY)
-                break;
+                goto slow_path;
             q = q->shape->proto;
             if (q == NULL)
                 goto chain_clear;
@@ -33208,6 +33207,10 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
             if (r < 0)
                 break;
         }
+        /* each proxy is asked for its keys once, so none may be in the walk that only looks whether there are any */
+        for (; q != NULL; q = q->shape->proto)
+            if (q->class_id == JS_CLASS_PROXY)
+                goto slow_path;
     }
     obj1 = js_dup(obj);
     for(;;) {
@@ -33285,15 +33288,18 @@ static __attribute__((noinline)) JSValue build_for_in_iterator(JSContext *ctx, J
        prototype chain */
     obj1 = js_dup(obj);
     for(;;) {
+        /* a proxy says of a key whether it is enumerable when the loop has come to it (js_for_in_has) */
+        const bool asks = JS_VALUE_GET_OBJ(obj1)->class_id == JS_CLASS_PROXY;
+
         if (JS_GetOwnPropertyNamesInternal(ctx, &tab_atom, &tab_atom_count,
                                            JS_VALUE_GET_OBJ(obj1),
-                                           JS_GPN_STRING_MASK | JS_GPN_SET_ENUM)) {
+                                           JS_GPN_STRING_MASK | (asks ? 0 : JS_GPN_SET_ENUM))) {
             JS_FreeValue(ctx, obj1);
             goto fail;
         }
         for(i = 0; i < tab_atom_count; i++) {
             if (JS_DefinePropertyValue(ctx, enum_obj, tab_atom[i].atom, JS_NULL,
-                                       (tab_atom[i].is_enumerable ?
+                                       (asks || tab_atom[i].is_enumerable ?
                                         JS_PROP_ENUMERABLE : 0)) < 0) {
                 js_free_prop_enum(ctx, tab_atom, tab_atom_count);
                 JS_FreeValue(ctx, obj1);
@@ -33337,32 +33343,63 @@ static JSValue js_index_to_string(JSContext *ctx, uint32_t idx)
     return JS_AtomToValue(ctx, __JS_AtomFromUInt32(idx));
 }
 
-/* Is the name of a for-in still there? A proxy in the prototype chain is asked for the property too: its `has` can deny one that it lists. */
+/* Is the name of a for-in still there? As JS_HasProperty, but a proxy on the way is asked for the property and not for `has`, and one that it
+   calls not enumerable is no name of the loop. */
 static int js_for_in_has(JSContext *ctx, JSValueConst obj, JSAtom prop)
 {
     JSObject *p;
     JSValue o;
-    int ret = JS_HasProperty(ctx, obj, prop);
+    int ret;
 
-    if (ret != 0 || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
-        return ret;
-    for (p = JS_VALUE_GET_OBJ(obj); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto)
-        ;
-    if (p == NULL)
+    if (unlikely(JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT))
         return 0;
-    for (o = js_dup(JS_MKPTR(JS_TAG_OBJECT, p)); !JS_IsNull(o);) {
-        ret = JS_GetOwnPropertyInternal(ctx, NULL, JS_VALUE_GET_OBJ(o), prop);
-        if (ret == 0)
-            ret = js_poll_interrupts(ctx);
-        if (ret != 0) {
-            JS_FreeValue(ctx, o);
+    if (__JS_AtomIsTaggedInt(prop)) {
+        ret = js_index_present(ctx, JS_VALUE_GET_OBJ(obj), __JS_AtomToUInt32(prop));
+        if (ret >= 0)
             return ret;
+    }
+    /* `o` is held: a trap can take it out of the chain */
+    for (o = js_dup(obj); !JS_IsNull(o);) {
+        p = JS_VALUE_GET_OBJ(o);
+        if (p->class_id == JS_CLASS_PROXY) {
+            JSPropertyDescriptor desc;
+
+            ret = JS_GetOwnPropertyInternal(ctx, &desc, p, prop);
+            if (ret > 0) {
+                ret = (desc.flags & JS_PROP_ENUMERABLE) != 0;
+                js_free_desc(ctx, &desc);
+                goto done;
+            }
+            if (ret == 0)
+                ret = js_poll_interrupts(ctx);
+        } else {
+            if (p->is_exotic) {
+                const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
+
+                if (em && em->has_property) {
+                    ret = em->has_property(ctx, o, prop);
+                    goto done;
+                }
+            }
+            ret = JS_GetOwnPropertyInternal(ctx, NULL, p, prop);
+            if (ret == 0 && is_typed_array(p->class_id)) {
+                ret = JS_AtomIsNumericIndex(ctx, prop);
+                if (ret > 0) {
+                    ret = 0;
+                    goto done;
+                }
+            }
         }
+        if (ret != 0)
+            goto done;
         o = JS_GetPrototypeFree(ctx, o);
         if (JS_IsException(o))
             return -1;
     }
     return 0;
+ done:
+    JS_FreeValue(ctx, o);
+    return ret;
 }
 
 /* enum_obj -> enum_obj value done */
@@ -33453,14 +33490,8 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
             if (prop == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE))
                 continue;
         }
-        // check if the property was deleted unless we're dealing with a proxy
-        JSValue obj = it->obj;
-        if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
-            JSObject *p = JS_VALUE_GET_OBJ(obj);
-            if (p->class_id == JS_CLASS_PROXY)
-                break;
-        }
-        ret = js_for_in_has(ctx, obj, prop);
+        /* it can have been deleted */
+        ret = js_for_in_has(ctx, it->obj, prop);
         if (ret < 0)
             return ret;
         if (ret)
