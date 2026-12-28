@@ -171,7 +171,7 @@ static bool gcw_keep(JSRuntime *rt, void *p, size_t size)
 
     if (!gcw_reads(rt))
         return false;
-    *(void **)p = w->kept;
+    ((void **)p)[1] = w->kept;                  /* the first word of a large block is its header: it goes on saying that this is no object (gcw_tagged) */
     w->kept = p;
     w->kept_now += size;
     return true;
@@ -1573,7 +1573,7 @@ static void gcw_walk(JSGCReader *w)
 static void js_mem_free_kept(void *p)
 {
     while (p != NULL) {
-        void *next = *(void **)p;
+        void *next = ((void **)p)[1];
 
         __builtin_free(p);
         p = next;
