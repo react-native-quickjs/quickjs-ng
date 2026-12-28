@@ -65837,6 +65837,22 @@ static void js_move_place(JSParseState *s, int at, int line_num, int col_num)
         put_u32(s->cur_func->byte_code.buf + at + 5, col_num);
     }
 }
+
+/* An expression to iterate, whose code begins at `from`, may have left no place: a literal. The next instruction is then at its start. */
+static void js_emit_iterated_place(JSParseState *s, size_t from, int line_num, int col_num)
+{
+    const DynBuf *bc = &s->cur_func->byte_code;
+
+    if (dbuf_error(bc))
+        return;
+    for (; from < bc->size; from += opcode_info[bc->buf[from]].size) {
+        if (bc->buf[from] == OP_source_loc)
+            return;
+    }
+    emit_source_loc_at(s, line_num, col_num);
+}
+#define JS_ITERATED(s) const int it_line = (s)->token.line_num, it_col = (s)->token.col_num; const size_t it_from = (s)->cur_func->byte_code.size
+#define JS_EMIT_ITERATED(s) js_emit_iterated_place(s, it_from, it_line, it_col)
 #endif
 
 /* A statement starts here, or an expression that takes the place of one: a condition of a loop, the body of an arrow function. */
@@ -65902,6 +65918,10 @@ static void js_first_load_at_expr(JSParseState *s)
 #define JS_STATEMENT_HERE(s) ((void)0)
 #define JS_STATEMENT_AT_EXPR(s) ((void)0)
 #define JS_NO_FIRST_LOAD(s) ((void)0)
+#endif
+#if !QJS_EMBED
+#define JS_ITERATED(s) ((void)0)
+#define JS_EMIT_ITERATED(s) ((void)0)
 #endif
 
 /* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
@@ -71909,8 +71929,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (s->token.val == TOK_ELLIPSIS) {
                         if (next_token(s))
                             return -1;
+                        JS_ITERATED(s);
                         if (js_parse_assign_expr(s))
                             return -1;
+                        JS_EMIT_ITERATED(s);
                         /* XXX: could pass is_last indicator? */
                         emit_op(s, OP_append);
                     } else {
@@ -74072,9 +74094,11 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     if (next_token(s))
         return -1;
     JS_STOP_HERE(s);
+    JS_ITERATED(s);
     if (is_for_of) {
         if (js_parse_assign_expr(s))
             return -1;
+        JS_EMIT_ITERATED(s);
     } else {
         if (js_parse_expr(s))
             return -1;
