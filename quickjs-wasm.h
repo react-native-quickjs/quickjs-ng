@@ -149,6 +149,8 @@ typedef struct JWModule {
     uint32_t off_sigs, off_globals, off_tabs, off_mems, inst_size;
     char err[160];
     uint8_t seen;                                       /* all functions have been checked */
+    uint8_t stops;                                      /* it is interpreted, by code that can stop in front of each instruction */
+    uint32_t script;                                    /* the number a debugger knows it by, or 0 */
     uint32_t *sigs;                                     /* the run time's: the number of each type there, or NULL */
     void *code;                                         /* the run time's: the code there is for its functions */
     void *shared;                                       /* the embedding interface's: who has the bytes instead, or NULL */
@@ -246,7 +248,9 @@ typedef struct JWInstance {
     struct JWOwner *own;            /* what only the run time needs */
 } JWInstance;
 #define JW_OFF_FUNCS ((uint32_t)((sizeof(JWInstance) + 15) & ~(size_t)15))
+#ifndef JW_POLL_EVERY
 #define JW_POLL_EVERY 10000
+#endif
 #define JW_NEAR     4096
 #define JW_NEAR_REG 28              /* arm64. No function saves it or holds a value in it */
 static inline uint64_t jw_near_end(uint64_t size) { return size < JW_NEAR ? 0 : size - JW_NEAR + 1; }
@@ -256,7 +260,8 @@ _Static_assert(offsetof(JWInstance, mem_near) == 16, "the assembler code in quic
 #define JW_TICKS_COST   8           /* then takes this off the instance's poll counter; */
 #define JW_TICKS_NONE   4096        /* one that is known to be over after so many is not counted, as whatever is around it is */
 
-enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST, JWTR_COUNT };
+enum { JWTR_UNREACHABLE, JWTR_MEMORY, JWTR_DIV_ZERO, JWTR_DIV_OVER, JWTR_FLOAT, JWTR_TABLE, JWTR_CALL, JWTR_STACK, JWTR_TABLE_ACCESS, JWTR_REM_ZERO, JWTR_NULL, JWTR_ARRAY, JWTR_CAST,
+    /* of what the engine does for the code */ JWTR_DATA_SEG, JWTR_ELEM_SEG, JWTR_RETHROW, JWTR_COUNT };
 
 /* ---- code compiled beforehand (jit/wasmc.c writes it) ---- */
 #define JW_UNIT_MAGIC 0x314d5341574a5351ull     /* "QSJWASM1" */
@@ -303,6 +308,7 @@ int32_t jw_s32(JWRd *r);
 int64_t jw_s33(JWRd *r);
 int64_t jw_s64(JWRd *r);
 const uint8_t *jw_take(JWRd *r, uint32_t n);
+int jw_utf8(const uint8_t *p, const uint8_t *end);  /* is it well-formed? */
 JWVal jw_valtype(const JWModule *m, JWRd *r);
 JWVal jw_heaptype(const JWModule *m, JWRd *r);      /* the type of references to it that may be null */
 static inline JWVal jw_ref_to(const JWModule *m, uint32_t type) { return m->types[type].kind | JWR_NONNULL | (m->types[type].canon + 1) << JWR_SHIFT; }

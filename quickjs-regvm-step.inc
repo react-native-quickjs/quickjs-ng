@@ -1626,12 +1626,10 @@ static uint8_t *REGVM_CC regvm_s_ROP_debug(uint8_t *ip, JSValue *fr, JSRegRun *r
                 REGVM_CAPTURE_IP_MONO(rpc - 1);   /* before the operand read moves rpc */
                 int dbg_flags = RD_U8();
 #if JS_ENABLE_DEBUGGER
-                if (dbg_flags >= JS_LOOP_HEAD_KIND)
-                    REGVM_NEXT(); /* see js_loop_head */
-                if (unlikely(dbg_flags > JS_DEBUG_TRACE_DEBUGGER_STMT)) {
-                    JS_ThrowInternalError(ctx, "invalid debugger trap kind: %d",
-                                          dbg_flags);
-                    goto exception;
+                if (dbg_flags > JS_DEBUG_TRACE_DEBUGGER_STMT) {
+                    dbg_flags = js_debug_mark(ctx, b, dbg_flags);
+                    if (dbg_flags < 0)
+                        REGVM_NEXT(); /* it is no stop */
                 }
                 /* Armed, not merely installed, so an idle debugger costs
                    nothing per statement. A `debugger;` trap (DEBUGGER_STMT)
@@ -1649,9 +1647,18 @@ static uint8_t *REGVM_CC regvm_s_ROP_debug(uint8_t *ip, JSValue *fr, JSRegRun *r
                     dbg_line = find_line_num(ctx, b,
                                              (uint32_t)(rpc - 1 - b->regvm_code),
                                              &dbg_col);
+                    int dbg_reg = dbg_flags == JS_DEBUG_TRACE_RETURN ? js_debug_return_reg(ctx->rt, b, rpc) : -1;
+                    JSValue *dbg_outer = js_debug_returns(ctx->rt, dbg_reg >= 0 ? &regs[dbg_reg] : NULL);
                     dbg_ret = ctx->debug_trace(ctx, b->filename, b->func_name,
                                                dbg_line, dbg_col, dbg_flags,
                                                ctx->debug_trace_opaque);
+                    js_debug_returns(ctx->rt, dbg_outer);
+                    if (unlikely(!JS_IsUninitialized(ctx->rt->debug_new_return))) {
+                        JSValue dbg_value = ctx->rt->debug_new_return;
+
+                        ctx->rt->debug_new_return = JS_UNINITIALIZED;
+                        SET_REG_P(dbg_reg, dbg_value);
+                    }
                     if (dbg_ret != 0 || JS_HasException(ctx)) {
                         if (dbg_ret != 0 && !JS_HasException(ctx))
                             JS_ThrowInternalError(ctx, "aborted by debugger");
@@ -5921,6 +5928,10 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
                     JS_ThrowReferenceError(ctx, "unsupported reference to 'super'");
                 else if (type == JS_THROW_ERROR_ITERATOR_THROW)
                     JS_ThrowTypeError(ctx, "iterator does not have a throw method");
+                else if (type == JS_THROW_VAR_HIDDEN)
+                    JS_ThrowReferenceErrorNotDefined(ctx, atom);
+                else if (type == JS_THROW_VAR_REFUSED)
+                    js_throw_refused(ctx, atom);
                 else
                     JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;

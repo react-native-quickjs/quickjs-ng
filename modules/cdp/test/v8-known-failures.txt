@@ -1,0 +1,68 @@
+# The tests of V8's inspector that fail on purpose, each with the reason: v8-tests.py --known reports only the others.
+# Tests that fail for something still to be done are not here.
+
+# V8's optimizer, its snapshots or its test functions
+debugger/breakpoint-after-side-effect-check-optimized # asks whether V8 has optimized a function
+debugger/debug-compile-optimized # asks whether V8 has optimized a function
+debugger/debug-evaluate-repl-mode-optimized # asks whether V8 has optimized a function
+debugger/debug-optimize # asks whether V8 has optimized a function
+debugger/lazy-deopt-then-flush-bytecode # asks whether V8 has optimized a function
+debugger/loop-interrupt-check # asks whether V8 has optimized a function
+debugger/restart-frame/restart-inlined-frame # asks whether V8 has optimized a function
+debugger/deserialize-script-id # needs V8's code cache
+debugger/script-on-after-compile-snapshot # needs a snapshot of V8
+debugger/step-snapshot # needs a snapshot of V8
+debugger/value-unavailable-scopes # V8's optimizer has removed a variable, we show its value
+debugger/evaluate-on-call-frame-nonsimple-arguments-param # needs a test function of V8
+debugger/debug-evaluate-store-over-leaked-tdz-hole # needs a test function of V8
+debugger/function-source # needs a test function of V8
+debugger/debug-breakpoints # needs a test function of V8 (%GetBreakLocations)
+debugger/debug-break-class-fields # needs a test function of V8 (%GetBreakLocations)
+
+# WebAssembly
+debugger/wasm-inlined-breakpoints # asks whether V8 has optimized a function
+debugger/wasm-deopt-dead-locals # asks whether V8 has optimized a function
+debugger/wasm-gc-anyref # V8's own numbers of types
+debugger/wasm-gc-multi-module # V8's own numbers of types
+debugger/wasm-inspect-inline-trap # V8's own numbers of types, and the operands of the instruction that failed are still shown
+debugger/wasm-stack-check # V8 stops at the check of the stack before the first instruction, we stop at that instruction
+
+# We show a value or do the right thing where V8 cannot
+debugger/this-in-arrow-function # an arrow at the top level has the global object as `this`, V8 shows undefined
+debugger/debug-evaluate-dead-function-fails # a function that V8 has dropped is still there
+debugger/evaluate-on-call-frame-in-module # shows values that V8 no longer has
+debugger/tdz-modules-scopes # shows values that V8 no longer has
+debugger/set-variable-value-unallocated # sets a variable that V8 has no place for
+debugger/scope-chain-return-position # the variables of a block stay visible at a return
+debugger/scope-context-sync # the variables of a block stay visible at a return
+debugger/evaluate-on-call-frame-private-class-member # `++o.#accessor` has its value, undefined in V8
+debugger/evaluate-on-call-frame-private-class-member-static # `++o.#accessor` has its value, undefined in V8
+debugger/evaluate-on-call-frame-new-target # another place in the text of an error
+
+# V8 allows it, we refuse
+debugger/context-set-unassigned-optimized # a new value for a `const`: compiled code may have the old one built in
+debugger/tdz-initialized-undefined # a value for a `let` before its declaration has run
+
+# Small differences in scopes
+debugger/evaluate-on-call-frame-scopes # the line after "eval at" in a script that starts inside a file
+debugger/scope-chain-outer-scopes # the first column of a few scopes
+debugger/for-let-hidden-scope-visibility # V8 lists one more block
+debugger/es6/debug-scope-default-param-with-eval # V8 lists one more scope for the eval
+debugger/evaluate-on-call-frame-in-throwing-with-scope # V8 asks a proxy with another trap
+debugger/evaluate-on-call-frame-redeclaration # `{ function e1(){} }` over a `let`: V8 throws, we leave out the `var`
+
+# Places to stop
+debugger/set-breakpoint-on-function-call # a breakpoint on a builtin function would cost each call of one
+debugger/get-possible-breakpoints # V8 lists no places in a function that it has not compiled yet
+debugger/es6/debug-stepnext-for # a step stops at each turn of a loop with an empty body, V8 stops once
+debugger/es6/debug-stepin-generators # V8 passes the first entry into a generator
+debugger/step-out-of-try-finally # V8 does not mark a return inside `try` as one
+debugger/debug-stepout-scope-part2 # V8 counts more pauses, at statements of an eval that have no code
+debugger/debug-stepout-scope-part6 # V8 counts more pauses, at statements of an eval that have no code
+
+# Is an exception caught
+debugger/break-on-exception-compiler-errors # V8 takes a syntax error of eval() for caught when nobody catches it
+debugger/break-on-exception-promise-catch-prediction # V8 does not stop at a rejection by a foreign `then`, and is wrong about a promise with two followers
+debugger/es6/debug-promises/reject-with-invalid-reject # expects the constructor of a promise to be called without Symbol.species, which node and the language do not
+debugger/es6/debug-promises/reject-with-throw-in-reject # the same
+debugger/es6/debug-promises/reject-with-undefined-reject # the same
