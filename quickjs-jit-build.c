@@ -3700,7 +3700,7 @@ static uint32_t whole_power(JB *jb, uint32_t a, uint32_t b)
     for (; y > 0; y--)
         if (fabs(r *= x) > 9007199254740992.0)
             return JN_NONE;
-    return r == (int32_t)r && !(r == 0 && signbit(r)) ? jb_i32(jb, (int32_t)r) : jb_f64(jb, r);
+    return fabs(r) <= INT32_MAX && r == (int32_t)r && !(r == 0 && signbit(r)) ? jb_i32(jb, (int32_t)r) : jb_f64(jb, r);
 }
 
 /* `first`: nothing of this instruction has run yet, so a check may leave the code. */
