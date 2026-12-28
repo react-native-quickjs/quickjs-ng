@@ -248,6 +248,11 @@ int main(int argc, char **argv)
 {
     static const char imports[] = "import * as std from 'qjs:std'; import * as os from 'qjs:os'; globalThis.std = std; globalThis.os = os;";
     JSRuntime *rt = JS_NewRuntime();
+#if defined(QJS_JIT) && QJS_JIT
+    /* the engine reads this only in a build with the JIT's checks, and hooks.sh needs it in every one */
+    if (getenv("QJS_JIT_MODE") != NULL && !strcmp(getenv("QJS_JIT_MODE"), "off"))
+        JS_SetJITMode(rt, JS_JIT_OFF);
+#endif
     JSContext *ctx;
     JSValue dom, global;
     size_t len;
