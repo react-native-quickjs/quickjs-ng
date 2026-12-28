@@ -108,3 +108,26 @@ regress/regress-575735741 # V8 asks a proxy for the name of an error and refuses
 runtime/custom-error-stack # the first line of `stack` has the message of a getter, as in node 24
 runtime/scopes-internal-property # V8 keeps all variables of a function with a `with`; ours lets go of those that nothing uses
 runtime/internal-properties # a generator that has ended has let go of its function and its receiver
+runtime/command-line-api-without-side-effects # expects `debug.toString()` without side effects; node and two other tests of V8 refuse it
+runtime/get-properties # we have immutable ArrayBuffers, and V8 shows a detached one after a test function of its own
+runtime/evaluate-private-class-member # V8 answers undefined to `++obj.#accessor`; it is 3
+runtime/evaluate-private-class-member-static # V8 answers undefined to `++obj.#accessor`; it is 3
+runtime/remote-object # a BigInt has at most a million bits here, and `performance` is an object of the test program
+regress/regress-crbug-1080638 # V8 writes nothing at all here; we answer
+regress/regress-571960156 # a value on the stack of WebAssembly has the type that it was declared with, not the narrower one
+regress/regress-576665616 # counts how often V8 asks a getter of the name for one console.table; we ask less often
+
+# Limits of V8 that we do not have
+regress/regress-590989971 # its messages have at most 300 levels
+regress/regress-inspector-deep-serialization-stack-overflow # has no stack for 1000 levels
+
+# More of V8's optimizer, flags and builtin functions
+regress/regress-531297707 # our stand-in for V8's %ScheduleBreak stops at the next call, and the function makes none
+regress/regress-586444654 # asks whether V8 has optimized a function
+regress/deopt-regression # V8 stops at the property that a `return` reads, we stop at the `return`
+cpu-profiler/coverage # asks whether V8 has optimized a function; V8 finds the script of a text again that was evaluated before
+cpu-profiler/coverage-block # asks whether V8 has optimized a function; V8 finds the script of a text again that was evaluated before
+regress/regress-572276045 # looks for V8's object for the null of WebAssembly in the snapshot
+regress/regress-576981470 # needs V8's coverage of WebAssembly
+regress/regress-crbug-10132 # needs a flag of V8 that prints the place of each pause
+runtime/command-line-api # a breakpoint on a builtin function would cost each call of one
