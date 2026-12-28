@@ -22,6 +22,36 @@ static inline __attribute__((always_inline)) JSValue jit_out(JSContext *ctx, JSV
     return v;
 }
 
+/* A text that was just made and that nothing names yet: it goes on the list of the values that only registers may name, without being counted up and
+   down before. It is short, so nothing has to be done for its size. */
+static inline __attribute__((always_inline)) JSValue jit_out_text(JSContext *ctx, JSString *q)
+{
+    JSValue v = JS_MKPTR(JS_TAG_STRING, q);
+#if QJS_DRC
+    JSRuntime *rt = ctx->rt;
+
+    if (likely(!rt->drc_in_reconcile && rt->zct_len < rt->zct_cap)) {
+        JS_REF_COUNT(q) = 0;
+        JS_GC_IN_ZCT(q) = 1;
+        rt->zct[rt->zct_len++] = v;
+        return v;
+    }
+#endif
+    return jit_out(ctx, v);
+}
+
+/* The same for the result of a join, which can also be one of the two texts or be kept by a table. */
+static inline __attribute__((always_inline)) JSValue jit_out_joined(JSContext *ctx, JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+        JSString *q = JS_VALUE_GET_STRING(v);
+
+        if (likely(JS_REF_COUNT(q) == 1 && !JS_GC_IN_ZCT(q) && q->len < 4096))
+            return jit_out_text(ctx, q);
+    }
+    return jit_out(ctx, v);
+}
+
 /* ---- calls ---- */
 
 /*
@@ -1060,12 +1090,23 @@ static int jit_cut(JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc, 
 
 static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc)
 {
-    int a, b;
+    JSString *p, *q;
+    int a, b, n;
 
     this_obj = jit_one_piece(this_obj);
     if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
-    return jit_out(ctx, js_sub_string(ctx, JS_VALUE_GET_STRING(this_obj), a, b));
+    p = JS_VALUE_GET_STRING(this_obj);
+    n = b - a;
+    if (likely(!p->is_wide_char && n > 2 && n != (int)p->len && n <= JS_STRING_SLICE_LEN_MAX)) {
+        q = js_alloc_string(ctx, n, 0);
+        if (unlikely(q == NULL))
+            return JS_EXCEPTION;
+        js_copy_short(str8(q), str8(p) + a, n);
+        str8(q)[n] = '\0';
+        return jit_out_text(ctx, q);
+    }
+    return jit_out(ctx, js_sub_string(ctx, p, a, b));
 }
 
 /* The same for a result that is only appended to a string, by the very next thing that runs (short_cuts): no string is made. The slice that stands for
@@ -1844,7 +1885,7 @@ static JSValue jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
         if (pair != NULL && e > 0)
             r = jit_pair_note(ctx->rt, pair, JS_VALUE_GET_STRING(a), JS_VALUE_GET_STRING(b), r);
         JIT_LEAVE(ctx);
-        return unlikely(e < 0) ? JS_EXCEPTION : jit_out(ctx, r);
+        return unlikely(e < 0) ? JS_EXCEPTION : jit_out_joined(ctx, r);
     }
     e = js_regvm_binary(ctx, (int)sub, a, b, &r);
     JIT_LEAVE(ctx);
@@ -2080,7 +2121,7 @@ static JSValue jit_join(JSContext *ctx, const JSValue *v, int n)
     for (d = str8(q), i = 0; i < n; d += len[i++])
         js_copy_short(d, s[i], len[i]);
     *d = '\0';
-    return jit_out(ctx, JS_MKPTR(JS_TAG_STRING, q));
+    return jit_out_text(ctx, q);
 one_by_one:
     {
         JSJitVals hv = { ctx->rt->jit->vals, (JSValue *)v, (uint32_t)n };
