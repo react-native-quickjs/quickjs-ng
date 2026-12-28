@@ -81,3 +81,7 @@ debugger/debug-evaluate-no-side-effect-builtins # another order in which the fun
 debugger/debug-evaluate-no-side-effect-builtins-2 # another order in which the functions of a prototype are listed
 debugger/class-private-methods # a private name of another class: we read it, for V8 it is a SyntaxError
 debugger/class-private-methods-static # a private name of another class: a TypeError, for V8 it is a SyntaxError
+
+# Limits of the engine
+debugger/pause-on-oom-all-frames-blackboxed # fills the memory with BigInts of 2^22 bits, ours have at most 2^20
+debugger/pause-on-oom-in-blackboxed # the same
