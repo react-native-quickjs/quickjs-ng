@@ -884,7 +884,8 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 /* Memory work in pieces of about `us` microseconds between pieces of the
    program, instead of long stops; 0, the default: off. Register VM only: -1
-   otherwise. The memory in use is a little larger. */
+   otherwise, and for 0 when there is a reader (JS_SetGCReader), which needs
+   them. The memory in use is a little larger. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
 /* The host has time, `us` microseconds of it: do what is open now. Returns
    whether something is left. */

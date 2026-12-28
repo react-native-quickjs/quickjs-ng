@@ -12,9 +12,10 @@ function work(k) {
 }
 const modes = [[1000, 1], [0, 0], [100, 1], [0, 1], [50, 0], [50, 1], [1000, 0], [20, 1], [0, 0]];
 let first = 0;
+const thread = dom.reader(6, null, 0) >= 0;         // it needs the pieces: they cannot be switched off then
 for (let k = 0; k < 90; k++) {
     const [us, local] = modes[k % modes.length], r = dom.mode(us, local);
-    if (r !== (us === 0 && local ? -1 : 0)) throw Error("mode " + us + " " + local + " gave " + r);
+    if (r !== (us === 0 && local && !thread ? -1 : 0)) throw Error("mode " + us + " " + local + " gave " + r);
     work(k);
     if (k % 9 === 8) {                              // all is off
         std.gc();
