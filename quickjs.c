@@ -3166,6 +3166,10 @@ enum {
     JR_VALUE,                   /* the handler for a rejection; the outcome once settled */
     JR_COUNT
 };
+/* JR_RESOLVE of a reaction that the engine runs itself, without a function: an async generator, which is in JR_REJECT, goes on after an `await`, or
+   learns what the operand of a return() became; or the promise in JR_REJECT gets the value of a synchronous iterator in a result object. The iterator is
+   the handler of a rejection there: it is closed. */
+enum { JR_GEN_AWAIT = -4, JR_GEN_RETURN = -3, JR_UNWRAP_MORE = -2, JR_UNWRAP_LAST = -1 };
 
 #if QJS_NAN_BOXING64
 /* The two functions of an accessor property. Properties can share a pair (`ref_count` of them), which is then not written to. The
@@ -61558,6 +61562,25 @@ static bool js_promise_is_itself(JSContext *ctx, JSValueConst v)
            JS_VALUE_GET_OBJ(pr->u.value) == JS_VALUE_GET_OBJ(ctx->promise_ctor);
 }
 
+/* Is it sure that a promise for `v` is fulfilled with `v` at once, and does nobody see that promise? Then none is needed. */
+static bool js_settles_at_once(JSContext *ctx, JSValueConst v)
+{
+    if (JS_PROMISES_WATCHED(ctx->rt))
+        return false;
+    if (!JS_IsObject(v))
+        return true;
+#if QJS_REGVM
+    {
+        JSObject *p = JS_VALUE_GET_OBJ(v);
+        JSLookEntry *e = p->class_id == JS_CLASS_PROMISE ? NULL : js_look(ctx->rt, p, JS_ATOM_then);
+
+        return e != NULL && e->kind == JS_LOOK_ABSENT;
+    }
+#else
+    return false;
+#endif
+}
+
 /* The entry with which the function waits, with nothing in it but the function. */
 static JSJobEntry *js_async_function_wait(JSContext *ctx, JSAsyncFunctionData *s)
 {
@@ -61641,7 +61664,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             }
 #endif
             JS_FreeValue(ctx, func_ret); /* not used */
-            if (!JS_IsObject(value) && !JS_PROMISES_WATCHED(ctx->rt)) {
+            if (js_settles_at_once(ctx, value)) {
                 /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
                 e = js_async_function_wait(ctx, s);
                 if (e == NULL) {
@@ -61904,67 +61927,40 @@ static void js_async_generator_mark(JSRuntime *rt, JSValueConst val,
     }
 }
 
-static JSValue js_async_generator_resolve_function(JSContext *ctx,
-                                          JSValueConst this_obj,
-                                          int argc, JSValueConst *argv,
-                                          int magic, JSValueConst *func_data);
-
-static int js_async_generator_resolve_function_create(JSContext *ctx,
-                                                      JSValue generator,
-                                                      JSValue *resolving_funcs,
-                                                      bool is_resume_next)
+/* What Promise.resolve(value) becomes is waited for with a reaction of the kind `what` (JR_GEN_*, JR_UNWRAP_*) for `target`. Returns -1 with an exception. */
+static int js_reaction_direct(JSContext *ctx, JSValueConst value, int what, JSValueConst target, JSValueConst on_reject)
 {
-    int i;
-    JSValue func;
+    JSValueConst args[JR_COUNT];
+    JSValue promise = JS_UNDEFINED;
+    bool at_once = js_settles_at_once(ctx, value);
+    JSJobEntry *e;
 
-    for(i = 0; i < 2; i++) {
-        func = JS_NewCFunctionData(ctx, js_async_generator_resolve_function, 1,
-                                   i + is_resume_next * 2, 1, vc(&generator));
-        if (JS_IsException(func)) {
-            if (i == 1)
-                JS_FreeValue(ctx, resolving_funcs[0]);
-            resolving_funcs[0] = JS_UNDEFINED;
-            resolving_funcs[1] = JS_UNDEFINED;
+    if (!at_once) {
+        promise = js_promise_is_itself(ctx, value) ? js_dup(value) : js_promise_resolve(ctx, ctx->promise_ctor, 1, &value, 0);
+        if (JS_IsException(promise))
             return -1;
-        }
-        resolving_funcs[i] = func;
     }
+    args[JR_RESOLVE] = js_int32(what);
+    args[JR_REJECT] = target;
+    args[JR_HANDLER] = JS_UNDEFINED;
+    args[JR_VALUE] = on_reject;
+    e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, args);
+    if (e == NULL) {
+        JS_ThrowOutOfMemory(ctx);
+        JS_FreeValue(ctx, promise);
+        return -1;
+    }
+    if (at_once)
+        promise_reaction_enqueue(ctx, e, false, value);
+    else
+        promise_reaction_add(ctx, JS_VALUE_GET_OBJ(promise), e);
+    JS_FreeValue(ctx, promise);
     return 0;
 }
 
-static int js_async_generator_await(JSContext *ctx,
-                                    JSAsyncGeneratorData *s,
-                                    JSValue value)
+static int js_async_generator_await(JSContext *ctx, JSAsyncGeneratorData *s, JSValue value)
 {
-    JSValue promise, resolving_funcs[2], resolving_funcs1[2];
-    int i, res;
-
-    promise = js_promise_resolve(ctx, ctx->promise_ctor,
-                                 1, vc(&value), 0);
-    if (JS_IsException(promise))
-        goto fail;
-
-    if (js_async_generator_resolve_function_create(ctx, JS_MKPTR(JS_TAG_OBJECT, s->generator),
-                                                   resolving_funcs, false)) {
-        JS_FreeValue(ctx, promise);
-        goto fail;
-    }
-
-    /* Note: no need to create 'thrownawayCapability' as in
-       the spec */
-    for(i = 0; i < 2; i++)
-        resolving_funcs1[i] = JS_UNDEFINED;
-    res = perform_promise_then(ctx, promise,
-                               vc(resolving_funcs),
-                               vc(resolving_funcs1));
-    JS_FreeValue(ctx, promise);
-    for(i = 0; i < 2; i++)
-        JS_FreeValue(ctx, resolving_funcs[i]);
-    if (res)
-        goto fail;
-    return 0;
- fail:
-    return -1;
+    return js_reaction_direct(ctx, value, JR_GEN_AWAIT, JS_MKPTR(JS_TAG_OBJECT, s->generator), JS_UNDEFINED);
 }
 
 static void js_async_generator_resolve_or_reject(JSContext *ctx,
@@ -62024,44 +62020,6 @@ static void js_async_generator_complete(JSContext *ctx,
     }
 }
 
-static int js_async_generator_completed_return(JSContext *ctx,
-                                               JSAsyncGeneratorData *s,
-                                               JSValue value)
-{
-    JSValue promise, resolving_funcs[2], resolving_funcs1[2];
-    int res;
-
-    // Can fail looking up JS_ATOM_constructor when is_reject==0.
-    promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&value),
-                                 /*is_reject*/0);
-    // A poisoned .constructor property is observable and the resulting
-    // exception should be delivered to the catch handler.
-    if (JS_IsException(promise)) {
-        JSValue err = JS_GetException(ctx);
-        promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, vc(&err),
-                                     /*is_reject*/1);
-        JS_FreeValue(ctx, err);
-        if (JS_IsException(promise))
-            return -1;
-    }
-    if (js_async_generator_resolve_function_create(ctx,
-                                                   JS_MKPTR(JS_TAG_OBJECT, s->generator),
-                                                   resolving_funcs1,
-                                                   true)) {
-        JS_FreeValue(ctx, promise);
-        return -1;
-    }
-    resolving_funcs[0] = JS_UNDEFINED;
-    resolving_funcs[1] = JS_UNDEFINED;
-    res = perform_promise_then(ctx, promise,
-                               vc(resolving_funcs1),
-                               vc(resolving_funcs));
-    JS_FreeValue(ctx, resolving_funcs1[0]);
-    JS_FreeValue(ctx, resolving_funcs1[1]);
-    JS_FreeValue(ctx, promise);
-    return res;
-}
-
 static void js_async_generator_resume_next(JSContext *ctx,
                                            JSAsyncGeneratorData *s)
 {
@@ -62090,7 +62048,8 @@ static void js_async_generator_resume_next(JSContext *ctx,
                 js_async_generator_resolve(ctx, s, JS_UNDEFINED, true);
             } else if (next->completion_type == GEN_MAGIC_RETURN) {
                 s->state = JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN;
-                if (js_async_generator_completed_return(ctx, s, next->result) < 0) {
+                /* a getter `constructor` of the program can throw */
+                if (js_reaction_direct(ctx, next->result, JR_GEN_RETURN, JS_MKPTR(JS_TAG_OBJECT, s->generator), JS_UNDEFINED) < 0) {
                     value = JS_GetException(ctx);
                     s->state = JS_ASYNC_GENERATOR_STATE_COMPLETED;
                     js_async_generator_reject(ctx, s, value);
@@ -62169,18 +62128,12 @@ static void js_async_generator_resume_next(JSContext *ctx,
  done: ;
 }
 
-static JSValue js_async_generator_resolve_function(JSContext *ctx,
-                                                   JSValueConst this_obj,
-                                                   int argc, JSValueConst *argv,
-                                                   int magic, JSValueConst *func_data)
+/* The outcome `arg` of what the generator waited for with the reaction `what` is there. */
+static void js_async_generator_go_on(JSContext *ctx, JSValueConst generator, int what, bool is_reject, JSValueConst arg)
 {
-    bool is_reject = magic & 1;
-    JSAsyncGeneratorData *s = JS_GetOpaque(func_data[0], JS_CLASS_ASYNC_GENERATOR);
-    JSValueConst arg = argv[0];
+    JSAsyncGeneratorData *s = JS_GetOpaque(generator, JS_CLASS_ASYNC_GENERATOR);
 
-    /* XXX: what if s == NULL */
-
-    if (magic >= 2) {
+    if (what == JR_GEN_RETURN) {
         /* resume next case in AWAITING_RETURN state */
         assert(s->state == JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN ||
                s->state == JS_ASYNC_GENERATOR_STATE_COMPLETED);
@@ -62203,7 +62156,6 @@ static JSValue js_async_generator_resolve_function(JSContext *ctx,
         }
         js_async_generator_resume_next(ctx, s);
     }
-    return JS_UNDEFINED;
 }
 
 /* magic = GEN_MAGIC_x */
@@ -133638,6 +133590,8 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
 
 static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e);
 
+static JSValue js_direct_reaction_run(JSContext *ctx, JSJobEntry *e);
+
 static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 {
     JSValueConst handler = e->argv[JR_HANDLER], arg = e->argv[JR_VALUE], func;
@@ -133647,8 +133601,12 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 
     promise_trace(ctx, "js_promise_reaction_run: is_reject=%d\n", is_reject);
 
-    if (JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT && !is_reject)
-        return js_promise_all_reaction(ctx, e);
+    if (JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT) {
+        if (JS_VALUE_GET_INT(e->argv[JR_RESOLVE]) < 0)
+            return js_direct_reaction_run(ctx, e);
+        if (!is_reject)
+            return js_promise_all_reaction(ctx, e);
+    }
     if (JS_IsUndefined(handler)) {
         if (is_reject) {
             res = JS_Throw(ctx, js_dup(arg));
@@ -135057,25 +135015,6 @@ static const JSCFunctionListEntry js_async_function_proto_funcs[] = {
     JS_PROP_STRING_DEF("[Symbol.toStringTag]", "AsyncFunction", JS_PROP_CONFIGURABLE ),
 };
 
-static JSValue js_async_from_sync_iterator_unwrap(JSContext *ctx,
-                                                  JSValueConst this_val,
-                                                  int argc, JSValueConst *argv,
-                                                  int magic, JSValueConst *func_data)
-{
-    return js_create_iterator_result(ctx, js_dup(argv[0]),
-                                     JS_ToBool(ctx, func_data[0]));
-}
-
-static JSValue js_async_from_sync_iterator_unwrap_func_create(JSContext *ctx,
-                                                              bool done)
-{
-    JSValueConst func_data[1];
-
-    func_data[0] = js_bool(done);
-    return JS_NewCFunctionData(ctx, js_async_from_sync_iterator_unwrap,
-                               1, 0, 1, func_data);
-}
-
 /* AsyncIteratorPrototype */
 
 static const JSCFunctionListEntry js_async_iterator_proto_funcs[] = {
@@ -135139,25 +135078,70 @@ static JSValue JS_CreateAsyncFromSyncIterator(JSContext *ctx,
     return async_iter;
 }
 
-/* A promise that the synchronous iterator gave as a value is rejected: the iterator is closed, and the error goes on. */
-static JSValue js_async_from_sync_iterator_close(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic,
-                                                 JSValueConst *func_data)
+/* What the resolve or reject function of `promise` would do, for a promise that nobody else can settle. */
+static void js_promise_settle_told(JSContext *ctx, JSValueConst promise, JSValueConst v, bool is_reject)
 {
-    JS_Throw(ctx, js_dup(argv[0]));
-    JS_IteratorClose(ctx, func_data[0], true);
-    return JS_EXCEPTION;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL) && is_reject && !ctx->rt->debug_no_reject)
+        js_debug_rejection(ctx, promise, v);
+#endif
+    js_promise_settle(ctx, promise, v, is_reject);
+}
+
+/* A reaction of the kinds JR_GEN_* and JR_UNWRAP_* */
+static JSValue js_direct_reaction_run(JSContext *ctx, JSJobEntry *e)
+{
+    int what = JS_VALUE_GET_INT(e->argv[JR_RESOLVE]);
+    JSValueConst target = e->argv[JR_REJECT], iter = e->argv[JR_HANDLER], arg = e->argv[JR_VALUE];
+    bool is_reject = e->is_reject;
+    JSValue r, ret = JS_UNDEFINED;
+#if JS_ENABLE_DEBUGGER
+    struct JSJobEntry *job = ctx->rt->debug_job;
+
+    ctx->rt->debug_job = e;
+#endif
+    if (what <= JR_GEN_RETURN) {
+        js_async_generator_go_on(ctx, target, what, is_reject, arg);
+        goto done;
+    }
+    if (is_reject) {
+        r = js_dup(arg);
+        if (JS_IsObject(iter)) {
+            /* a promise that the iterator gave as a value is rejected: the iterator is closed, and the error goes on */
+            JS_Throw(ctx, r);
+            JS_IteratorClose(ctx, iter, true);
+            r = JS_EXCEPTION;
+        }
+    } else {
+        r = js_create_iterator_result(ctx, js_dup(arg), what == JR_UNWRAP_LAST);
+    }
+    if (JS_IsException(r)) {
+        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception))) {
+            ret = JS_EXCEPTION;
+            goto done;
+        }
+        r = JS_GetException(ctx);
+        is_reject = true;
+    }
+    js_promise_settle_told(ctx, target, r, is_reject);
+    JS_FreeValue(ctx, r);
+done:
+#if JS_ENABLE_DEBUGGER
+    ctx->rt->debug_job = job;
+#endif
+    return ret;
 }
 
 static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst this_val,
                                                 int argc, JSValueConst *argv,
                                                 int magic)
 {
-    JSValue promise, resolving_funcs[2], value, err, method;
+    JSValue promise, value, err, method;
     JSAsyncFromSyncIteratorData *s;
     int done;
     int is_reject;
 
-    promise = JS_NewPromiseCapability(ctx, resolving_funcs);
+    promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
     if (JS_IsException(promise))
         return JS_EXCEPTION;
     s = JS_GetOpaque(this_val, JS_CLASS_ASYNC_FROM_SYNC_ITERATOR);
@@ -135202,70 +135186,23 @@ static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst thi
             goto reject;
     }
 
-    if (JS_IsException(value)) {
-        JSValue res2;
-    reject:
-        err = JS_GetException(ctx);
-        is_reject = 1;
-    done_resolve:
-        res2 = JS_Call(ctx, resolving_funcs[is_reject], JS_UNDEFINED,
-                       1, vc(&err));
-        JS_FreeValue(ctx, err);
-        JS_FreeValue(ctx, res2);
-        JS_FreeValue(ctx, resolving_funcs[0]);
-        JS_FreeValue(ctx, resolving_funcs[1]);
-        return promise;
-    }
-    {
-        JSValue value_wrapper_promise, resolve_reject[2];
-        int res;
-
-        value_wrapper_promise = js_promise_resolve(ctx, ctx->promise_ctor,
-                                                   1, vc(&value), 0);
-        if (JS_IsException(value_wrapper_promise)) {
-            JS_FreeValue(ctx, value);
-            if (!done && magic != GEN_MAGIC_RETURN)
-                JS_IteratorClose(ctx, s->sync_iter, true);
-            goto reject;
-        }
-
-        resolve_reject[0] =
-            js_async_from_sync_iterator_unwrap_func_create(ctx, done);
-        if (JS_IsException(resolve_reject[0])) {
-            JS_FreeValue(ctx, value_wrapper_promise);
-            goto fail;
-        }
-        resolve_reject[1] = JS_UNDEFINED;
-        if (!done && magic != GEN_MAGIC_RETURN) {
-            resolve_reject[1] = JS_NewCFunctionData(ctx, js_async_from_sync_iterator_close, 1, 0, 1, vc(&s->sync_iter));
-            if (JS_IsException(resolve_reject[1])) {
-                JS_FreeValue(ctx, resolve_reject[0]);
-                JS_FreeValue(ctx, value_wrapper_promise);
-                goto fail;
-            }
-        }
+    if (js_reaction_direct(ctx, value, done ? JR_UNWRAP_LAST : JR_UNWRAP_MORE, promise,
+                           done || magic == GEN_MAGIC_RETURN ? JS_UNDEFINED : s->sync_iter)) {
         JS_FreeValue(ctx, value);
-
-        res = perform_promise_then(ctx, value_wrapper_promise,
-                                   vc(resolve_reject),
-                                   vc(resolving_funcs));
-        JS_FreeValue(ctx, resolve_reject[0]);
-        JS_FreeValue(ctx, resolve_reject[1]);
-        JS_FreeValue(ctx, value_wrapper_promise);
-        JS_FreeValue(ctx, resolving_funcs[0]);
-        JS_FreeValue(ctx, resolving_funcs[1]);
-        if (res) {
-            JS_FreeValue(ctx, promise);
-            return JS_EXCEPTION;
-        }
+        if (!done && magic != GEN_MAGIC_RETURN)
+            JS_IteratorClose(ctx, s->sync_iter, true);
+        goto reject;
     }
-    return promise;
- fail:
     JS_FreeValue(ctx, value);
-    JS_FreeValue(ctx, resolving_funcs[0]);
-    JS_FreeValue(ctx, resolving_funcs[1]);
-    JS_FreeValue(ctx, promise);
-    return JS_EXCEPTION;
+    return promise;
+
+reject:
+    err = JS_GetException(ctx);
+    is_reject = 1;
+done_resolve:
+    js_promise_settle_told(ctx, promise, err, is_reject);
+    JS_FreeValue(ctx, err);
+    return promise;
 }
 
 static const JSCFunctionListEntry js_async_from_sync_iterator_proto_funcs[] = {
@@ -144609,8 +144546,8 @@ static JSObject *js_debug_follower(const JSRuntime *rt, const JSObject *p)
 }
 
 /* A reject handler that is a function of the engine catches nothing itself. Gives the promise that the rejection goes on to instead of the one that
-   the handler's own outcome is for, and whether an async generator that waits has a `catch` for it. */
-static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pnext, bool *pcaught)
+   the handler's own outcome is for. */
+static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pnext)
 {
     const JSCFunctionDataRecord *d;
 
@@ -144621,15 +144558,6 @@ static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pne
         if ((d->magic & 3) == PROMISE_MAGIC_allSettled)
             return false;
         *pnext = js_debug_settles(d->data[3]);
-        return true;
-    }
-    if (d->func == js_async_generator_resolve_function) {
-        JSAsyncGeneratorData *s = JS_GetOpaque(d->data[0], JS_CLASS_ASYNC_GENERATOR);
-
-        if (s == NULL)
-            return false;
-        *pcaught = d->magic < 2 && js_debug_waiter_catches(ctx, &s->func_state);
-        *pnext = js_debug_generator_promise(s);
         return true;
     }
     if (d->func == js_async_module_execution_rejected) {
@@ -144649,7 +144577,7 @@ static bool js_debug_passes_on(JSContext *ctx, const JSObject *h, JSObject **pne
         js_debug_path_add(ctx->rt, d->data[1]);
         return true;
     }
-    return d->func == js_async_from_sync_iterator_close;
+    return false;
 }
 
 /* The async function that awaits the promise of the one at `level`: its JSDebugFrameInfo.activation, or NULL. */
@@ -144709,13 +144637,22 @@ static bool js_debug_promise_caught(JSContext *ctx, JSObject *p, int depth)
                 js_debug_path_add(ctx->rt, js_job_waiter(e)->func_state.frame.cur_func);
             caught = js_job_waiter(e)->is_active && js_debug_waiter_catches(ctx, &js_job_waiter(e)->func_state);
             next = js_promise_of(js_job_waiter(e)->resolving_funcs[0]);
+        } else if (JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT && JS_VALUE_GET_INT(e->argv[JR_RESOLVE]) < 0) {
+            next = js_promise_of(e->argv[JR_REJECT]);
+            if (next == NULL) {
+                /* an async generator waits */
+                JSAsyncGeneratorData *s = JS_GetOpaque(e->argv[JR_REJECT], JS_CLASS_ASYNC_GENERATOR);
+
+                caught = JS_VALUE_GET_INT(e->argv[JR_RESOLVE]) == JR_GEN_AWAIT && js_debug_waiter_catches(ctx, &s->func_state);
+                next = js_debug_generator_promise(s);
+            }
         } else {
             JSValueConst handler = e->argv[JR_VALUE];   /* for a rejection, as long as the promise is pending */
 
             next = js_debug_settles(handler);
             if (next == NULL) {
                 next = js_debug_settles(e->argv[JR_RESOLVE]);
-                if (JS_IsObject(handler) && !js_debug_passes_on(ctx, JS_VALUE_GET_OBJ(handler), &next, &caught)) {
+                if (JS_IsObject(handler) && !js_debug_passes_on(ctx, JS_VALUE_GET_OBJ(handler), &next)) {
                     js_debug_path_add(ctx->rt, handler);
                     caught = true;
                 }
@@ -144807,7 +144744,8 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
     *prejects = rejection || rt->debug_job != NULL;
     if (task != NULL && js_debug_promise_caught(ctx, task, 0))
         return true;
-    task = rt->debug_job != NULL ? js_debug_settles(rt->debug_job->argv[JR_RESOLVE]) : NULL;
+    task = rt->debug_job == NULL ? NULL : js_debug_settles(rt->debug_job->argv[JS_VALUE_GET_TAG(rt->debug_job->argv[JR_RESOLVE]) == JS_TAG_INT ?
+                                                                               JR_REJECT : JR_RESOLVE]);
     return task != NULL && js_debug_promise_caught(ctx, task, 0);
 }
 
