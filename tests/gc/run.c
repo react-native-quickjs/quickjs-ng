@@ -159,7 +159,19 @@ static JSValue heap_split(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return a;
 }
 
+// reader(op, object, slot): stops the reader thread at a slot of an object, for tests (js_gc_reader_pause in quickjs-gcthread.inc)
+extern int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at) __attribute__((weak));
+static JSValue gc_reader(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    int32_t op, at = 0;
+
+    if (js_gc_reader_pause == NULL || JS_ToInt32(ctx, &op, argv[0]) || JS_ToInt32(ctx, &at, argv[2]))
+        return JS_NewInt32(ctx, -1);
+    return JS_NewInt64(ctx, js_gc_reader_pause(JS_GetRuntime(ctx), op, argv[1], at));
+}
+
 static const JSCFunctionListEntry dom_funcs[] = {
+    JS_CFUNC_DEF("reader", 3, gc_reader),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
     JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes),
     JS_CFUNC_DEF("split", 0, heap_split),

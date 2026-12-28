@@ -1111,6 +1111,61 @@ static inline __attribute__((always_inline)) void gcw_log(JSGCReader *w, void *g
     w->lg[w->lg_n++] = gcw_index(r, b);
 }
 
+#ifdef QJS_GC_TRACE
+/* For tests: the reader stops before it reads the slot `at` of `obj` (an element, or how many records of a map it has read; -1 - k for the property k), and goes on
+   when the program says so, or when the walk is cancelled. */
+static struct { uintptr_t obj; int at; int stopped, go; uintptr_t apart[4]; int apart_n; } gcw_pause;
+static no_inline void gcw_pause_here(JSGCReader *w)
+{
+    __atomic_store_n(&gcw_pause.stopped, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&gcw_pause.go, __ATOMIC_ACQUIRE) && !gcw_cancelled(w))
+        usleep(20);
+    __atomic_store_n(&gcw_pause.obj, 0, __ATOMIC_RELAXED);
+}
+static bool gcw_apart(uintptr_t p)
+{
+    int i;
+
+    for (i = 0; i < gcw_pause.apart_n; i++)
+        if (gcw_pause.apart[i] == p)
+            return true;
+    return false;
+}
+#define GCW_PAUSE(w, p, k) do { if (unlikely(__atomic_load_n(&gcw_pause.obj, __ATOMIC_ACQUIRE) == (p)) && gcw_pause.at == (int)(k)) gcw_pause_here(w); } while (0)
+/* 0: stop at the slot `at` of `obj`; 1: does it stand there? 2: it goes on; 3: how many commits there were; 4: how many walks have ended;
+   5: `obj` is never a member, like an object that the walk found alive, and got a reference to a suspect later; 6: whose turn it is (GCW_IDLE ...) */
+int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at)
+{
+    JSGCReader *w = rt->gcw;
+
+    switch (op) {
+    case 0:
+        gcw_pause.at = at;
+        gcw_pause.stopped = gcw_pause.go = 0;
+        __atomic_store_n(&gcw_pause.obj, (uintptr_t)JS_VALUE_GET_PTR(obj), __ATOMIC_RELEASE);
+        return 0;
+    case 1:
+        return __atomic_load_n(&gcw_pause.stopped, __ATOMIC_ACQUIRE);
+    case 2:
+        __atomic_store_n(&gcw_pause.go, 1, __ATOMIC_RELEASE);
+        return 0;
+    case 3:
+        return w != NULL ? (int64_t)w->commits : -1;
+    case 5:
+        if (gcw_pause.apart_n < 4)
+            gcw_pause.apart[gcw_pause.apart_n++] = (uintptr_t)JS_VALUE_GET_PTR(obj);
+        return gcw_pause.apart_n;
+    case 6:
+        return w != NULL ? __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) : -1;
+    default:
+        return w != NULL ? (int64_t)w->walks - (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE) : -1;
+    }
+}
+#else
+#define GCW_PAUSE(w, p, k) ((void)0)
+#define gcw_apart(p) false
+#endif
+
 /* What the member holds, from exactly the slots that were noted. False if it has others by now: then it lives. That is asked after the slots were read, for a
    shape that is another one can be at the same address, with an accessor where there was a value. */
 static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
@@ -1136,8 +1191,10 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         if (e->n != t->n || !gcw_ok(w, t->prop, (size_t)t->n * sizeof(JSProperty)))
             return false;
         if (likely(e->plain)) {
-            for (i = 0; i < t->n; i++)
+            for (i = 0; i < t->n; i++) {
+                GCW_PAUSE(w, p, -1 - (int)i);
                 gcw_value_edge(w, &o.o.prop[i].u.value, gcw_log);
+            }
         } else {
             pr = (uint32_t *)o.o.shape->hash_table + (size_t)gcw_u32(&o.o.shape->prop_hash_mask) + 1;
             if (!gcw_ok(w, (uintptr_t)pr & ~(uintptr_t)7, (size_t)t->n * sizeof(JSShapeProperty) + 8))
@@ -1145,6 +1202,7 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
             for (i = 0; i < t->n; i++, pr += 2) {
                 union { uint32_t w; struct { uint32_t next : 26, flags : 6; } b; } u;
 
+                GCW_PAUSE(w, p, -1 - (int)i);
                 u.w = gcw_u32(pr);
                 if (gcw_u32(pr + 1) == JS_ATOM_NULL)
                     continue;
@@ -1175,8 +1233,10 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
 
         if ((uintptr_t)o.o.u.array.u.values != t->vals || js_array_held(&o.o) != t->m || (t->m != 0 && !gcw_ok(w, t->vals, (size_t)t->m * sizeof(*v))))
             return false;
-        for (i = 0; i < t->m; i++)
+        for (i = 0; i < t->m; i++) {
+            GCW_PAUSE(w, p, i);
             gcw_value_edge(w, &v[i], gcw_log);
+        }
     } else if (gcw_has_map(&o)) {
         const JSMapState *ms = (const JSMapState *)t->vals;
         const struct list_head *head = &ms->records, *el;
@@ -1187,6 +1247,7 @@ static bool gcw_read_one(JSGCReader *w, uintptr_t p, const GCWNote *t)
         for (i = 0; i < t->m; ) {               /* new ones come at the end */
             const JSMapRecord *mr = list_entry(el, JSMapRecord, link);
 
+            GCW_PAUSE(w, p, i);
             if (el == head || !gcw_ok(w, (uintptr_t)mr, sizeof(*mr)))
                 return false;
             if (!gcw_u8((const uint8_t *)&mr->empty)) {     /* deleted ones stay while an iterator stands on them */
@@ -1666,7 +1727,7 @@ static void gcw_arm(JSRuntime *rt, JSGCReader *w)
             return;
         if (w->arm_at + 12 < w->mem_n)
             __builtin_prefetch((void *)((w->mem[w->arm_at + 12] & ~(uintptr_t)7) - 8), 1);
-        if (!gcw_is_object(rt, t) || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_CONTEXT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {      /* those give counts back their own way */
+        if (!gcw_is_object(rt, t) || gcw_apart((uintptr_t)p) || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_CONTEXT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {      /* those give counts back their own way */
             w->mem[w->arm_at] = 0;
             w->off[w->arm_at] = 1;
             continue;
