@@ -20,6 +20,19 @@ typedef struct {
   int label;  /* -1: none yet */
 } WatBlock;
 
+/* A name out of a list: that of a local, a field or an export. */
+typedef struct {
+  uint32_t i, order; /* the number of what it names, and the place in the list */
+  int kind;          /* of an export */
+  Bytes text;
+} WatEntry;
+
+typedef struct {
+  WatEntry *list; /* sorted */
+  int n;
+  bool read;
+} WatList;
+
 typedef struct {
   const uint8_t *def; /* behind the byte with its kind */
   int kind;           /* 0x60 function, 0x5f struct, 0x5e array */
@@ -32,6 +45,8 @@ typedef struct {
   WatType *types;
   uint32_t *funcs; /* the type of each function */
   Bytes *locals, *fields; /* the names in each function and in each type */
+  WatList local, *field, exports; /* the same read: of the function `local_func`, of each type that was asked for */
+  uint32_t local_func;
   Json *lines, *offsets; /* NULL: the lines are only counted */
   int total;
   DynBuf b;
@@ -102,6 +117,59 @@ static void wat_id(Wat *w, Bytes b) {
 
 static bool wat_empty(Bytes b) { return b.p == b.end; }
 
+/* Is it a name that can be shown? Nobody has checked the section with the names: one that is not UTF-8 counts as none, as in V8. */
+static bool wat_is_text(Bytes b) {
+  if (wat_empty(b)) return false;
+  while (b.p < b.end) {
+    static const uint32_t least[] = {0, 0x80, 0x800, 0x10000};
+    const uint8_t c = *b.p++;
+    if (c < 0x80) continue;
+    const int more = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
+    uint32_t v = c & (0x3f >> more);
+    if (c < 0xc2 || c > 0xf4 || b.end - b.p < more) return false;
+    for (int i = 0; i < more; i++, b.p++) {
+      if ((*b.p & 0xc0) != 0x80) return false;
+      v = v << 6 | (*b.p & 0x3f);
+    }
+    if (v < least[more] || v > 0x10ffff || (v >= 0xd800 && v < 0xe000)) return false;
+  }
+  return true;
+}
+
+static int wat_compare(const void *a, const void *b) {
+  const WatEntry *x = a, *y = b;
+  if (x->kind != y->kind) return x->kind < y->kind ? -1 : 1;
+  if (x->i != y->i) return x->i < y->i ? -1 : 1;
+  return x->order < y->order ? -1 : x->order > y->order;
+}
+
+static void wat_add(Wat *w, WatList *l, int kind, uint32_t i, Bytes text) {
+  if (!grow(&l->list, l->n, sizeof(*l->list))) {
+    w->failed = true;
+    return;
+  }
+  l->list[l->n] = (WatEntry){i, (uint32_t)l->n, kind, text};
+  l->n++;
+}
+
+static void wat_sort(WatList *l) {
+  bool sorted = true;
+  for (int i = 1; i < l->n && sorted; i++) sorted = wat_compare(&l->list[i - 1], &l->list[i]) < 0;
+  if (!sorted) qsort(l->list, (size_t)l->n, sizeof(*l->list), wat_compare);
+}
+
+/* The place of the first name of `i`, or of what comes behind it. */
+static int wat_find(const WatList *l, int kind, uint32_t i) {
+  const WatEntry wanted = {i, 0, kind, {0}};
+  int from = 0, to = l->n;
+  while (from < to) {
+    const int mid = from + (to - from) / 2;
+    if (wat_compare(&l->list[mid], &wanted) < 0) from = mid + 1;
+    else to = mid;
+  }
+  return from;
+}
+
 static void wat_name(Wat *w, int kind, uint32_t i) {
   const WatName *n = i < w->n[kind] && w->names[kind] ? &w->names[kind][i] : NULL;
   if (!w->lines) return;
@@ -135,20 +203,38 @@ static bool wat_next_name(Bytes *list, uint32_t *n, uint32_t *i, Bytes *text) {
   return !list->bad;
 }
 
+/* The names in the function or type `owner`. Those of one function at a time are kept. */
+static const WatList *wat_inner_list(Wat *w, const Bytes *all, uint32_t owner) {
+  WatList *l = all == w->fields ? &w->field[owner] : &w->local;
+  Bytes list = all[owner], text;
+  uint32_t n, i;
+  if (l == &w->local && l->read && w->local_func != owner) {
+    l->n = 0;
+    l->read = false;
+  }
+  if (l->read) return l;
+  l->read = true;
+  if (l == &w->local) w->local_func = owner;
+  if (!list.p) return l;
+  n = wasm_number(&list);
+  while (wat_next_name(&list, &n, &i, &text) && !w->failed)
+    if (wat_is_text(text)) wat_add(w, l, 0, i, text);
+  wat_sort(l);
+  return l;
+}
+
 /* The name of a local or a field, in the names of its function or type. */
 static void wat_inner_name(Wat *w, const Bytes *all, uint32_t owner, uint32_t wanted, const char *other) {
-  Bytes list, text;
-  uint32_t n, i;
   if (!w->lines) return;
-  if (all && all[owner].p) {
-    list = all[owner];
-    n = wasm_number(&list);
-    while (wat_next_name(&list, &n, &i, &text) && i <= wanted)
-      if (i == wanted && !wat_empty(text)) {
-        wat_put(w, "$");
-        wat_bytes(w, text.p, (size_t)(text.end - text.p));
-        return;
-      }
+  if (all) {
+    const WatList *l = wat_inner_list(w, all, owner);
+    const int at = wat_find(l, 0, wanted);
+    if (at < l->n && l->list[at].i == wanted) {
+      const Bytes text = l->list[at].text;
+      wat_put(w, "$");
+      wat_bytes(w, text.p, (size_t)(text.end - text.p));
+      return;
+    }
   }
   wat_print(w, "$%s%u", other, wanted);
 }
@@ -628,14 +714,11 @@ static void wat_expression(Wat *w, Bytes *b) {
 /* ---- the parts of the module ---- */
 
 static void wat_exports(Wat *w, int kind, uint32_t i) {
-  Bytes b = wasm_section_of(w->k, 7);
+  const WatList *l = &w->exports;
   if (!w->lines) return;
-  for (uint32_t n = b.p < b.end ? wasm_number(&b) : 0; n-- && !b.bad;) {
-    const Bytes name = wasm_part(&b);
-    const uint8_t what = wat_byte(&b);
-    if (wasm_number(&b) != i || what != kind) continue;
+  for (int at = wat_find(l, kind, i); at < l->n && l->list[at].kind == kind && l->list[at].i == i; at++) {
     wat_put(w, " (export ");
-    wat_string(w, name, true);
+    wat_string(w, l->list[at].text, true);
     wat_put(w, ")");
   }
 }
@@ -962,7 +1045,7 @@ static bool wat_count(Wat *w) {
   for (int kind = 0; kind < WAT_KINDS; kind++)
     if (!wat_alloc(&w->names[kind], w->n[kind], sizeof(WatName))) return false;
   if (!wat_alloc(&w->funcs, w->n[WAT_FUNC], sizeof(uint32_t)) || !wat_alloc(&w->locals, w->n[WAT_FUNC], sizeof(Bytes)) ||
-      !wat_alloc(&w->fields, w->n[WAT_TYPE], sizeof(Bytes)))
+      !wat_alloc(&w->fields, w->n[WAT_TYPE], sizeof(Bytes)) || !wat_alloc(&w->field, w->n[WAT_TYPE], sizeof(WatList)))
     return false;
   s = wasm_section_of(w->k, 3);
   if (s.p < s.end) wasm_number(&s);
@@ -991,10 +1074,13 @@ static void wat_read_names(Wat *w) {
     const Bytes name = wasm_part(&b);
     const uint8_t kind = wat_byte(&b);
     i = wasm_number(&b);
-    if (kind > WAT_TAG || i >= w->n[kind]) continue;
+    if (b.bad || kind > WAT_TAG || i >= w->n[kind]) continue;
+    wat_add(w, &w->exports, kind, i, name);
+    if (w->failed) return;
     WatName *old = &w->names[kind][i];
     if (!old->imported && wat_empty(old->text)) old->text = name;
   }
+  wat_sort(&w->exports);
   if (!wasm_custom(w->k, "name", &s)) return;
   while (!s.bad && s.p < s.end) {
     const uint8_t part = wat_byte(&s);
@@ -1011,7 +1097,7 @@ static void wat_read_names(Wat *w) {
       }
     } else if (part < countof(kinds) && kinds[part] >= 0) {
       for (n = wasm_number(&list); wat_next_name(&list, &n, &i, &text);)
-        if (i < w->n[kinds[part]] && !wat_empty(text)) w->names[kinds[part]][i] = (WatName){text, text, true, false};
+        if (i < w->n[kinds[part]] && wat_is_text(text)) w->names[kinds[part]][i] = (WatName){text, text, true, false};
     }
   }
 }
@@ -1023,7 +1109,7 @@ static bool wat_open(Wat *w, const Script *k) {
   if (!wat_count(w)) return false;
   wat_read_names(w);
   w->total = 0;
-  return true;
+  return !w->failed;
 }
 
 static void wat_close(Wat *w) {
@@ -1032,6 +1118,10 @@ static void wat_close(Wat *w) {
   free(w->funcs);
   free(w->locals);
   free(w->fields);
+  for (uint32_t i = 0; w->field && i < w->n[WAT_TYPE]; i++) free(w->field[i].list);
+  free(w->field);
+  free(w->local.list);
+  free(w->exports.list);
   free(w->blocks);
   dbuf_free(&w->b);
 }
@@ -1050,7 +1140,7 @@ static int64_t wat_write(Wat *w, uint32_t from, bool all) {
       name = wasm_part(&part);
     }
     wat_put(w, "(module");
-    if (!wat_empty(name)) {
+    if (wat_is_text(name)) {
       wat_put(w, " $");
       wat_bytes(w, name.p, (size_t)(name.end - name.p));
     }

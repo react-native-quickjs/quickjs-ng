@@ -916,6 +916,26 @@ TEST_F(CDPWaitTest, AModuleOfWebAssemblyHasAText) {
   EXPECT_EQ(text.find("streamId"), std::string::npos);
 }
 
+// Nobody has checked the section with the names: the answer is JSON whatever is in it. A name that is not UTF-8 is none.
+TEST_F(CDPWaitTest, DamagedNamesOfAModuleLeaveItsTextReadable) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run("new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,6,5,0,0,0,0,0, 10,21,5, 7,1,2,127,32,0,26,11, 2,0,11, 2,0,11, 2,0,11, 2,0,11,"
+      " 0,46, 4,110,97,109,101, 0,3,2,255,65, 1,22,5, 0,2,195,40, 1,3,65,0,66, 2,3,34,10,92, 3,3,237,160,128, 4,0, 2,10,1,0,2, 1,1,120, 0,2,192,128])); 1", "module.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  send(R"J({"id":3,"method":"Debugger.disassembleWasmModule","params":{"scriptId":")J" + parsed.substr(at, parsed.find('"', at) - at) + R"J("}})J");
+  const std::string text = find(R"J("id":3)J");
+  for (const char *part : {R"J("(module","  (func $func0","    (local $var0 i32)","    (local $x i32)","    local.get $var0","    drop","  )",)J",
+                           R"J("  (func $A\u0000B (;1;)","  )","  (func $\"\u000a\\ (;2;)","  )","  (func $func3","  )","  (func $func4","  )",")"])J",
+                           R"J("totalNumberOfLines":16)J"})
+    EXPECT_NE(text.find(part), std::string::npos) << part << "\n" << text;
+  for (const char c : text) EXPECT_TRUE(c >= 32 && c < 127);
+  const JSValue read = JS_ParseJSON(ctx_, text.c_str(), text.size(), "answer");
+  EXPECT_FALSE(JS_IsException(read));
+  JS_FreeValue(ctx_, read);
+}
+
 // A long text comes in parts, each from the start of a function, until one is empty.
 TEST_F(CDPWaitTest, TheTextOfALargeModuleComesInParts) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
