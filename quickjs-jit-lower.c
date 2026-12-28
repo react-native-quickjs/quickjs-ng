@@ -850,8 +850,8 @@ static const uint8_t arg_regs[] = JJ_ARG_REGS;
 
 /* helper(ctx, args...) with the operands in registers, or with a window in memory behind the first two. */
 /* y_plain_cls, y_plain_cap */
-static uint32_t plain_cls(uint32_t cap) { return cap <= 4 ? cap : cap <= 8 ? cap + 11 : cap <= 12 ? 20 : cap <= 16 ? 21 : cap <= 24 ? 22 : 23; }
-static uint32_t plain_cap(uint32_t cap) { return cap <= 8 ? cap : cap <= 12 ? 12 : cap <= 16 ? 16 : cap <= 24 ? 24 : 31; }
+static uint32_t plain_cls(uint32_t cap) { return cap <= 4 ? cap : cap <= 8 ? cap + 11 : cap <= 12 ? 20 : cap <= 16 ? 21 : cap <= 24 ? 22 : cap <= 31 ? 23 : cap <= 47 ? JJ_CLS_WIDE : JJ_CLS_WIDE + 1; }
+static uint32_t plain_cap(uint32_t cap) { return cap <= 8 ? cap : cap <= 12 ? 12 : cap <= 16 ? 16 : cap <= 24 ? 24 : cap <= 31 ? 31 : cap <= 47 ? 47 : 63; }
 
 /*
  * A plain object with its fields, from the nursery: the next cell is taken when there is one and the objects made here usually die young.
@@ -1180,14 +1180,14 @@ static int emit_add(L *l, uint32_t n, uint32_t slow)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
     /* the room is what lies above the flags in their word */
-    if (s == NULL || s->layout != 0 || s->psize >= 32 || lay->flags_watched != 0x400)
+    if (s == NULL || s->layout != 0 || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     ja_ld(A, JSZ_32, JR_S0, o, lay->off_rc);
     ja_cmpi(A, 0, JR_S0, 0);
     ja_jcc(A, JCC_GE, slow);
     ja_ld(A, JSZ_16, JR_S0, o, lay->off_flags);
-    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize << 11));
+    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize * lay->flags_watched * 2));
     ja_jcc(A, JCC_B, slow);
     ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
@@ -1217,14 +1217,14 @@ static int emit_adds(L *l, uint32_t n, uint32_t slow)
     for (k = 0; k < input->nshapes && s == NULL; k++)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
-    if (s == NULL || s->layout != 0 || s->psize >= 32 || lay->flags_watched != 0x400)
+    if (s == NULL || s->layout != 0 || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     ja_ld(A, JSZ_32, JR_S0, o, lay->off_rc);
     ja_cmpi(A, 0, JR_S0, 0);
     ja_jcc(A, JCC_GE, slow);
     ja_ld(A, JSZ_16, JR_S0, o, lay->off_flags);
-    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize << 11));
+    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize * lay->flags_watched * 2));
     ja_jcc(A, JCC_B, slow);
     ja_testi(A, JSZ_16, o, lay->off_flags, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
@@ -1306,7 +1306,7 @@ static uint32_t own_routine(L *l, uint32_t n)
         for (k = 0; k < l->g->in->nshapes; k++)
             if ((uint64_t)(uintptr_t)l->g->in->shapes[k].sh == l->g->consts.v[jj_at(l->g, in[0])->aux])
                 return l->g->in->shapes[k].ysite == 0 || cap < l->g->in->shapes[k].psize || l->g->in->shapes[k].nprops != cnt - 2 ? 0 :
-                       JSK_KEY(JSK_NEW, plain_cap(cap) | (cnt - 2) << 5, 0, 0);
+                       JSK_KEY(JSK_NEW, plain_cap(cap) | (cnt - 2) << 6, 0, 0);
         return 0;
     }
     return 0;
@@ -6851,7 +6851,7 @@ static void shared_make(L *l, int kind, uint32_t num)
     int tab = arg_regs[5], t = JR_RET, keep = arg_regs[3], s = arg_regs[4];
     int32_t body = 0, site = lay->y_cls != NULL ? (int32_t)((const char *)lay->y_site - (const char *)lay->y_cls) : 0;
 
-    cls = kind == JSK_ARRAY ? 4 + num : kind == JSK_NEW ? plain_cls(num & 31) : JJ_CLS_CELL;
+    cls = kind == JSK_ARRAY ? 4 + num : kind == JSK_NEW ? plain_cls(num & 63) : JJ_CLS_CELL;
     if (lay->y_cls == NULL || lay->y_stride[cls] == 0)
         goto call;                              /* no nursery any more */
     ja_mov(A, keep, JR_S0);
@@ -6876,8 +6876,8 @@ static void shared_make(L *l, int kind, uint32_t num)
         ja_st(A, JSZ_32, JR_S1, t, 8 + lay->off_arr_count);
         body += 8;
     } else if (kind == JSK_NEW) {
-        cap = num & 31;
-        cnt = num >> 5;
+        cap = num & 63;
+        cnt = num >> 6;
         body = 8 + lay->off_fields;
         /* the shape's site says whether its objects are better made old */
         ja_ld(A, JSZ_16, s, arg_regs[1], lay->off_shape_ysite);

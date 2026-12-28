@@ -61,7 +61,15 @@
 #define JJ_TAG_BIGINT       6
 #define JJ_TAG_COUNTED_END  7       /* tags below this one are reference counted */
 #define JJ_ARRAY_EMPTY 4            /* elements that `[]` has room for */
-#define JJ_PLAIN_ROOM_MAX 31        /* fields an object made here has room for at most */
+/* js_prop_next_size: how large an object's fields are after `size` when it gets `n` of them */
+static inline uint32_t jj_next_size(uint32_t size, uint32_t n)
+{
+    uint32_t r = size * 2 > n ? size * 2 : n;
+
+    return r < 32 || n > 63 ? r : n <= 31 && r == 32 ? 31 : n <= 47 ? 47 : 63;
+}
+
+#define JJ_PLAIN_ROOM_MAX 63        /* fields an object made here has room for at most */
 #define JJ_TAG_INT          7
 #define JJ_TAG_BOOL         8
 #define JJ_TAG_NULL         9
@@ -356,7 +364,8 @@ typedef struct JJFn {
 #define JJ_PC_RETURN 0xffffffffu
 
 #define JJ_CLS_CELL 28              /* the class of captured variables' cells */
-#define JJ_NURSERY_CLASSES 41       /* as many as the engine has */
+#define JJ_CLS_WIDE 41              /* the classes of objects with up to 47 and 63 fields */
+#define JJ_NURSERY_CLASSES 43       /* as many as the engine has */
 
 #define JJ_MAX_OPERANDS 10
 /* How the operands of an opcode are read: how many, the size of the instruction, and for each its place and kind (jj_decode_init). */

@@ -2230,7 +2230,7 @@ static uint32_t field_room(const JJShape *s, uint32_t cap)
 
     while (n < cap)
         if (++n > size)
-            size = size * 2 == JJ_PLAIN_ROOM_MAX + 1 ? JJ_PLAIN_ROOM_MAX : size * 2 > n ? size * 2 : n;     /* as resize_properties does */
+            size = jj_next_size(size, n);
     if (size > JJ_PLAIN_ROOM_MAX)
         size = s->psize;
     return size > JJ_PLAIN_ROOM_MAX ? 0 : size;

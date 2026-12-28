@@ -3308,16 +3308,11 @@ struct JSObject {
     uint8_t holey : 1; /* of an array; of an error: WebAssembly does not catch it (js_wasm_set_trap) */
     uint8_t is_constructor : 1; /* true if object is a constructor function */
     uint8_t is_uncatchable_error : 1; /* if true, error is not catchable; of an object that is no error: its prototype is fixed (JS_SetImmutablePrototype) */
-    uint8_t tmp_mark : 1; /* used in JS_WriteObjectRec() */
     uint8_t is_HTMLDDA : 1; /* specific annex B IsHtmlDDA behavior */
     /* This object's property layout invalidates the OP_get_var cell cache. */
     uint8_t gv_watched : 1;
-    uint8_t prop_inline_cap : 5; /* non-zero: p->prop points into this object's
-                                    own block, which holds this many slots and
-                                    must not be freed or realloc'd. 5 bits so
-                                    the O2 learned capacity (up to 8) fits;
-                                    11 flag bits + 5 = exactly the 2-byte slot
-                                    before class_id, which does not move. */
+    uint8_t prop_inline_cap : 6; /* not 0: `prop` is in the object's own block, which has room for this many and must not be freed or made
+                                    larger as an array. It fills the two bytes in front of class_id, above the ten flags. */
     uint16_t class_id; /* see JS_CLASS_x */
     uint8_t values_inline : 1; /* ... of a function: u.func.var_refs is in the object's own block */
     uint8_t has_weak_ref : 1; /* the runtime's weak table holds this object's weak references */
@@ -4689,7 +4684,7 @@ static inline JSMallocBlockHeader *arena_zero_block(JSRuntime *rt)
 
 /* The arena size class of a plain object that reserves `cap` inline property slots (0xff: not an arena size), filled by js_arena_init. The
    flat plain-object allocator reads it instead of re-deriving the class from the byte size on every allocation. */
-#define JS_PLAIN_OBJ_CAPS 32
+#define JS_PLAIN_OBJ_CAPS 64
 static uint8_t js_plain_obj_bsi[JS_PLAIN_OBJ_CAPS];
 
 static void js_arena_init(JSRuntime *rt)
@@ -6747,10 +6742,13 @@ _Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the 
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
    13..15 function objects with room for 4, 8 and 12 words behind them: properties and captured variables, or what a bound function binds,
    20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 21..23 also function objects with more words (jit_room_class), 24..27 match results with room for 2, 4, 6 and 8 captures */
-#define Y_NCLS 41
+#define Y_NCLS 43
 #define Y_CLS_CELL 28          /* the cells of captured variables that compiled code makes */
 #define Y_CLS_LONG 29          /* arrays of up to 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512 and 1024 elements (y_long_room): larger than the blocks of the arena */
-static const uint16_t y_long_room[Y_NCLS - Y_CLS_LONG] = { 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024 };
+#define Y_NLONG 12
+#define Y_CLS_WIDE 41          /* plain objects of up to 47 and 63 fields */
+static_assert(Y_CLS_LONG + Y_NLONG == Y_CLS_WIDE && Y_CLS_WIDE + 2 == Y_NCLS, "the size classes of the nursery");
+static const uint16_t y_long_room[Y_NLONG] = { 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512, 1024 };
 typedef struct YSite { uint8_t pre, tick; uint16_t pad; uint32_t made, surv, am, as, sp[3]; } YSite; /* made/surv: this collection epoch; am/as: accumulated */
 /* What compiled code reads and writes to make a cell. It reaches all of it from the address of one class, and the distances are a part of the code, also of
    code that is saved and linked into another program: separate variables could be at other distances there. */
@@ -6768,7 +6766,7 @@ typedef struct YNursery {
     JSObject **roots;
     uint32_t roots_n, roots_cap, roots_sz;
     uint32_t epoch, site_n;
-    uint16_t long_site[Y_NCLS - Y_CLS_LONG];    /* the allocation sites of long arrays */
+    uint16_t long_site[Y_NLONG];    /* the allocation sites of long arrays */
     YChunk **nurs;              /* the chunks new cells come from */
     uint32_t nurs_n, nurs_cap, nurs_cells;
     JSShape *shapes;            /* that wait for the nursery to be empty (js_shape_wait), and how many */
@@ -7139,7 +7137,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         return 0;
     k = &yn->cls[idx];
     if (!k->ready) {
-        k->stride = idx < Y_CLS_LONG ? arena_block_sizes[bsi] : 8 + sizeof(JSObject) + sizeof(JSProperty) + y_long_room[idx - Y_CLS_LONG] * sizeof(JSValue);
+        k->stride = idx < Y_CLS_LONG || idx >= Y_CLS_WIDE ? arena_block_sizes[bsi] : 8 + sizeof(JSObject) + sizeof(JSProperty) + y_long_room[idx - Y_CLS_LONG] * sizeof(JSValue);
         assert(k->stride >= Y_CELL_MIN);
         k->hdrw = (uint64_t)Y_CHUNK_IDX | ((uint64_t)bsi << 16) | (gcw << 24) | ((uint64_t)Y_RCB + 1ull) << 32; k->ready = 1;
     }
@@ -13925,13 +13923,22 @@ static inline void js_priv_fill(JSRuntime *rt, JSObject *p, JSAtom atom, JSPrope
 static inline void js_putadd_release(JSRuntime *rt) { }
 #endif /* JS_ENABLE_IC */
 
-/* make space to hold at least 'count' properties */
-/* Upper bound for the per-constructor learned inline capacity: how many own
-   properties a learned object keeps inline before it grows a separate
-   property array. `prop_inline_cap` is a 5-bit field, so it must stay below
-   32. */
-#define JS_OBJ_LEARNED_INLINE_MAX 31
+/* How many properties an object can have room for in its own block. `prop_inline_cap` has 6 bits. */
+#define JS_OBJ_LEARNED_INLINE_MAX 63
 
+/* The size of the property array after `size`, when it is to hold `count`: twice as much, so that objects built one field at a time move theirs
+   seldom, and small ones pay nothing. The rooms that objects have in themselves for many are 31, 47 and 63: up to there an array is as large as
+   one of them. */
+static inline uint32_t js_prop_next_size(uint32_t size, uint32_t count)
+{
+    uint32_t n = max_uint32(count, size * 2);
+
+    if (n < 32 || count > JS_OBJ_LEARNED_INLINE_MAX)
+        return n;
+    return count <= 31 && n == 32 ? 31 : count <= 47 ? 47 : 63;
+}
+
+/* make space to hold at least 'count' properties */
 static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
                                        JSObject *p, uint32_t count)
 {
@@ -13942,14 +13949,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     intptr_t h;
 
     sh = *psh;
-    /* Amortised doubling (upstream grows by 3/2). Objects built one field at a
-       time reallocate their property array half as often, an object that never
-       exceeds two properties pays nothing, and prop_size stays equal to the
-       shape's power-of-two hash_size. */
-    new_size = max_int(count, sh->prop_size * 2);
-    /* The most an object can hold in itself: one that was given that much room needs no array of its own up to there. */
-    if (new_size == JS_OBJ_LEARNED_INLINE_MAX + 1 && count <= JS_OBJ_LEARNED_INLINE_MAX)
-        new_size = JS_OBJ_LEARNED_INLINE_MAX;
+    new_size = js_prop_next_size(sh->prop_size, count);
     /* Reallocate prop array first to avoid crash or size inconsistency
        in case of memory allocation failure */
     if (p) {
@@ -14331,14 +14331,14 @@ static __maybe_unused void JS_DumpShapes(JSRuntime *rt)
 
 #define JS_OBJ_INLINE_PROPS 4
 /* Young size classes of plain objects: caps 0..4 are classes 0..4 and caps 5..8 classes 16..19 (as compiled code allocates them);
-   larger caps are rounded up to 12, 16, 24 or 31 inline slots, classes 20..23. The young arrays use 5..12. */
+   larger caps are rounded up to 12, 16, 24 or 31 inline slots, classes 20..23, or to 47 or 63, classes 41 and 42. The young arrays use 5..12. */
 static inline uint32_t y_plain_cls(uint32_t cap)
 {
-    return cap <= 4 ? cap : cap <= 8 ? cap + 11 : cap <= 12 ? 20 : cap <= 16 ? 21 : cap <= 24 ? 22 : 23;
+    return cap <= 4 ? cap : cap <= 8 ? cap + 11 : cap <= 12 ? 20 : cap <= 16 ? 21 : cap <= 24 ? 22 : cap <= 31 ? 23 : cap <= 47 ? Y_CLS_WIDE : Y_CLS_WIDE + 1;
 }
 static inline uint32_t y_plain_cap(uint32_t cap)
 {
-    return cap <= 8 ? cap : cap <= 12 ? 12 : cap <= 16 ? 16 : cap <= 24 ? 24 : 31;
+    return cap <= 8 ? cap : cap <= 12 ? 12 : cap <= 16 ? 16 : cap <= 24 ? 24 : cap <= 31 ? 31 : cap <= 47 ? 47 : 63;
 }
 
 static inline size_t js_object_body_size(JSClassID class_id)
@@ -14597,7 +14597,6 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
     p->holey = 0;
     p->is_constructor = 0;
     p->is_uncatchable_error = 0;
-    p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->gv_watched = 0;
     p->is_prototype = 0;
@@ -15024,7 +15023,7 @@ static uint8_t js_young_arr_bsi[JS_YARR_MAX + 1];
 /* `room`: of how many elements it is meant to be soon; it has some more */
 static JSObject *js_young_long_array(JSContext *ctx, int count, int room)
 {
-    static uint8_t bsi[Y_NCLS - Y_CLS_LONG];
+    static uint8_t bsi[Y_NLONG];
     YNursery *yn = ctx->rt->nursery;
     uint16_t *site = yn->long_site;
     int k = 0;
@@ -15069,7 +15068,7 @@ static JSValue js_new_young_array(JSContext *ctx, const JSValue *src, int count)
    alive. JS_UNINITIALIZED, with nothing taken, when the nursery declines. */
 static JSValue js_new_young_match(JSContext *ctx, JSValue *vals, int count, int index, JSValue input)
 {
-    static uint8_t bsi[(JS_YARR_MAX + 1) / 2], long_bsi[Y_NCLS - Y_CLS_LONG];
+    static uint8_t bsi[(JS_YARR_MAX + 1) / 2], long_bsi[Y_NLONG];
     int k = (count - 1) / 2, i;
     JSObject *p;
 
@@ -85995,7 +85994,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
         o.extensible = 1;
         o.is_exotic = 1;
         o.gv_watched = 1;
-        o.prop_inline_cap = 31;
+        o.prop_inline_cap = 63;
         for (i = 0; i < sizeof(o) && q[i] == 0; i++)
             ;
         out->off_object_flags16 = (uint32_t)(i & ~(size_t)1);
@@ -86011,7 +86010,7 @@ void js_aot_gen_layout(JSAotGenLayout *out)
         memcpy(&w, q + out->off_object_flags16, 2);
         out->object_noadd_mask = w;
         memset(&o, 0, sizeof(o));
-        o.prop_inline_cap = 31;
+        o.prop_inline_cap = 63;
         memcpy(&w, q + out->off_object_flags16, 2);
         out->object_inline_cap_mask = w;
         out->object_inline_cap_shift = (uint32_t)__builtin_ctz(w);
@@ -86657,7 +86656,7 @@ static uint32_t js_aot_inline_room(JSShape *sh, uint32_t cap)
     while (cnt < cap) {
         cnt++;
         if (cnt > size)
-            size = size * 2 > cnt ? size * 2 : cnt;
+            size = js_prop_next_size(size, cnt);
     }
     return size <= JS_OBJ_LEARNED_INLINE_MAX ? size : own;
 }
@@ -86705,7 +86704,6 @@ QJS_AOT_STUB JSValue qjs_aot_new_from_shape_cap(JSContext *ctx, void *shape, uin
     p->holey = 0;
     p->is_constructor = 0;
     p->is_uncatchable_error = 0;
-    p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
     p->gv_watched = 0;
     p->is_prototype = 0;
@@ -105334,6 +105332,14 @@ static int js_object_list_find(JSContext *ctx, JSObjectList *s, JSObject *obj)
     return -1;
 }
 
+static void js_object_list_drop_last(JSObjectList *s)
+{
+    JSObjectListEntry *e = &s->object_tab[--s->object_count];
+
+    /* the newest of its chain is the first there */
+    s->hash_table[js_object_list_get_hash(e->obj, s->hash_size)] = e->hash_next;
+}
+
 static void js_object_list_end(JSContext *ctx, JSObjectList *s)
 {
     js_free(ctx, s->object_tab);
@@ -106837,11 +106843,13 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
                         goto fail;
                 }
             } else {
-                if (p->tmp_mark) {
+                /* the list has the objects this one is a part of */
+                if (js_object_list_find(s->ctx, &s->object_list, p) >= 0) {
                     JS_ThrowTypeError(s->ctx, "circular reference");
                     goto fail;
                 }
-                p->tmp_mark = 1;
+                if (js_object_list_add(s->ctx, &s->object_list, p))
+                    goto fail;
             }
             switch(p->class_id) {
             case JS_CLASS_ARRAY:
@@ -106890,7 +106898,8 @@ static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj)
                 }
                 break;
             }
-            p->tmp_mark = 0;
+            if (!s->allow_reference)
+                js_object_list_drop_last(&s->object_list);
             if (ret)
                 goto fail;
         }

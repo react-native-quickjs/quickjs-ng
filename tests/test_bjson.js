@@ -320,6 +320,11 @@ function bjson_test_all()
     } catch(e) {
         assert(e instanceof TypeError);
     }
+    /* an object in several places is written several times */
+    obj = { n: 1 };
+    obj = bjson.read(new Uint8Array(bjson.write([obj, [obj], { obj }, obj])).buffer, 0, bjson.write([obj, [obj], { obj }, obj]).byteLength);
+    assert(JSON.stringify(obj), '[{"n":1},[{"n":1}],{"obj":{"n":1}},{"n":1}]');
+    assert(obj[0] !== obj[3]);
 
     bjson_test_arraybuffer();
     bjson_test_reference();

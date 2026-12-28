@@ -64,7 +64,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_flags = 16;
     l->off_fast_byte = 16;
     l->fast_mask = 0x10;
-    l->flags_event = 0x401;
+    l->flags_event = 0x201;
     l->flags_plain = 0x0b;
     l->flags_ext = 0x02;
     l->flags_arr = 0x0a;
@@ -75,7 +75,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     o.fast_array = 0;
     o.is_prototype = 1;
     o.gv_watched = 1;
-    if ((raw[16] | raw[17] << 8) != 0x401)
+    if ((raw[16] | raw[17] << 8) != 0x201)
         return 0;
     o.gv_watched = 0;
     o.is_exotic = 1;
@@ -84,7 +84,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         return 0;
     o.extensible = o.is_exotic = o.is_prototype = 0;
     o.prop_inline_cap = 1;
-    l->flags_watched = (raw[16] | raw[17] << 8) == 0x800 ? 0x400 : 0;
+    l->flags_watched = (raw[16] | raw[17] << 8) == 0x400 ? 0x200 : 0;
     assert(l->flags_watched != 0);      /* without it no field is added in place */
     l->off_rc = (int32_t)((char *)&JS_REF_COUNT((void *)any) - any);
     {
@@ -108,7 +108,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_home = offsetof(JSObject, u.func.home_object);
     l->off_ctx_array_shape = offsetof(JSContext, array_shape);
     l->holey_mask = 0x20;
-    l->flag_dda = 0x200;
+    l->flag_dda = 0x100;
     {
         static const JSAtom at[TO_COUNT] = { JS_ATOM_number, JS_ATOM_string, JS_ATOM_undefined, JS_ATOM_object, JS_ATOM_function,
                                              JS_ATOM_boolean, JS_ATOM_symbol, JS_ATOM_bigint };
@@ -726,7 +726,9 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     l->objsite = ctx->rt->jit->objsite;
     l->nobjsite = countof(ctx->rt->jit->objsite);
     static_assert(Y_CLS_CELL == JJ_CLS_CELL, "the cells of captured variables");
-    static_assert(Y_NCLS == JJ_NURSERY_CLASSES, "the compiler knows every size class of the nursery");
+    static_assert(Y_NCLS == JJ_NURSERY_CLASSES && Y_CLS_WIDE == JJ_CLS_WIDE, "the compiler knows every size class of the nursery");
+    for (i = 0; i <= JS_OBJ_LEARNED_INLINE_MAX; i++)
+        assert(jj_next_size(i, i + 1) == js_prop_next_size(i, i + 1));
     for (i = 0; i < Y_NCLS; i++) {
         l->y_stride[i] = yn->cls[i].ready ? yn->cls[i].stride : 0;
         l->y_head[i] = yn->cls[i].hdrw - ((uint64_t)1 << 32);     /* nobody owns it: a register names it */
