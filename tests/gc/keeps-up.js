@@ -1,6 +1,7 @@
 // A program that makes garbage in cycles faster than it is found in pieces, or by the reader, does not use more and more memory; and one whose live part grows is
 // not stopped for a collection of everything; and a few large blocks that live beside small garbage do not make the whole heap be searched all the time.
-// gc-run tests/gc/keeps-up.js cycles|grows|leaps|typed|arrays|strings 0, with QJS_GC_PIECES=1000 and QJS_GC_LOCAL=1, or QJS_GC_THREAD=25 QJS_GC_READ_MB=1. Needs a build with QJS_GC_TRACE.
+// gc-run tests/gc/keeps-up.js cycles|grows|leaps|loads|typed|arrays|strings 0, with QJS_GC_PIECES=1000 and QJS_GC_LOCAL=1, or QJS_GC_THREAD=25 QJS_GC_READ_MB=1. Needs a build with QJS_GC_TRACE.
+// loads: with QJS_GC_READ_STALL=60 the heap can grow to five times and more between two rounds of the reader.
 const what = scriptArgs[1], stops = () => dom.reader(8, null, 0);
 function pair() { const a = { x: 1, y: null }, b = { x: 2, y: a }; a.y = b; return a; }
 if (what === "cycles") {
@@ -17,6 +18,19 @@ if (what === "cycles") {
         for (let k = 0; k < 1500000; k++) pair();
     }
     print("live " + all.length + " pairs, peak " + Math.round(dom.peakKB() / 1024) + " MB, stops " + stops());
+    if (stops() !== 0) throw Error("it was stopped although what lives has grown");
+} else if (what === "loads") {
+    const all = [], ring = new Array(20000).fill(null), sizes = [];     // from 10 to some 300 MB that stay, and old garbage in cycles beside it
+    let at = 0, last = -1;
+    const junk = n => { for (let i = 0; i < n; i++) { ring[at] = pair(); at = (at + 1) % 20000; } };
+    for (let k = 0; k < 50000; k++) all.push(pair());
+    junk(200000);
+    for (let k = 0; k < 1700000; k++) {
+        all.push(pair());
+        if (k % 8 === 0) junk(1);
+        if (k % 1000 === 0 && dom.reader(3, null, 0) !== last) { last = dom.reader(3, null, 0); sizes.push(Math.round(dom.heap() / 1048576)); }
+    }
+    print("MB in use after each round of the reader: " + sizes.join(" ") + ", stops " + stops());
     if (stops() !== 0) throw Error("it was stopped although what lives has grown");
 } else if (what === "typed" || what === "arrays" || what === "strings") {
     const live = [], ring = new Array(20000).fill(null);    // 50 to 100 MB in a hundred blocks

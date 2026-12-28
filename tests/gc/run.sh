@@ -24,7 +24,7 @@ jobs_of() { # MODE
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
     echo "$m|switch-modes|$RUN switch-modes.js x 0"
     # how much memory is used and how often the heap is searched, which says nothing about a slow build
-    case $m in *CHECK=1*) ;; *LOCAL=1*) for t in cycles grows leaps typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
+    case $m in *CHECK=1*) ;; *LOCAL=1*) for t in cycles grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
 }
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
@@ -32,7 +32,8 @@ often() {
     for m in "QJS_GC_PIECES=100 QJS_GC_LOCAL=0 QJS_GC_FLOOR=1 QJS_GC_GROW=5" "${modes[4]:+QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_READ_MB=0}"; do
         [ -n "$m" ] || continue
         for w in maps regs; do for a in restore free end; do echo "$m|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done
-        case $m in *THREAD*) echo "QJS_GC_PIECES=1 QJS_GC_THREAD=1 QJS_GC_READ_MB=0|+weak map goes|$RUN weak-map-goes.js x 0"; echo "|hooks|sh hooks.sh $RUN";; esac
+        case $m in *THREAD*) echo "QJS_GC_PIECES=1 QJS_GC_THREAD=1 QJS_GC_READ_MB=0|+weak map goes|$RUN weak-map-goes.js x 0"; echo "|hooks|sh hooks.sh $RUN"
+            for a in 3 30 60; do [ -n "$FEW" ] || echo "QJS_GC_PIECES=1000 QJS_GC_THREAD=25 QJS_GC_READ_MB=1 QJS_GC_READ_STALL=$a|keeps up loads|$RUN keeps-up.js loads 0"; done;; esac
     done
 }
 one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the moment was met
