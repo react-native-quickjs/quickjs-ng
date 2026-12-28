@@ -1271,6 +1271,33 @@ TEST_F(CDPWaitTest, AnEvaluationInAModuleHasItsImportMeta) {
   EXPECT_NE(find(R"J("id":7)J").find("SyntaxError"), std::string::npos) << find(R"J("id":7)J");
 }
 
+// The functions of the command line can be looked at while one types. What does something is refused however it is called.
+TEST_F(CDPWaitTest, AFunctionOfTheCommandLineIsOnlyLookedAtWithoutSideEffects) {
+  ASSERT_TRUE(qjs_cdp_add_console(agent_, ctx_));
+  run("function f() {} 0", "f.js");
+  int id = 100;
+  auto refused = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":)J" + std::to_string(++id) + R"J(,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"includeCommandLineAPI":true,"expression":")J" +
+         text + "\"}}");
+    const std::string answer = find("\"id\":" + std::to_string(id));
+    EXPECT_NE(answer, "");
+    return answer.find("Possible side-effect") != std::string::npos;
+  };
+  for (const char *text : {"debug", "typeof copy", "debug.name", "debug.toString()", "keys(this)", "console.memory"})
+    EXPECT_FALSE(refused(text)) << text;
+  EXPECT_FALSE(refused("debug.toString()"));
+  EXPECT_NE(find("result").find("function debug(function, condition) { [Command Line API] }"), std::string::npos) << find("result");
+  for (const char *text :
+       {"debug(f)", "[f].forEach(debug)", "debug.call(null, f)", "Reflect.apply(debug, null, [f])", "new Proxy(debug, {})(f)", "debug.bind(null, f)()",
+        "[f].map(debug)", "Array.from([f], debug)", "new Promise(debug)", "'a'.replace(/a/, debug)", "({get a() { return debug(f) }}).a", "copy(1)",
+        "JSON.stringify({toJSON: copy})", "String({toString: copy})", "debug.x = 1", "debug.toString.x = 1", "debug = 1", "console.memory = 1",
+        "inspect(f)", "queryObjects(Array)", "monitor(f)", "undebug(f)", "unmonitor(f)"})
+    EXPECT_TRUE(refused(text)) << text;
+  EXPECT_EQ(run("f(); 1", "call.js"), 1);
+  EXPECT_EQ(pauses(), 0);
+}
+
 TEST_F(CDPWaitTest, TheScopeOfAModuleIsAllOfIt) {
   static const char source[] = "export let m = 1;\ndebugger;\nm;";
   JSValue v = JS_Eval(ctx_, source, sizeof(source) - 1, "whole.mjs", JS_EVAL_TYPE_MODULE);
