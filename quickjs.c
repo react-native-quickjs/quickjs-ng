@@ -39427,6 +39427,17 @@ static void js_throw_refused(JSContext *ctx, JSAtom name)
 #endif
 }
 
+/* Whether `p` is an array of this realm whose elements are all in its value array and whose length can be written: the last
+   element may then be added or taken in place. */
+static inline __attribute__((always_inline)) bool js_array_end_in_place(JSContext *ctx, JSObject *p)
+{
+    return p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible && JS_ARR_GENERIC(p) &&
+           p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype &&
+           JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+           (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) &&
+           (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
+}
+
 #if QJS_REGVM
 /*
  * The register interpreter, a function of its own so the dispatch loop's live
@@ -43966,17 +43977,6 @@ static no_inline uint8_t js_lean_kind_interp(JSObject *p)
     }
     p->u.cfunc.lean_i = k;
     return k;
-}
-
-/* Whether `p` is an array of this realm whose elements are all in its value array and whose length can be written: the last
-   element may then be added or taken in place. */
-static inline __attribute__((always_inline)) bool js_array_end_in_place(JSContext *ctx, JSObject *p)
-{
-    return p->class_id == JS_CLASS_ARRAY && p->fast_array && p->extensible && JS_ARR_GENERIC(p) &&
-           p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) && ctx->std_array_prototype &&
-           JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
-           (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE) &&
-           (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count;
 }
 
 /* Call the builtin `p` of kind `k` (js_lean_kind_interp) with no native frame when the receiver and the arguments allow it:
