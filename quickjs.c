@@ -62062,6 +62062,7 @@ typedef struct JSFunctionDef {
     const JSFunctionBytecode *debug_caller; /* of a direct eval: the function that it is in, and the scope there */
     int debug_caller_scope;
     JSAtom debug_name; /* of a function without a name in its code: what the closure is called, or where it is put */
+    bool debug_passed; /* it is an argument or called at once: what it stands in gives it no name */
 #endif
     int scope_size;     /* allocated size of fd->scopes array */
     int scope_count;    /* number of entries used in the fd->scopes array */
@@ -67626,6 +67627,9 @@ static bool js_parse_is_pattern(JSParseState *s, int *pbits)
 }
 
 #if JS_ENABLE_DEBUGGER
+/* The value that is parsed next starts here: for js_debug_name_since. */
+#define JS_VALUE_FROM(s) const uint8_t *const value_from = (s)->token.ptr
+
 /* The function that was parsed last is called `name`, after "get " or "set " for an accessor. Coverage and profiles have only its code to ask. */
 static void js_debug_name(JSParseState *s, int func_type, JSAtom name)
 {
@@ -67652,15 +67656,37 @@ static void js_debug_name(JSParseState *s, int func_type, JSAtom name)
     f->debug_name = JS_NewAtom(s->ctx, buf);
 }
 
-/* A function without a name is assigned to what the source says from `p` to `end`, such as a.b.c: the debugger calls it that, as V8 does. */
-static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t *end)
+/* The functions without a name that were parsed since `from`, except for those that are arguments or called at once, are called `name`, as in
+   a = b || function() {}. JS_ATOM_NULL: they stay without one. */
+static void js_debug_name_since(JSParseState *s, const uint8_t *from, JSAtom name)
+{
+    struct list_head *el;
+
+    if (likely(s->ctx->debug_trace == NULL))
+        return;
+    list_for_each_prev(el, &s->cur_func->child_list) {
+        JSFunctionDef *f = list_entry(el, JSFunctionDef, link);
+
+        if (f->source == NULL || (const uint8_t *)f->source < from)
+            break;
+        if (name == JS_ATOM_NULL)
+            f->debug_passed = true;
+        else if (!f->debug_passed && f->func_name == JS_ATOM_NULL && f->debug_name == JS_ATOM_NULL &&
+                 (f->func_type == JS_PARSE_FUNC_EXPR || f->func_type == JS_PARSE_FUNC_ARROW))
+            f->debug_name = JS_DupAtom(s->ctx, name);
+    }
+}
+
+/* The functions without a name since `from` are assigned to what the source says from `p` to `end`, such as a.b.c: the debugger calls them that,
+   as V8 does. */
+static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t *end, const uint8_t *since)
 {
     const JSFunctionDef *fd = s->cur_func;
     char buf[256];
     size_t n = 0;
     JSAtom name;
 
-    if (likely(s->ctx->debug_trace == NULL) || get_prev_opcode(s->cur_func) != OP_set_name)
+    if (likely(s->ctx->debug_trace == NULL) || list_empty(&s->cur_func->child_list))
         return;
     /* a function that looks like a constructor is a part of the names in it */
     if (fd->func_name != JS_ATOM_NULL) {
@@ -67697,11 +67723,13 @@ static void js_debug_infer_name(JSParseState *s, const uint8_t *p, const uint8_t
     if (n == 0)
         return;
     name = JS_NewAtomLen(s->ctx, buf, n);
-    js_debug_name(s, JS_PARSE_FUNC_EXPR, name);
+    js_debug_name_since(s, since, name);
     JS_FreeAtom(s->ctx, name);
 }
 #else
 #define js_debug_name(s, func_type, name) ((void)0)
+#define js_debug_name_since(s, from, name) ((void)0)
+#define JS_VALUE_FROM(s) ((void)0)
 #endif
 
 static void set_object_name(JSParseState *s, JSAtom name)
@@ -67958,6 +67986,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
         } else {
             if (js_parse_expect(s, ':'))
                 goto fail;
+            JS_VALUE_FROM(s);
             if (js_parse_assign_expr(s))
                 goto fail;
             if (name == JS_ATOM_NULL) {
@@ -67977,6 +68006,7 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 if (objlit_add(s, lit_idx, name) < 0)
                     goto fail;
                 set_object_name(s, name);
+                js_debug_name_since(s, value_from, name);
                 emit_op(s, OP_define_field);
                 objlit_def(s, lit_idx);
                 emit_atom(s, name);
@@ -68556,8 +68586,11 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 if (next_token(s))
                     goto fail;
                 const int stop = JS_STOP_HERE(s);
+                JS_VALUE_FROM(s);
                 if (js_parse_assign_expr(s))
                     goto fail;
+                if (name != JS_ATOM_NULL)
+                    js_debug_name_since(s, value_from, name);
                 JS_STOP_AT_EXPR(s, stop);
             } else {
                 emit_op(s, OP_undefined);
@@ -70535,6 +70568,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             if (call_type == FUNC_CALL_NORMAL) {
             parse_func_call2:
                 emit_source_loc(s);
+#if JS_ENABLE_DEBUGGER
+                if (get_prev_opcode(fd) == OP_set_name && !list_empty(&fd->child_list))
+                    list_entry(fd->child_list.prev, JSFunctionDef, link)->debug_passed = true;
+#endif
                 switch(opcode = get_prev_opcode(fd)) {
                 case OP_get_field:
                     /* keep the object on the stack */
@@ -70662,6 +70699,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             }
 
             /* parse arguments */
+            JS_VALUE_FROM(s);
             arg_count = 0;
             while (s->token.val != ')') {
                 if (arg_count >= 65535) {
@@ -70709,6 +70747,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 }
                 if (next_token(s))
                     return -1;
+                js_debug_name_since(s, value_from, JS_ATOM_NULL);
                 /* drop the index */
                 emit_op(s, OP_drop);
 
@@ -70760,6 +70799,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             } else {
                 if (next_token(s))
                     return -1;
+                js_debug_name_since(s, value_from, JS_ATOM_NULL);
             emit_func_call:
 #if JS_ENABLE_DEBUGGER
                 chain_call(s, &chain, at_line, at_col, arg_count);
@@ -71651,6 +71691,7 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, (op != '='), op) < 0)
             return -1;
 
+        JS_VALUE_FROM(s);
         if (js_parse_assign_expr2(s, parse_flags)) {
             JS_FreeAtom(s->ctx, name);
             return -1;
@@ -71659,10 +71700,11 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         if (op == '=') {
             if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) && name == name0) {
                 set_object_name(s, name);
+                js_debug_name_since(s, value_from, name);
             }
 #if JS_ENABLE_DEBUGGER
             else if (opcode == OP_get_field) {
-                js_debug_infer_name(s, debug_from, debug_to);
+                js_debug_infer_name(s, debug_from, debug_to, value_from);
             }
 #endif
         } else {
@@ -72183,11 +72225,13 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     if (get_lvalue(s, &opcode, &scope, &name1, &label, NULL, false, '=') < 0)
                         goto var_error;
                     JS_STOP_HERE(s);
+                    JS_VALUE_FROM(s);
                     if (js_parse_assign_expr2(s, parse_flags)) {
                         JS_FreeAtom(ctx, name1);
                         goto var_error;
                     }
                     set_object_name(s, name);
+                    js_debug_name_since(s, value_from, name);
                     put_lvalue(s, opcode, scope, name1, label,
                                PUT_LVALUE_NOKEEP, false);
                 } else {
@@ -72220,9 +72264,11 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     const int init_line = s->token.line_num, init_col = s->token.col_num;
 #endif
                     JS_STOP_HERE(s);
+                    JS_VALUE_FROM(s);
                     if (js_parse_assign_expr2(s, parse_flags))
                         goto var_error;
                     set_object_name(s, name);
+                    js_debug_name_since(s, value_from, name);
 
                     if (tok == TOK_USING) {
                         /* the check of the value, and what the end of the block calls if nothing with a place comes in between */
