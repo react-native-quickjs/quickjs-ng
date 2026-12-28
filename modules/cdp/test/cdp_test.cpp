@@ -13,6 +13,9 @@
 
 extern "C" {
 #include "quickjs-cdp.h"
+#ifdef QJS_HAVE_INTL
+#include "../../intl/cpp/IntlModuleC.h"
+#endif
 }
 
 #include <atomic>
@@ -893,6 +896,65 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
   EXPECT_TRUE(quiet("new Uint8Array(new WebAssembly.Memory({initial: 1}).buffer)[0] = 66"));
   EXPECT_TRUE(quiet("memory.buffer.byteLength"));
 }
+
+#ifdef QJS_HAVE_INTL
+// Intl is written in JavaScript, with caches of its own. Its functions may be called, but what they are given may change nothing, and neither may what
+// has taken the place of one of them.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
+  qjs_intl_install_desktop_platform();
+  qjs_intl_install(ctx_);
+  const auto quiet = [&](const std::string &text) {
+    sent_.clear();
+    send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":")J" + text + R"J("}})J");
+    const std::string all = find(R"J("id":50)J");
+    return all.find("side-effect") != std::string::npos ? "effect" : all.find("exceptionDetails") != std::string::npos ? "error " + all : "ok";
+  };
+  // before the program has used Intl, and what is made for it stays
+  EXPECT_EQ(quiet("(5).toLocaleString('en')"), "ok");
+  EXPECT_EQ(quiet("typeof Intl"), "ok");
+  EXPECT_EQ(quiet("Intl.mark = 1"), "effect");
+  EXPECT_EQ(quiet("Intl.NumberFormat.mark = 1"), "effect");
+  EXPECT_EQ(run("Intl.mark === undefined && Intl.NumberFormat.mark === undefined ? 1 : 0", "look.js"), 1);
+  run("var nf = new Intl.NumberFormat('en'), col = new Intl.Collator('en'), dtf = new Intl.DateTimeFormat('en'), list = [], seen = new Set([1, 2]),\n"
+      "seg = new Intl.Segmenter('en').segment('a b')[Symbol.iterator](), lf = new Intl.ListFormat('en'), words = new Set(['a', 'b']).values(); 1", "make.js");
+  for (const char *text :
+       {"nf.format(1234.5)", "nf.formatToParts(1)", "nf.resolvedOptions()", "col.compare('a', 'b')", "dtf.format(new Date(5))", "dtf.format(5)",
+        "new Intl.PluralRules('en').select(2)", "new Intl.Locale('en-US').maximize().toString()", "new Intl.Locale('en-US').region",
+        "Intl.getCanonicalLocales('EN-us')[0]", "Intl.DateTimeFormat.supportedLocalesOf(['en'])", "lf.format(['a', 'b'])", "'a'.localeCompare('b')",
+        "'a'.toLocaleUpperCase('tr')", "[1, 2].toLocaleString('de')", "new Date(5).toLocaleDateString('en')", "[...new Intl.Segmenter('en').segment('a b')].length",
+        "new Intl.NumberFormat('en', {get style() { return 'percent' }}).format(1)"})
+    EXPECT_EQ(quiet(text), "ok") << text;
+#if QJS_REGVM
+  // the stack VM refuses every write to an object
+  EXPECT_EQ(quiet("new Intl.NumberFormat('en').format.x = 1"), "ok");
+#endif
+  for (const char *text :
+       {"nf.format.x = 1", "col.compare.x = 1", "dtf.format.x = 1", "seg.next()", "Intl.getCanonicalLocales = null",
+        "new Intl.NumberFormat('en', {get style() { list.push(1); return 'percent' }})", "nf.format({valueOf() { list.push(1); return 1 }})",
+        "new Intl.NumberFormat({toString: list.push.bind(list), length: 1, 0: 'en'}, {style: {toString: list.push.bind(list)}})",
+        "[{__proto__: list, toLocaleString: list.push.bind(list)}].toLocaleString()", "lf.format(words)",
+        "[Object.assign([], {toLocaleString: seen.clear.bind(seen)})].toLocaleString()"})
+    EXPECT_EQ(quiet(text), "effect") << text;
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  EXPECT_EQ(run("[...words].length + seen.size", "look.js"), 4);
+  EXPECT_EQ(run("seg.next().value.index", "look.js"), 0);
+  // an element with a native method of its own that changes the element
+  run("var held = [7]; held.toLocaleString = Array.prototype.pop; 1", "make.js");
+  EXPECT_EQ(quiet("[held].toLocaleString()"), "effect");
+  EXPECT_EQ(run("held.length", "look.js"), 1);
+  // a method that was replaced is the program's own function, also with the text or the name of the one before
+  run("var count = 0; const format = Intl.NumberFormat.prototype.formatToParts;\n"
+      "Intl.NumberFormat.prototype.formatToParts = function formatToParts(x) { count++; return format.call(this, x); }; 1", "replace.js");
+  EXPECT_EQ(quiet("nf.formatToParts(1)"), "effect");
+  EXPECT_EQ(run("count", "look.js"), 0);
+  run("Intl.Collator.prototype.resolvedOptions = Array.prototype.push.bind(list); 1", "replace.js");
+  EXPECT_EQ(quiet("col.resolvedOptions(1)"), "effect");
+  EXPECT_EQ(run("list.length", "look.js"), 0);
+  // the parts of the layer that are not for the program
+  EXPECT_EQ(quiet("Intl.__qjsPerf.reset()"), "effect");
+  EXPECT_EQ(quiet("[1].forEach(Intl.__qjsPerf.reset, Intl.__qjsPerf)"), "effect");
+}
+#endif
 
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {

@@ -17,6 +17,9 @@
  */
 
 #include "quickjs-cdp.h"
+#ifdef QJS_HAVE_INTL
+#include "../../intl/cpp/IntlModuleC.h"
+#endif
 
 #include "cutils.h"
 
@@ -1207,6 +1210,9 @@ static const char *embedded; /* a program that every realm has before any other 
 
 static JSContext *new_realm(Runner *r, int group, const char *name) {
   JSContext *ctx = need(JS_NewContext(r->rt));
+#ifdef QJS_HAVE_INTL
+  qjs_intl_install(ctx);
+#endif
   static const char tagged[] = "Object.defineProperty(globalThis, Symbol.toStringTag, {value: 'global', writable: true, configurable: true})";
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue tag = JS_Eval(ctx, tagged, strlen(tagged), "", JS_EVAL_TYPE_GLOBAL);
@@ -1313,6 +1319,9 @@ static void start(Runner *r) {
 static void first_realm(Runner *r, Task *t) { new_realm(r, t->group, ""); }
 
 int main(int argc, char **argv) {
+#ifdef QJS_HAVE_INTL
+  qjs_intl_install_desktop_platform();
+#endif
   js_mutex_init(&done_lock);
   js_cond_init(&done_cond);
   for (int i = 1; i < argc; i++) {
