@@ -70,6 +70,44 @@ for (let i = 0; i < 200; i++) {
 }
 for (const o of [Object.create(null), {}]) { const at = "__proto__", v = {}; for (let i = 0; i < 3; i++) o[at] = v; same(Object.getPrototypeOf(o), Object.keys(o).length ? null : v, "__proto__"); }
 
+// methods, getters and nothing at all, found on what the object inherits from, and changed under the compiled code
+{
+    const kM = Symbol("m"), kG = Symbol("g"), kNo = Symbol("no");
+    class Base { constructor(v) { this.v = v; } [kM](a) { return this.v + a; } get [kG]() { return this.v * 2; } }
+    class Mid extends Base { }
+    class Low extends Mid { constructor(v) { super(v); this.low = v; } }
+    const call = (o, a) => o[kM](a), get = (o) => o[kG], no = (o) => o[kNo];
+    const run = (o, m, g, n) => { for (let i = 0; i < 300; i++) { same(call(o, i), m(i), "method"); same(get(o), g, "getter"); same(no(o), n, "nothing"); } };
+    const low = new Low(3), mid = new Mid(4), base = new Base(5);
+    run(low, (i) => 3 + i, 6, undefined);
+    run(mid, (i) => 4 + i, 8, undefined);
+    run(base, (i) => 5 + i, 10, undefined);
+    Base.prototype[kM] = function (a) { return this.v - a; };
+    run(low, (i) => 3 - i, 6, undefined);
+    Mid.prototype[kM] = function (a) { return this.v * a; };
+    run(low, (i) => 3 * i, 6, undefined);
+    run(base, (i) => 5 - i, 10, undefined);
+    Object.defineProperty(Mid.prototype, kG, { get() { return "mid"; }, configurable: true });
+    run(low, (i) => 3 * i, "mid", undefined);
+    delete Mid.prototype[kG];
+    run(low, (i) => 3 * i, 6, undefined);
+    Object.prototype[kNo] = "there";
+    run(low, (i) => 3 * i, 6, "there");
+    delete Object.prototype[kNo];
+    run(low, (i) => 3 * i, 6, undefined);
+    low[kM] = (a) => "own" + a;
+    run(low, (i) => "own" + i, 6, undefined);
+    Object.setPrototypeOf(Mid.prototype, { [kG]: "value" });
+    run(mid, (i) => 4 * i, "value", undefined);
+    let thrown = 0;
+    delete Mid.prototype[kM];
+    for (let i = 0; i < 100; i++) try { call(mid, i); } catch (e) { thrown += e instanceof TypeError; }
+    same(thrown, 100, "no method");
+    // one place, many keys
+    const any = (o, k) => o[k], keys = [kM, kG, kNo, "v", "toString"];
+    for (let i = 0; i < 500; i++) { const k = keys[i % 5]; same(any(base, k), Reflect.get(base, k), "any key"); }
+}
+
 // a property that goes and comes back
 const gone = new S();
 for (let i = 0; i < 200; i++) { delete gone[kB]; same(get(gone, kB), undefined, "deleted"); put(gone, kB, i); same(get(gone, kB), i, "back"); }
