@@ -60406,6 +60406,7 @@ JSValue JS_Call(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
 
         if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL && !JS_JIT_BUSY(rt))
             js_drc_safepoint(rt);
+        js_end_job(rt);
         return res;
     }
 #endif
