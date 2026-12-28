@@ -894,6 +894,13 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToWebAssembly) {
   EXPECT_TRUE(quiet("memory.buffer.byteLength"));
 }
 
+// The `prototype` of a function is made when it is first asked for, here where objects of the evaluation were before: it is not one of them.
+TEST_F(CDPTest, AnEvaluationWithoutSideEffectsDoesNotWriteToAPrototypeMadeInIt) {
+  run("var old = []; for (let i = 0; i < 500; i++) old.push((0, eval)('(function () {})')); 1", "old.js");
+  send(R"J({"id":50,"method":"Runtime.evaluate","params":{"throwOnSideEffect":true,"expression":"(() => { for (let i = 0; i < 5000; i++) { const o = {}; o.a = i; }for (const f of old) try { f.prototype.mark = 1; } catch {} })()"}})J");
+  EXPECT_EQ(run("old.filter(f => f.prototype.mark).length", "look.js"), 0);
+}
+
 // The variables that a function does not use are gone when its maker has returned, and a scope without any is none.
 TEST_F(CDPWaitTest, AFunctionListsOnlyTheVariablesItHolds) {
   run("function make() { let held = 1, lost = 2; { let gone = 3; return function f() { return held; }; } }\n"

@@ -21,15 +21,14 @@ typedef struct JSQuiet {
     JSClassCall **calls;            /* the functions of the table of classes as they were */
     int ncalls;
     bool stopped;
-    void **late;                    /* objects made late for an old one, as the `prototype` of a function: they count as old */
-    uint32_t nlate, late_size;
+    struct JSQuietSet { void **tab; uint32_t size, count; } /* hash tables by address */
+        late,                       /* objects made late for an old one, as the `prototype` of a function: they count as old */
+        made;                       /* new objects that were found before. One that is freed stays in it, so `late` is asked first */
     struct list_head old_zero;      /* and that of the objects that nothing counts */
     uint32_t nzero;
     /* what RegExp.$1 and the like come from, of each realm: a match is no change */
     struct JSQuietMatch { JSContext *ctx; bool valid; int n; JSValue input, subject; const uint8_t *cap[20], *last[2]; } *matches;
     int nmatches;
-    void **made;                    /* new objects that were found before: a hash table by address, which stays right when they are freed */
-    uint32_t made_size, made_count;
 #if QJS_REGVM
     struct { uint8_t *bump, *end; } cells[Y_NCLS];
 #endif
@@ -149,25 +148,40 @@ static void js_quiet_refuse(JSRuntime *rt)
     rt->debug_quiet->stopped = true;
 }
 
-static bool js_quiet_has(void *const *tab, uint32_t size, const void *p)
+static bool js_quiet_has(const struct JSQuietSet *t, const void *p)
 {
     uint32_t i;
 
-    if (size == 0)
+    if (t->size == 0)
         return false;
-    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (size - 1); tab[i] != NULL; i = (i + 1) & (size - 1))
-        if (tab[i] == p)
+    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (t->size - 1); t->tab[i] != NULL; i = (i + 1) & (t->size - 1))
+        if (t->tab[i] == p)
             return true;
     return false;
 }
 
-static void js_quiet_put(void **tab, uint32_t size, void *p)
+/* `p` is not in it. false: no memory */
+static bool js_quiet_put(struct JSQuietSet *t, void *p)
 {
     uint32_t i;
 
-    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (size - 1); tab[i] != NULL; i = (i + 1) & (size - 1))
+    if (t->count * 2 >= t->size) {
+        struct JSQuietSet more = { NULL, t->size ? t->size * 2 : 64, 0 };
+
+        more.tab = insp_calloc(more.size, sizeof(*more.tab));
+        if (more.tab == NULL)
+            return false;
+        for (i = 0; i < t->size; i++)
+            if (t->tab[i] != NULL)
+                js_quiet_put(&more, t->tab[i]);
+        insp_free(t->tab);
+        *t = more;
+    }
+    for (i = ((uintptr_t)p >> 4) * 0x9E3779B1u & (t->size - 1); t->tab[i] != NULL; i = (i + 1) & (t->size - 1))
         ;
-    tab[i] = p;
+    t->tab[i] = p;
+    t->count++;
+    return true;
 }
 
 static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
@@ -180,33 +194,17 @@ static bool js_quiet_made(JSRuntime *rt, JSGCObjectHeader *h)
     if (Y_IS(h))
         return false;
 #endif
-    if (js_quiet_has(q->made, q->made_size, h))
+    if (js_quiet_has(&q->late, h))
+        return false;
+    if (js_quiet_has(&q->made, h))
         return true;
-    for (i = 0; i < q->nlate; i++)
-        if (q->late[i] == h)
-            return false;
     for (i = 0; i < countof(lists); i++)
         for (el = lists[i]->prev; el != lists[i]; el = el->prev)
-            if (el == &h->link)
-                goto found;
+            if (el == &h->link) {
+                js_quiet_put(&q->made, h);
+                return true;
+            }
     return false;
- found:
-    if (q->made_count * 2 >= q->made_size) {
-        uint32_t size = q->made_size ? q->made_size * 2 : 64;
-        void **tab = insp_calloc(size, sizeof(*tab));
-
-        if (tab == NULL)
-            return true;
-        for (i = 0; i < q->made_size; i++)
-            if (q->made[i] != NULL)
-                js_quiet_put(tab, size, q->made[i]);
-        insp_free(q->made);
-        q->made = tab;
-        q->made_size = size;
-    }
-    js_quiet_put(q->made, q->made_size, h);
-    q->made_count++;
-    return true;
 }
 
 /* What an object gets when it is first asked for, as a function its `prototype`, was there before if the object was. */
@@ -214,21 +212,11 @@ static void js_quiet_late(JSRuntime *rt, JSObject *of, JSValueConst v)
 {
     JSQuiet *q = rt->debug_quiet;
 
-    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || js_quiet_made(rt, &of->header))
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || js_quiet_made(rt, &of->header) || js_quiet_has(&q->late, JS_VALUE_GET_PTR(v)))
         return;
-    if (q->nlate == q->late_size) {
-        const uint32_t size = q->late_size * 2 + 16;
-        void **tab = insp_calloc(size, sizeof(*tab));
-
-        if (tab == NULL)
-            return;
-        if (q->nlate != 0)
-            memcpy(tab, q->late, q->nlate * sizeof(*tab));
-        insp_free(q->late);
-        q->late = tab;
-        q->late_size = size;
-    }
-    q->late[q->nlate++] = JS_VALUE_GET_PTR(v);
+    /* what cannot be remembered could be written to: nothing more is run then */
+    if (!js_quiet_put(&q->late, JS_VALUE_GET_PTR(v)))
+        q->stopped = true;
 }
 
 /* May `v` be changed? */
@@ -570,8 +558,8 @@ static bool js_quiet_end(JSRuntime *rt)
             rt->class_array[i].call = q->calls[i];
     js_quiet_put_matches(q);
     insp_free(q->calls);
-    insp_free(q->late);
-    insp_free(q->made);
+    insp_free(q->late.tab);
+    insp_free(q->made.tab);
     insp_free(q);
     return stopped;
 }
