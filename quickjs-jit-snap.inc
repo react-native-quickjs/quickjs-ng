@@ -1380,12 +1380,27 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
     }
 }
 
-/* Where a global's value is, if it is a plain one; to be written, too. The code is thrown away when that changes. */
-static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
+/* The code names the global `atom`: it is thrown away when what that is changes, also while it is made. */
+static int jit_names_global(JSRuntime *rt, JSJitJob *job, JSAtom atom)
 {
     JSJitRefs *r = &job->co->refs;
-    JSProperty *pr;
     uint32_t i;
+
+    for (i = 0; i < r->nga && r->ga[i] != atom; i++)
+        ;
+    if (i == r->nga) {
+        if (!jit_room(rt, &r->ga, sizeof(r->ga[0]), &r->cga, r->nga + 1))
+            return 0;
+        r->ga[r->nga++] = atom;
+    }
+    job->globals = 1;
+    return 1;
+}
+
+/* Where a global's value is, if it is a plain one; to be written, too. */
+static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
+{
+    JSProperty *pr;
     int k;
 
     for (k = 0; k < 2; k++) {
@@ -1400,17 +1415,33 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;
         if (write && ((prs->flags & (JS_PROP_WRITABLE | JS_PROP_LENGTH)) != JS_PROP_WRITABLE || js_aot_gwatched(ctx->rt, atom)))
             return NULL;
-        for (i = 0; i < r->nga && r->ga[i] != atom; i++)
-            ;
-        if (i == r->nga) {
-            if (!jit_room(ctx->rt, &r->ga, sizeof(r->ga[0]), &r->cga, r->nga + 1))
-                return NULL;
-            r->ga[r->nga++] = atom;
-        }
-        job->globals = 1;
-        return pr;
+        return jit_names_global(ctx->rt, job, atom) ? pr : NULL;
     }
     return NULL;
+}
+
+/* A global that is an accessor of the global object, as hosts define `process`: its getter is called, or built in, like that of any object. Code
+   for later runs asks the engine: the function is only good here. */
+static int jit_global_getter(JSContext *ctx, JSJitJob *job, JSAtom atom, JJPicWay *w)
+{
+    JSObject *vars = JS_VALUE_GET_OBJ(ctx->global_var_obj), *p = JS_VALUE_GET_OBJ(ctx->global_obj), *f;
+    JSRuntime *rt = ctx->rt;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (rt->jit->save != NULL || p->is_exotic || !vars->gv_watched || !p->gv_watched || find_own_property(&pr, vars, atom) != NULL ||
+        (prs = find_own_property(&pr, p, atom)) == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(pr).getter) == NULL ||
+        (f->class_id == JS_CLASS_C_FUNCTION && (jit_native_getter(f) != 0 || f->u.cfunc.cproto == JS_CFUNC_field)) ||
+        !jit_ref(rt, &job->co->refs, JIT_OBJVAL(p)) || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !jit_names_global(rt, job, atom))
+        return 0;
+    memset(w, 0, sizeof(*w));
+    w->shape = w->mshape = w->hshape = -1;
+    w->kind = JP_GETTER;
+    w->holder = p;
+    w->atom = atom;
+    w->own = w->watched = 1;
+    take_getter(ctx, job, f, w);
+    return 1;
 }
 
 /*
@@ -1502,9 +1533,12 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             JIns s;
             JSProperty *pr;
 
-            if (jj_decode(&job->lay, fn->code, fn->len, pc, &s) < 0 || (uint32_t)s.v[3] >= fn->nsites || fn->sites == NULL ||
-                (pr = jit_global_slot(ctx, job, (JSAtom)s.v[1], 0)) == NULL)
+            if (jj_decode(&job->lay, fn->code, fn->len, pc, &s) < 0 || (uint32_t)s.v[3] >= fn->nsites || fn->sites == NULL)
                 continue;
+            if ((pr = jit_global_slot(ctx, job, (JSAtom)s.v[1], 0)) == NULL) {
+                fn->sites[s.v[3]].n = (uint8_t)jit_global_getter(ctx, job, (JSAtom)s.v[1], &fn->sites[s.v[3]].w[0]);
+                continue;
+            }
             fn->sites[s.v[3]].w[0].kind = JP_GLOBAL;
             fn->sites[s.v[3]].w[0].holder = &pr->u.value;
             fn->sites[s.v[3]].w[0].atom = (JSAtom)s.v[1];
@@ -2168,6 +2202,72 @@ static int jit_is_function(JSValue v)
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_C_FUNCTION);
 }
 
+/* Does the function call from one place, itself or by way of `call`, `apply` or Reflect.apply, more than one function? */
+static int calls_several(const JJFn *fn)
+{
+    uint32_t i;
+
+    for (i = 0; i < fn->ncalls; i++)
+        if (fn->calls[i].n > 1 || (fn->calls[i].n == 1 && ((fn->calls[i].t[0].given != NULL && fn->calls[i].t[0].given->n > 1) ||
+                                                           (fn->fb != NULL && (fn->fb[fn->calls[i].pc] & JF_SHAPE)))))
+            return 1;
+    return 0;
+}
+
+/*
+ * One wrapper around many functions: `(fn) => (...args) => Reflect.apply(fn, this, args)`. What is noted belongs to the code, which all the closures
+ * share, so it names several, or says "many"; but where one closure is called, its own variable holds one function, and that one is taken along. Before the
+ * constants are looked at in take_fobjs, which finds the same closures.
+ */
+static void take_wrapped(JSContext *ctx, JSJitJob *job)
+{
+    enum { MANY = 64, FEW = 8 };        /* closures looked at; variables of a wrapper */
+    JJInput *in = &job->in;
+    JSJitRefs *r = &job->co->refs;
+    JSObject *todo[MANY];
+    uint32_t n = 0, at, i, k, done = in->nfns, nv = r->nv;
+
+    for (i = 0; i < in->nfns && !calls_several(&in->fns[i]); i++)
+        ;
+    if (i == in->nfns)
+        return;
+    if (in->self_obj != NULL)
+        todo[n++] = (JSObject *)in->self_obj;
+    for (i = 0; i < nv && n < MANY; i++)
+        if (JS_VALUE_GET_TAG(r->v[i]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(r->v[i])->class_id == JS_CLASS_BYTECODE_FUNCTION)
+            todo[n++] = JS_VALUE_GET_OBJ(r->v[i]);
+    for (at = 0; at < n; at++) {
+        JSFunctionBytecode *b = todo[at]->u.func.function_bytecode;
+        int many;
+
+        for (k = 0; k < in->nfns && in->fns[k].b != b; k++)
+            ;
+        if (k == in->nfns || b->is_lazy || todo[at]->u.func.var_refs == NULL)
+            continue;
+        many = b->closure_var_count <= FEW && calls_several(&in->fns[k]);
+        for (i = 0; i < (uint32_t)b->closure_var_count && n < MANY; i++) {
+            const JSVarRef *vr = todo[at]->u.func.var_refs[i];
+            JSObject *p;
+
+            if (vr == NULL || !vr->is_detached || vr->pvalue != &vr->value || JS_VALUE_GET_TAG(vr->value) != JS_TAG_OBJECT)
+                continue;
+            p = JS_VALUE_GET_OBJ(vr->value);
+            if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+                continue;
+            for (k = 0; k < in->nfns && in->fns[k].b != p->u.func.function_bytecode; k++)
+                ;
+            if (k == in->nfns && (!many || take_fn(ctx, job, p->u.func.function_bytecode, 0) < 0))
+                continue;
+            for (k = 0; k < n && todo[k] != p; k++)
+                ;
+            if (k == n)
+                todo[n++] = p;
+        }
+        for (; done < in->nfns; done++)
+            take_rest(ctx, job, done);
+    }
+}
+
 /* What the function objects among the constants captured, and those found there. A variable that holds a function nearly always keeps it: the
    code compares it with what it is now, instead of finding out each time what function it is. */
 static void take_fobjs(JSContext *ctx, JSJitJob *job)
@@ -2288,15 +2388,16 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
         if (qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL && jit_ref(rt, &co->refs, q->u.value))
             job->lay.fn_apply = JS_VALUE_GET_OBJ(q->u.value);
     }
+    if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
+        in->self_obj = b->jit_self;
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
     in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
                      take_shape(ctx, job, b->ctor->inst_shape[0]) : -1;
     for (i = 0; i < in->nfns; i++)
         take_rest(ctx, job, i);
+    take_wrapped(ctx, job);
     take_trans(ctx, job);
-    if (b->jit_self != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
-        in->self_obj = b->jit_self;
     memset(&in->self_new, 0, sizeof(in->self_new));
     in->self_new.fn = in->self_new.selffn = in->self_new.ishape = -1;
     if (in->self_obj != NULL && b->is_derived_class_constructor && !framed) {

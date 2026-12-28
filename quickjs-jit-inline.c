@@ -1077,7 +1077,8 @@ static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o)
     if (bc != NULL && callee_of(jb, bc, &t) && jb->nextra == 0 &&
         (op == ROP_get_field || op == ROP_get_field_own || op == ROP_get_field2 || op == ROP_get_field2_own || op == ROP_get_local_field ||
          op == ROP_get_local_field_0 || op == ROP_get_local_field_1 || op == ROP_get_local_field_2 || op == ROP_get_local_field_3 ||
-         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2))
+         op == ROP_super_get || op == ROP_get_element || op == ROP_get_length || op == ROP_get_arg_field || op == ROP_get_this_field || op == ROP_get_this_field2 ||
+         op == ROP_get_global))
         return call_target(jb, &t, jb_obj(jb, f), o, NULL, 0, jb->ins->v[0], 0);
     if ((r = native_call(jb, w->nat, f, o, NULL, 0)) != JN_NONE)
         return r;
@@ -1398,6 +1399,13 @@ uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int
 }
 
 /* The call of `callee`, where those of `cf` were called so far; NULL: nothing is known. */
+static int is_const_ptr(JB *jb, uint32_t n, const void *p)
+{
+    const JNode *x = jj_at(jb->g, jb_res(jb, n));
+
+    return x->op == J_CONST && jb->g->consts.v[x->aux] == (uint64_t)(uintptr_t)p;
+}
+
 static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
     JGraph *g = jb->g;
@@ -1427,6 +1435,12 @@ static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t th
         }
         return window_call(jb, generic, callee, ctor ? callee : thisv, args, argc);
     }
+    /* where f.apply or Reflect.apply was the only function ever called, and what it was given to call are several, those are what changed; and one
+       that is known here needs no check */
+    if (nt == 1 && !ctor && cf->t[0].kind == JC_NATIVE &&
+        (cf->t[0].intrin == JI_FNCALL || cf->t[0].intrin == JI_FNAPPLY || cf->t[0].intrin == JI_REFLAPPLY) &&
+        ((cf->t[0].given != NULL && cf->t[0].given->n > 1) || is_const_ptr(jb, callee, cf->t[0].obj)))
+        fb &= ~JF_SHAPE;
     if (nt == 0 || (fb & JF_SHAPE) || !(jj_at(g, callee)->type & JT_OBJ) || (jb_virt(jb, callee) != NULL && kbc == NULL))
         return window_call(jb, generic, callee, ctor ? callee : thisv, args, argc);
 
