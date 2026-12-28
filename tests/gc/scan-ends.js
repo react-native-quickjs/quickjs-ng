@@ -13,10 +13,10 @@ for (let i = 0; i < N; i++) { const o = { i, me: null }; o.me = o; keep.push(o);
 })();
 const timer = globalThis.os?.setTimeout ?? setTimeout;
 function round() {
-    for (let k = 0; k < 500 && at < N; k++) {
+    for (let k = 0; k < 200 && at < N; k++) {
         const o = refs[at++].deref();
         if (o !== undefined) { taken++; if (o.me !== o) throw Error("a dead object was found"); }
-        for (let j = 0; j < 60; j++) { const c = { j, me: null }; c.me = c; wait[n++ % 50000] = c; }      // so that the heap grows and a search is due
+        for (let j = 0; j < 150; j++) { const c = { j, me: null }; c.me = c; wait[n++ % 50000] = c; }      // so that the heap grows and a search is due
     }
     if (freed) say("ok");
     else if (at === N) throw Error("the dead cycle was not freed");

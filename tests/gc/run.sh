@@ -11,10 +11,12 @@ steps=${FEW:+1000}; steps=${steps:-3000}; seeds=${FEW:+1}; seeds=${seeds:-1 2 3}
 modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1")
 # the thread that reads the heap
 [ "$(uname -s)" != Linux ] || modes+=("QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1")
+# garbage is looked for among what became old together; the second looks at everything at every occasion
+ages=("QJS_GC_PIECES=1000 QJS_GC_AGES=1" "QJS_GC_PIECES=300 QJS_GC_AGES=1 QJS_GC_SMALL=1")
 
 jobs_of() { # MODE
     local m=$1 t s
-    for t in drop-then-collect large-dead-array running-generator large-blocks big-map keys-of-garbage held-then-collect hand-over open-variable; do echo "$m|$t|$QJS --std -m $t.js"; done
+    for t in drop-then-collect large-dead-array running-generator large-blocks big-map keys-of-garbage held-then-collect hand-over open-variable open-variable-of-dead; do echo "$m|$t|$QJS --std -m $t.js"; done
     echo "$m|names-again|$QJS --std -m names-again.js"
     case $m in *PIECES_CHECK=1*) echo "$m|last-holder|$QJS --std -m last-holder.js";; esac
     echo "$m|wasm-objects|$QJS --std -m wasm-objects.js"
@@ -45,7 +47,7 @@ often() {
     for a in pieces ${modes[4]:+thread reader busy}; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
     [ -z "${modes[4]}" ] || for a in arrays strings buffers; do echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+kept-memory $a|$RUN kept-memory.js $a 0"; done
     [ -z "${modes[4]}" ] || echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+resized-buffers|$RUN resized-buffers.js x 0"
-    for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=2"}; do for a in free limit; do [ "$m $a" = "QJS_GC_PIECES=1000 free" ] || echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : $(case $m in *SMALL=2*) echo 8;; *) echo 1;; esac)))"; done; done
+    for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=2"}; do for a in free limit; do [ "$m $a" = "QJS_GC_PIECES=1000 free" ] || echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $(case "$FEW$m" in 1*|*SMALL=2*) echo 8;; *) echo 1;; esac)"; done; done
     for m in "QJS_GC_PIECES=1000 QJS_GC_SMALL=1" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do echo "$m|open-cells|$QJS --std open-cells.js"; done
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=2"}; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
@@ -73,7 +75,7 @@ one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the 
     if [ $r = 0 ] && ! grep -q "Sanitizer\|runtime error:" "$f"; then echo good; else echo "FAIL  $name [$mode], exit $r"; tail -n 12 "$f" | cut -c1-300 | sed 's/^/    /'; fi
 }
 export -f one
-{ for m in "${modes[@]}"; do jobs_of "$m"; done; often; } | grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' x > "$OUT/all"
+{ for m in "${modes[@]}" "${ages[@]}"; do jobs_of "$m"; done; often; } | grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' x > "$OUT/all"
 grep -v "^good$" "$OUT/all"
 good=$(grep -c "^good$" "$OUT/all"); bad=$(grep -c "^FAIL" "$OUT/all")
 echo "$good good, $bad bad"
