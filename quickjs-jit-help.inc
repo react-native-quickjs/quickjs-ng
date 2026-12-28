@@ -1349,6 +1349,9 @@ static JSValue jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JSValue 
     }
     else if (n == 1 && callee == nt && JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(w[0]) == JS_TAG_OBJECT)
         r = jit_typed_from(ctx, callee, w[0]);
+    else if (n == 3 && JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(callee)->class_id == JS_CLASS_C_FUNCTION &&
+             JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.constructor_magic == js_typed_array_constructor && JS_VALUE_GET_OBJ(callee)->u.cfunc.realm == ctx)
+        r = js_typed_view_new(ctx, nt, vc(w), JS_VALUE_GET_OBJ(callee)->u.cfunc.magic);
     if (JS_IsUninitialized(r))
         r = JS_CallConstructorInternal(ctx, callee, nt, (int)n, vc(w), 0);
     JIT_LEAVE(ctx);

@@ -3944,6 +3944,10 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
                                              JSValueConst new_target,
                                              JSValueConst src_obj,
                                              int classid, uint32_t len);
+static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValueConst *argv, int classid);
+static JSValue js_typed_view(JSContext *ctx, JSValueConst proto, JSValueConst *argv, int classid);
+static bool js_typed_view_fits(JSValueConst *argv, int classid);
+static bool js_typed_species_is_default(JSContext *ctx, JSObject *p);
 static bool is_typed_array(JSClassID class_id);
 static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n);
 static bool typed_array_is_immutable(JSObject *p);
@@ -141055,7 +141059,10 @@ static JSValue js_typed_array_subarray(JSContext *ctx, JSValueConst this_val,
         nargs = 3;
     else
         nargs = 4;
-    arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, nargs, args, false);
+    if (nargs == 4 && js_typed_species_is_default(ctx, p) && js_typed_view_fits(&args[1], p->class_id))
+        arr = js_typed_view(ctx, ctx->class_proto[p->class_id], &args[1], p->class_id);
+    else
+        arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, nargs, args, false);
     JS_FreeValue(ctx, ta_buffer);
     return arr;
  exception:
@@ -141685,6 +141692,92 @@ static JSValue js_throw_typed_length(JSContext *ctx, JSValueConst length)
     return JS_EXCEPTION;
 }
 
+/* Whether `argv` is a buffer that has its memory, and an offset and a length that are small whole numbers and fit into it: then nothing that
+   the program could see is asked, and nothing is thrown. */
+static bool js_typed_view_fits(JSValueConst *argv, int classid)
+{
+    const JSArrayBuffer *abuf;
+    JSObject *p;
+    int log2 = typed_array_size_log2(classid);
+
+    if (JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(argv[1]) != JS_TAG_INT || JS_VALUE_GET_TAG(argv[2]) != JS_TAG_INT)
+        return false;
+    p = JS_VALUE_GET_OBJ(argv[0]);
+    if (p->class_id != JS_CLASS_ARRAY_BUFFER && p->class_id != JS_CLASS_SHARED_ARRAY_BUFFER)
+        return false;
+    abuf = p->u.array_buffer;
+    return !abuf->detached && JS_VALUE_GET_INT(argv[1]) >= 0 && JS_VALUE_GET_INT(argv[2]) >= 0 && (JS_VALUE_GET_INT(argv[1]) & ((1 << log2) - 1)) == 0 &&
+           (uint64_t)JS_VALUE_GET_INT(argv[1]) + ((uint64_t)JS_VALUE_GET_INT(argv[2]) << log2) <= (uint64_t)abuf->byte_length;
+}
+
+/* The typed array of the class `classid` and the prototype `proto` over what js_typed_view_fits accepted. */
+static JSValue js_typed_view(JSContext *ctx, JSValueConst proto, JSValueConst *argv, int classid)
+{
+    JSValue obj = JS_NewObjectProtoClass(ctx, proto, classid);
+
+    if (JS_IsException(obj))
+        return obj;
+    if (typed_array_init(ctx, obj, js_dup(argv[0]), (uint64_t)JS_VALUE_GET_INT(argv[1]), (uint64_t)JS_VALUE_GET_INT(argv[2]), false)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
+/* `new X(buffer, offset, length)` where X is the constructor of typed arrays of the class `classid` or a class that has a plain object as its
+   `prototype`; JS_UNINITIALIZED: any other, and nothing was done. */
+static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValueConst *argv, int classid)
+{
+    JSObject *f;
+    JSShapeProperty *prs;
+    JSProperty *pr;
+
+    if (JS_VALUE_GET_TAG(new_target) != JS_TAG_OBJECT || !js_typed_view_fits(argv, classid) ||
+        (ctx->rt->aot_facts != NULL && ctx->rt->aot_facts->fresh_pending != 0))
+        return JS_UNINITIALIZED;
+    f = JS_VALUE_GET_OBJ(new_target);
+    if (f->class_id == JS_CLASS_C_FUNCTION) {
+        /* its `prototype` can neither be written nor defined anew */
+        if (f->u.cfunc.c_function.constructor_magic != js_typed_array_constructor || f->u.cfunc.magic != classid || f->u.cfunc.realm != ctx)
+            return JS_UNINITIALIZED;
+        return js_typed_view(ctx, ctx->class_proto[classid], argv, classid);
+    }
+    if (f->class_id != JS_CLASS_BYTECODE_FUNCTION || JS_AOT_LAYOUT_CTOR(f->u.func.function_bytecode))
+        return JS_UNINITIALIZED;
+    prs = find_own_property(&pr, f, JS_ATOM_prototype);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return JS_UNINITIALIZED;
+    return js_typed_view(ctx, pr->u.value, argv, classid);
+}
+
+/* Whether what TypedArraySpeciesCreate makes for `p` is a typed array of the same class by the engine's own constructor, and nothing that
+   the program could see is asked on the way: it has the prototype of its class and no properties, `constructor` there is that constructor, and
+   the getter for the species is the one that gives back the constructor. Looked up each time, so nothing has to be kept up to date. */
+static bool js_typed_species_is_default(JSContext *ctx, JSObject *p)
+{
+    JSValueConst home = ctx->class_proto[p->class_id];
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSObject *f, *q;
+
+    if (JS_VALUE_GET_TAG(home) != JS_TAG_OBJECT || p->shape->proto != JS_VALUE_GET_OBJ(home) || p->shape->prop_count != 0)
+        return false;
+    prs = find_own_property(&pr, JS_VALUE_GET_OBJ(home), JS_ATOM_constructor);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+        return false;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.c_function.constructor_magic != js_typed_array_constructor || f->u.cfunc.magic != p->class_id ||
+        f->u.cfunc.realm != ctx)
+        return false;
+    for (q = f; q != NULL && !q->is_exotic; q = q->shape->proto) {
+        prs = find_own_property(&pr, q, JS_ATOM_Symbol_species);
+        if (prs != NULL)
+            return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && JS_PR_GS(pr).getter != NULL && JS_PR_GS(pr).getter->class_id == JS_CLASS_C_FUNCTION &&
+                   JS_PR_GS(pr).getter->u.cfunc.cproto == JS_CFUNC_getter && JS_PR_GS(pr).getter->u.cfunc.c_function.getter == js_get_this;
+    }
+    return false;
+}
+
 static JSValue js_typed_array_constructor(JSContext *ctx,
                                           JSValueConst new_target,
                                           int argc, JSValueConst *argv,
@@ -141696,6 +141789,9 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
     int size_log2;
     uint64_t len, offset;
 
+    obj = js_typed_view_new(ctx, new_target, argv, classid);
+    if (!JS_IsUninitialized(obj))
+        return obj;
     size_log2 = typed_array_size_log2(classid);
     if (JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT) {
 #if QJS_EMBED
