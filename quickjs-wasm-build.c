@@ -94,6 +94,7 @@ typedef struct W {
     uint8_t catches;                /* the function catches exceptions */
     uint32_t tries;                 /* only blocks with a number below this get what is thrown */
     uint32_t units, unit, extra;    /* how many of its blocks are around this place, the most there were, and where the frame has them */
+    uint32_t place, placeat, placeup;   /* of notes: place_here; the byte it is at, and the place of the call around the function being read */
     int calls, leaves;              /* makes calls of wasm functions; and some that change the instance register */
 } W;
 
@@ -143,6 +144,24 @@ static int kind_of(int t)
 }
 static JNode *at(W *w, uint32_t n) { return jj_at(w->g, n); }
 
+/* The place of the instruction being read, plus one. */
+static uint32_t place_here(W *w)
+{
+    JWPlace p = { w->placeat, w->placeup };
+
+    if (w->place == 0 && w->placeat != 0 && push(w, &w->g->places, p))
+        w->place = w->g->places.n;
+    return w->place;
+}
+/* The node made last belongs to it. */
+static __attribute__((noinline)) void note(W *w)
+{
+    while (w->g->placeof.n + 1 < w->g->n.n)
+        if (!push(w, &w->g->placeof, 0))
+            return;
+    (void)push(w, &w->g->placeof, place_here(w));
+}
+
 static uint32_t make(W *w, int op, int rep, uint32_t a, uint32_t b, uint32_t c, uint32_t aux, int type)
 {
     JNode n;
@@ -165,6 +184,8 @@ static uint32_t make(W *w, int op, int rep, uint32_t a, uint32_t b, uint32_t c, 
     n.next = n.snap = JN_NONE;
     if (!push(w, &w->g->n, n))
         return JN_NONE;
+    if (unlikely(w->g->notes))
+        note(w);
     return w->g->n.n - 1;
 }
 
@@ -2258,7 +2279,7 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
 {
     const JWBody *b;
     struct { JWRd r; JWVal *ltype; uint8_t *unset; uint32_t nloc, loc0, ctl0, func; } old;
-    uint32_t i, again = 0;
+    uint32_t i, again = 0, at = w->placeat, up = w->placeup;
 
     if (!LIVE(w) || w->plain || f < w->m->nimpf || w->ninl >= JW_INL_DEPTH)
         return 0;
@@ -2279,6 +2300,8 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
     old.loc0 = w->loc0;
     old.ctl0 = w->ctl0;
     old.func = w->func;
+    if (w->g->notes)
+        w->placeup = place_here(w);
     w->func = f;
     w->ctl0 = w->ctl.n;
     open_function(w, t);
@@ -2300,6 +2323,9 @@ static int inline_call(W *w, uint32_t f, const JWType *t, const uint32_t *args)
     w->loc0 = old.loc0;
     w->ctl0 = old.ctl0;
     w->func = old.func;
+    w->place = 0;
+    w->placeat = at;
+    w->placeup = up;
     w->ninl--;
     return 1;
 }
@@ -2741,6 +2767,10 @@ static void body(W *w)
 
         if (stopped(w))
             return;
+        w->place = 0;
+        w->placeat = (uint32_t)(p - w->r.start);
+        if ((op == 0x12 || op == 0x13 || op == 0x15) && w->ctl0 != 0)
+            w->place = w->placeup;      /* the call that returns for the function takes its place */
         if (op >= 0x28 && op <= 0x35) {
             load(w, acc[op - 0x28].t, acc[op - 0x28].kind, acc[op - 0x28].log);
             continue;
