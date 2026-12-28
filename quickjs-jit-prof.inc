@@ -492,6 +492,12 @@ static int prof_super(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue o, JSVal
 
 static int prof_get(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int site) { return prof_get2(ctx, jf, recv, atom, site, 0); }
 
+/* A private name: a symbol that is told from the others by its hash. An object without it is not asked for anything else, a read or a store throws. */
+static int jit_is_private(JSValue key)
+{
+    return JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL && JS_VALUE_GET_STRING(key)->hash == JS_ATOM_HASH_PRIVATE;
+}
+
 /*
  * An access that has no inline cache. The shape has to be a shared one, which never changes. A definition is learned the second time a shape
  * meets it, when the interpreter has noted where it leads.
@@ -503,7 +509,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     JSJitAcc *a;
     JSObject *p;
     uint32_t i, off = 0;
-    int elsewhere = 0, first = 0;
+    int elsewhere = 0, first = 0, private = jit_is_private(key);
 
     if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !JS_VALUE_GET_OBJ(o)->shape->is_hashed)
         return 0;
@@ -522,7 +528,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     } else if (kind != ACC_DEFINE || !JS_IsUndefined(key)) {
         /* an exotic object may answer for a symbol itself, never for a private name */
         if (JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL &&
-            ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_PRIVATE))
+            ((kind != ACC_GET && kind != ACC_PUT) || !p->is_exotic || private))
             atom = js_symbol_to_atom(ctx, key);
         else if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING && (kind == ACC_DEFINE || !p->is_exotic) && JS_VALUE_GET_STRING(key)->atom_type == JS_ATOM_TYPE_STRING)
             atom = js_get_atom_index(rt, JS_VALUE_GET_STRING(key));
@@ -573,7 +579,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
         if (prs == NULL && kind == ACC_PUT && p->extensible &&
-            (JS_VALUE_GET_TAG(key) == JS_TAG_STRING || JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_PRIVATE)) {
+            !private) {
             /* a new property: where the shape led last time, when nothing it inherits from was in the way */
             JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
 
@@ -587,7 +593,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
                 off = (uint32_t)sh->prop_count;
             }
         } else {
-            elsewhere = kind == ACC_GET && prs == NULL && !p->is_exotic && JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_PRIVATE;
+            elsewhere = kind == ACC_GET && prs == NULL && !p->is_exotic && !private;
             if (!elsewhere && (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE))))
                 return 0;
             off = elsewhere ? 0 : (uint32_t)(q - p->prop);
