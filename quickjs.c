@@ -19919,6 +19919,13 @@ typedef struct JSRegBtFrame {
 static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt,
                                        int max);
 
+/* A debugger evaluates in a copy of a frame: the stack has that frame itself too. */
+#if JS_ENABLE_DEBUGGER
+#define JS_IS_DEBUG_COPY(rt, sf) (unlikely((rt)->debug_eval != NULL) && js_debug_is_copy(rt, sf))
+#else
+#define JS_IS_DEBUG_COPY(rt, sf) false
+#endif
+
 /* Whether `func` is Function.prototype.call. A call through it enters the function it forwards to with or without a frame of its own,
    depending on what that function allows, so a backtrace never lists it. */
 static bool js_is_forwarding_call(JSValueConst func)
@@ -19946,7 +19953,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
         JSFunctionBytecode *fb = NULL;
         JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
 
-        if (js_is_forwarding_call(sf->cur_func))
+        if (js_is_forwarding_call(sf->cur_func) || JS_IS_DEBUG_COPY(rt, sf))
             continue;
         if (js_class_has_bytecode(fp->class_id))
             fb = fp->u.func.function_bytecode;
@@ -39867,7 +39874,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
             JSFunctionBytecode *fb = NULL;
             JSObject *fp = JS_VALUE_GET_OBJ(sf->cur_func);
 
-            if (js_is_forwarding_call(sf->cur_func))
+            if (js_is_forwarding_call(sf->cur_func) || JS_IS_DEBUG_COPY(rt, sf))
                 continue;
             if (js_class_has_bytecode(fp->class_id))
                 fb = regvm_sf_program(sf, fp->u.func.function_bytecode);

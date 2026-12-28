@@ -1071,6 +1071,16 @@ TEST_F(CDPWaitTest, ADirectiveIsNoPlaceToStop) {
   EXPECT_FALSE(find(R"J("lineNumber":2,"columnNumber":2},"url)J").empty());
 }
 
+TEST_F(CDPWaitTest, AnErrorOfAnEvaluationListsEachFrameOnce) {
+  answers_ = {evaluate_command(5, "0", "try { null.x } catch (e) { e.stack.split('    at inner').length + ' ' + e.stack.split('    at outer').length }"),
+              evaluate_command(6, "1", "try { null.x } catch (e) { e.stack.split('    at inner').length + ' ' + e.stack.split('    at outer').length }")};
+  run("function inner() { debugger; }\n"
+      "function outer() { inner(); }\n"
+      "outer();", "once.js");
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("value":"2 2")J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find(R"J("value":"2 2")J"), std::string::npos) << find(R"J("id":6)J");
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");
