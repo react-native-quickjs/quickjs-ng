@@ -70848,10 +70848,14 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
     case '~':
     case TOK_VOID:
         op = s->token.val;
+#if JS_POSITIONS
+        const int op_line = s->token.line_num, op_col = s->token.col_num;
+#endif
         if (next_token(s))
             return -1;
         if (js_parse_unary(s, PF_POW_FORBIDDEN))
             return -1;
+        JS_EXPR_AT(s, op_line, op_col);
         switch(op) {
         case '-':
             emit_op(s, OP_neg);
@@ -71063,6 +71067,9 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                                              int parse_flags)
 {
     int label1;
+#if JS_POSITIONS
+    const int op_line = s->token.line_num, op_col = s->token.col_num;
+#endif
 
     label1 = new_label(s);
 
@@ -71089,6 +71096,7 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
             break;
         }
     }
+    JS_EXPR_AT(s, op_line, op_col);
 
     emit_label(s, label1);
     return 0;
@@ -72376,7 +72384,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     } else {
         int skip_bits;
 
-        JS_STOP_HERE(s);
+        const int stop = JS_STOP_HERE(s);
+        (void)stop;
         if ((s->token.val == '[' || s->token.val == '{')
         &&  ((tok1 = js_parse_skip_parens_token(s, &skip_bits, false)) == TOK_IN || tok1 == TOK_OF)) {
             if (js_parse_destructuring_element(s, 0, false, true, skip_bits & SKIP_HAS_ELLIPSIS, true, false) < 0)
@@ -72386,6 +72395,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             starts_with_let = token_is_pseudo_keyword(s, JS_ATOM_let);
             if (js_parse_left_hand_side_expr(s))
                 return -1;
+            JS_STOP_AT_EXPR(s, stop);
             if (get_lvalue(s, &opcode, &scope, &var_name, &lvalue_label,
                            NULL, false, TOK_FOR))
                 return -1;
@@ -72849,6 +72859,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             const size_t cond = s->cur_func->byte_code.size;
             if (js_parse_expr_paren(s))
                 goto fail;
+            JS_STOP_AT_EXPR(s, stop);
             JS_DROP_STOP(s, stop, cond);
             emit_goto(s, OP_if_false, label_break);
             part = COVER_NEW(s);
@@ -100769,10 +100780,12 @@ static bool js_debug_takes_registers(const uint8_t *p, size_t at, size_t end)
     }
 }
 
-/* `a = 1; return a`: V8 has the value at hand and makes no code to load it. `last`: the instruction before the return. */
-static bool js_debug_at_hand(const JSFunctionDef *fd, size_t last, size_t at, size_t end)
+/* `a = 1; return a`: V8 has the value at hand and makes no code to load it. `before`: the last instructions before the return, the nearest
+   one first. */
+static bool js_debug_at_hand(const JSFunctionDef *fd, const size_t *before, size_t at, size_t end)
 {
     const uint8_t *p = fd->byte_code.buf;
+    size_t last = before[0];
     bool arg;
     int idx;
 
@@ -100784,6 +100797,10 @@ static bool js_debug_at_hand(const JSFunctionDef *fd, size_t last, size_t at, si
         return false;
     arg = p[at] == OP_get_arg;
     idx = get_u16(p + at + 1);
+    /* an assignment as a statement: not of another variable, which is copied from register to register, nor of an array made in pieces */
+    if (p[last] == OP_drop && p[before[2]] == OP_dup && p[before[3]] != OP_get_loc && p[before[3]] != OP_get_loc_check &&
+        p[before[3]] != OP_get_arg && p[before[3]] != OP_drop)
+        last = before[1];
     if (arg ? p[last] != OP_put_arg : p[last] != OP_put_loc && p[last] != OP_put_loc_check && p[last] != OP_put_loc_check_init)
         return false;
     if (get_u16(p + last + 1) != idx || (arg ? fd->args[idx].is_captured : fd->vars[idx].is_captured))
@@ -100799,25 +100816,29 @@ static void js_debug_place_stops(JSFunctionDef *fd)
 {
     uint8_t *p = fd->byte_code.buf;
     const size_t end = fd->byte_code.size;
-    size_t last = 0;
+    size_t before[4] = { 0 };
 
     for (size_t pos = 0; pos < end; pos += opcode_info[p[pos]].size) {
-        size_t at = pos + 9, place = 0, outer = 0;
-        bool loads = false;
+        size_t at = pos + 9, place = 0, outer = 0, spread = 0;
+        bool loads = false, array = false;
 
-        if (p[pos] != OP_source_loc && p[pos] != OP_nop && (pos == 0 || p[pos] != OP_debug_stmt))
-            last = pos;
+        if (p[pos] != OP_source_loc && p[pos] != OP_nop && (pos == 0 || p[pos] != OP_debug_stmt)) {
+            memmove(before + 1, before, sizeof(before) - sizeof(before[0]));
+            before[0] = pos;
+        }
         if (p[pos] != OP_source_loc || at + 2 > end || p[at] != OP_debug_stmt || p[at + 1] != 0)
             continue;
         at += 2;
-        if (js_debug_no_code(fd, at, end) || js_debug_at_hand(fd, last, at, end)) {
+        if (js_debug_no_code(fd, at, end) || js_debug_at_hand(fd, before, at, end)) {
             memset(p + pos, OP_nop, 11);
             continue;
         }
         while (at < end && p[at] == OP_source_loc)
             at += 9;
-        if (at + 8 < end && p[at] == OP_array_from && get_u16(p + at + 1) == 0 && p[at + 3] == OP_push_i32)
+        if (at + 8 < end && p[at] == OP_array_from && get_u16(p + at + 1) == 0 && p[at + 3] == OP_push_i32) {
             at += 8; /* an array that starts with a spread is made of what is spread */
+            array = true;
+        }
         for (; at < end; at += opcode_info[p[at]].size) {
             if (p[at] == OP_source_loc) {
                 outer = place != 0 && outer == 0 ? place : outer;
@@ -100825,14 +100846,18 @@ static void js_debug_place_stops(JSFunctionDef *fd)
                 continue;
             }
             if ((p[at] == OP_get_loc || p[at] == OP_get_loc_check) && !fd->vars[get_u16(p + at + 1)].is_captured &&
-                fd->vars[get_u16(p + at + 1)].var_kind != JS_VAR_CATCH)
+                fd->vars[get_u16(p + at + 1)].var_kind != JS_VAR_CATCH) {
                 loads = true;
+                spread = array && fd->vars[get_u16(p + at + 1)].var_name != JS_ATOM_this ? place : 0; /* the place of the variable is that of the operation too, and is there once */
+            }
             else if (p[at] == OP_get_arg && !fd->args[get_u16(p + at + 1)].is_captured)
                 loads = true;
             else
                 break;
             place = outer = 0;
         }
+        if (place == 0)
+            place = spread;
         /* the variable stays in its register while an `await` to its right finds a function: that is where the statement begins */
         if (loads && outer != 0 && at < end && (p[at] == OP_get_var || p[at] == OP_get_var_ref || p[at] == OP_get_var_ref_check))
             memcpy(p + pos + 1, p + outer + 1, 8);

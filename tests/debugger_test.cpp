@@ -1127,7 +1127,7 @@ TEST_F(DebuggerTest, HotCodeKeepsItsStops) {
   JS_SetDebugTraceHandler(
       ctx_,
       [](JSContext *, JSAtom, JSAtom, int line, int, int flags, void *opaque) {
-        if (line == 3 && !(flags & JS_DEBUG_TRACE_RETURN))
+        if (line == 2 && !(flags & JS_DEBUG_TRACE_RETURN))
           static_cast<TraceState *>(opaque)->calls++;
         return 0;
       },
