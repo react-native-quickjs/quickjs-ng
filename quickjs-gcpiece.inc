@@ -314,7 +314,8 @@ static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
         gcp_edge_now(rt, c);
 }
 
-/* Whether the search for garbage in cycles can run in pieces here: not where the host or WebAssembly take part in a collection. */
+/* Whether the search for garbage in cycles can run in pieces here: not where the host takes part in a collection, nor once WebAssembly has made a struct or an
+   array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin). */
 static bool gcp_able(JSRuntime *rt)
 {
 #if QJS_EMBED
@@ -322,7 +323,7 @@ static bool gcp_able(JSRuntime *rt)
         return false;
 #endif
 #if JS_WASM_OBJS
-    if (rt->wasm != NULL)
+    if (js_wasm_has_objs(rt))
         return false;
 #endif
     return rt->gcp.on;
