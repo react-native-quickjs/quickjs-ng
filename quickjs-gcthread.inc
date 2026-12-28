@@ -1636,7 +1636,8 @@ static void gcw_thread(void *opaque)
         uint64_t t;
         int s;
 
-        while (sem_wait(&w->wake) != 0);
+        /* a walk that waited for copies may have taken the last call already: so it is looked at before each wait */
+        while (!__atomic_load_n(&w->quit, __ATOMIC_ACQUIRE) && sem_wait(&w->wake) != 0);
         if (__atomic_load_n(&w->quit, __ATOMIC_ACQUIRE))
             break;
         s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
