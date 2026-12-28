@@ -70,3 +70,14 @@ debugger/break-on-exception-promise-catch-prediction # V8 does not stop at a rej
 debugger/es6/debug-promises/reject-with-invalid-reject # expects the constructor of a promise to be called without Symbol.species, which node and the language do not
 debugger/es6/debug-promises/reject-with-throw-in-reject # the same
 debugger/es6/debug-promises/reject-with-undefined-reject # the same
+
+# Asynchronous stacks, scripts and evaluation without side effects
+debugger/async-function-step-out # V8 also stops in a timer that nobody waits for
+debugger/collect-obsolete-async-tasks # a promise keeps its stack itself, V8 counts it among the tasks
+debugger/set-breakpoint-after-gc # another number of a script, and a breakpoint for one that has already run
+debugger/terminate-execution-on-pause # an evaluation in the pause does not use up the request to end the program
+debugger/debug-evaluate-no-side-effect # `arguments` and `caller` of a function are not there; reading a stack and a template are allowed
+debugger/debug-evaluate-no-side-effect-builtins # another order in which the functions of a prototype are listed
+debugger/debug-evaluate-no-side-effect-builtins-2 # another order in which the functions of a prototype are listed
+debugger/class-private-methods # a private name of another class: we read it, for V8 it is a SyntaxError
+debugger/class-private-methods-static # a private name of another class: a TypeError, for V8 it is a SyntaxError
