@@ -188,6 +188,32 @@ static size_t insp_tag(JSRuntime *rt, JSObject *p, char *buf, size_t max)
     return JS_VALUE_GET_TAG(v) == JS_TAG_STRING ? insp_string(JS_VALUE_GET_STRING(v), buf, max) : 0;
 }
 
+/* The name in the text of a class. Its constructor has none of its own, and the property `name` can be a static member of the program's. */
+static size_t insp_source_class(const JSFunctionBytecode *b, char *buf, size_t max)
+{
+    const char *s, *end;
+    size_t n = 0;
+
+    if (b->source == NULL || b->source_len < 7 || (b->is_lazy && !js_is_late(b)) || memcmp(b->source, "class", 5) != 0)
+        return 0;
+    s = b->source + 5;
+    end = b->source + b->source_len;
+    if (*s != ' ' && *s != '\t' && *s != '\n' && *s != '\r')
+        return 0;
+    while (s < end && (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r'))
+        s++;
+    while (s + n < end && ((s[n] >= 'a' && s[n] <= 'z') || (s[n] >= 'A' && s[n] <= 'Z') || (s[n] >= '0' && s[n] <= '9') || s[n] == '_' ||
+                           s[n] == '$'))
+        n++;
+    /* behind any other name, one with letters that are not ASCII or with an escape, there would be more of it */
+    if (n == 0 || n >= max || s + n == end || (s[n] != ' ' && s[n] != '\t' && s[n] != '\n' && s[n] != '\r' && s[n] != '{' && s[n] != '/') ||
+        (n == 7 && memcmp(s, "extends", 7) == 0))
+        return 0;
+    memcpy(buf, s, n);
+    buf[n] = '\0';
+    return n;
+}
+
 /* The name of a function object, as far as it can be read without running code. */
 static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
@@ -200,6 +226,12 @@ static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
     if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->func_name != JS_ATOM_NULL &&
         p->u.func.function_bytecode->func_name != JS_ATOM_empty_string)
         return insp_atom(rt, buf, max, p->u.func.function_bytecode->func_name);
+    if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL) {
+        const size_t n = insp_source_class(p->u.func.function_bytecode, buf, max);
+
+        if (n != 0)
+            return n;
+    }
     if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
         JSString *s = JS_VALUE_GET_STRING(v);
 

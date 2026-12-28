@@ -1641,6 +1641,28 @@ TEST_F(DebuggerTest, WithoutSideEffectsTheCodeOfAHostMayBeCalled) {
   EXPECT_EQ(evalToString("count"), "0");
 }
 
+// A static member `name` belongs to the program; what an object is an instance of is what the source calls the class.
+TEST_F(DebuggerTest, AClassKeepsItsNameWhateverItsStaticMembersAre) {
+  const auto name = [&](const std::string &text) {
+    JSValue v = JS_Eval(ctx_, text.c_str(), text.size(), "", JS_EVAL_TYPE_GLOBAL), n = JS_GetDebugClassName(ctx_, v);
+    const std::string r = valueToString(ctx_, n);
+    JS_FreeValue(ctx_, n);
+    JS_FreeValue(ctx_, v);
+    return r;
+  };
+  EXPECT_EQ(name("new (class A { static name = 'b' })"), "A");
+  EXPECT_EQ(name("new (class A { static name() {} })"), "A");
+  EXPECT_EQ(name("new (class\n$a1{ static get name() { throw 1 } })"), "$a1");
+  EXPECT_EQ(name("new (class A extends Map { static name = 'b' })"), "A");
+  EXPECT_EQ(name("new (class extendsA extends Array { static name = 'b'; constructor() { super() } })"), "extendsA");
+  // without a name of its own it has the one it was given
+  EXPECT_EQ(name("const C = class { }; new C"), "C");
+  EXPECT_EQ(name("const D = class extends Map { }; new D"), "D");
+  EXPECT_EQ(name("new (class { static name = 'b' })"), "b");
+  EXPECT_EQ(name("new (class \\u0041b { })"), "Ab");
+  EXPECT_EQ(name("new (class \u00e4b { })"), "\u00e4b");
+}
+
 #endif  // JS_ENABLE_DEBUGGER
 
 }  // namespace
