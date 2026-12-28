@@ -1423,6 +1423,7 @@ static const JSTextPair js_v8_texts[] = {
     { "invalid 'instanceof' right operand", "Right-hand side of 'instanceof' is not callable" },
     { "cannot convert symbol to string", "Cannot convert a Symbol value to a string" },
     { "cannot convert symbol to number", "Cannot convert a Symbol value to a number" },
+    { "cannot block in this thread", "Atomics.wait cannot be called in this context" },
     { "circular reference", "Converting circular structure to JSON" },
     { "empty array", "Reduce of empty array with no initial value" },
     { "invalid repeat count", "Invalid count value" },
@@ -1573,4 +1574,57 @@ static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, siz
     else
         snprintf(buf, size, "%s", type);
     return buf;
+}
+
+/* A method that takes one kind of object was called on another value. */
+static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueConst v)
+{
+    char buf[128];
+    const char *str = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+
+    while (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_PROXY && JS_VALUE_GET_OBJ(v)->u.proxy_data != NULL)
+        v = JS_VALUE_GET_OBJ(v)->u.proxy_data->target;
+    JS_ThrowTypeError(ctx, "Method %s called on incompatible receiver %s", method, str ? str : js_brief_value(ctx, v, buf, sizeof(buf)));
+    JS_FreeCString(ctx, str);
+    return JS_EXCEPTION;
+}
+
+/* As JS_ThrowError, with a text of any length */
+static void js_throw_text(JSContext *ctx, JSErrorEnum error_num, const char *text)
+{
+    const JSStackFrame *sf = ctx->rt->current_stack_frame;
+    JSValue obj = JS_MakeError2(ctx, error_num, !sf || JS_GetFunctionBytecode(sf->cur_func) == NULL, text);
+
+    if (!JS_IsException(obj))
+        JS_Throw(ctx, obj);
+}
+
+/* The pattern is not valid: the text shows it, however long it is. */
+static JSValue js_regexp_error(JSContext *ctx, JSValueConst pattern, int re_flags, const char *reason)
+{
+    static const struct { char name; int flag; } flags[] = { { 'd', LRE_FLAG_INDICES }, { 'g', LRE_FLAG_GLOBAL }, { 'i', LRE_FLAG_IGNORECASE },
+        { 'm', LRE_FLAG_MULTILINE }, { 's', LRE_FLAG_DOTALL }, { 'u', LRE_FLAG_UNICODE }, { 'v', LRE_FLAG_UNICODE_SETS }, { 'y', LRE_FLAG_STICKY } };
+    const char *str = JS_ToCString(ctx, pattern);
+    DynBuf d;
+    size_t i;
+
+    if (!str)
+        return JS_EXCEPTION;
+    js_dbuf_init(ctx, &d);
+    dbuf_printf(&d, "Invalid regular expression: /");
+    dbuf_putstr(&d, str);
+    dbuf_putc(&d, '/');
+    for (i = 0; i < countof(flags); i++)
+        if (re_flags & flags[i].flag)
+            dbuf_putc(&d, flags[i].name);
+    dbuf_putstr(&d, ": ");
+    dbuf_putstr(&d, reason);
+    dbuf_putc(&d, '\0');
+    JS_FreeCString(ctx, str);
+    if (dbuf_error(&d))
+        JS_ThrowOutOfMemory(ctx);
+    else
+        js_throw_text(ctx, JS_SYNTAX_ERROR, (const char *)d.buf);
+    dbuf_free(&d);
+    return JS_EXCEPTION;
 }

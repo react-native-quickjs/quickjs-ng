@@ -20042,6 +20042,8 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max)
 static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst filter_func, const char *filename, int line_num, int col_num,
                             int backtrace_flags);
 static const char *js_v8_text(const char *fmt, bool *unexpected);
+static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueConst v);
+static JSValue js_regexp_error(JSContext *ctx, JSValueConst pattern, int re_flags, const char *reason);
 static int js_unnamed_kind(const char *fmt);
 static const char *js_brief_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
 static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
@@ -121752,8 +121754,13 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
             }
             if ((re_flags & mask) != 0) {
             bad_flags:
+#if QJS_EMBED
+                JS_ThrowSyntaxError(ctx, "Invalid flags supplied to RegExp constructor '%s'", str);
+#else
+                JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+#endif
                 JS_FreeCString(ctx, str);
-                return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+                return JS_EXCEPTION;
             }
             re_flags |= mask;
         }
@@ -121762,7 +121769,17 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
 
     if (re_flags & LRE_FLAG_UNICODE)
         if (re_flags & LRE_FLAG_UNICODE_SETS)
+#if QJS_EMBED
+        {
+            str = JS_ToCString(ctx, flags);
+            if (str)
+                JS_ThrowSyntaxError(ctx, "Invalid flags supplied to RegExp constructor '%s'", str);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
+#else
             return JS_ThrowSyntaxError(ctx, "invalid regular expression flags");
+#endif
 
     /* The v flag implies full Unicode, like u, so the pattern must be
        UTF-8 (not CESU-8) for both. */
@@ -121783,8 +121800,12 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     if (!re_bytecode_buf) {
         if (re_bytecode_len < 0)
             return JS_ThrowOutOfMemory(ctx);
+#if QJS_EMBED
+        return js_regexp_error(ctx, pattern, re_flags, error_msg);
+#else
         JS_ThrowSyntaxError(ctx, "%s", error_msg);
         return JS_EXCEPTION;
+#endif
     }
 
     ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
@@ -133889,7 +133910,11 @@ static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
     if (js_promise_then_is_plain(ctx, this_val))
         return js_promise_then_ctor(ctx, this_val, JS_UNDEFINED, argv);
     if (js_promise_of(this_val) == NULL)
+#if QJS_EMBED
+        return js_wrong_receiver(ctx, "Promise.prototype.then", this_val);
+#else
         return JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
+#endif
 
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
@@ -134011,6 +134036,10 @@ static JSValue js_promise_finally(JSContext *ctx, JSValueConst this_val,
     JSValueConst func_data[2];
     int i;
 
+#if QJS_EMBED
+    if (!JS_IsObject(this_val))
+        return JS_ThrowTypeError(ctx, "Promise.prototype.finally called on non-object");
+#endif
     ctor = JS_SpeciesConstructor(ctx, this_val, JS_UNDEFINED);
     if (JS_IsException(ctor))
         return ctor;

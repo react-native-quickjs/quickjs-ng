@@ -2724,7 +2724,10 @@ static void debugger_box_patterns(Session *s, int id, const Json *params) {
     }
   }
   if (error) {
-    char *text = text_format("Pattern parser error: Uncaught SyntaxError: Invalid regular expression: /%s/: %s", all, error);
+    /* the engine's form for programs that expect V8 names the pattern itself */
+    char *text = strncmp(error, "Invalid regular expression: ", 28) == 0
+                     ? text_format("Pattern parser error: Uncaught SyntaxError: %s", error)
+                     : text_format("Pattern parser error: Uncaught SyntaxError: Invalid regular expression: /%s/: %s", all, error);
     s->box_anonymous = before;
     send_error(s, id, text ? text : "Pattern parser error");
     free(text);

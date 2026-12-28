@@ -1995,3 +1995,46 @@ TEST_F(CDPHostTest, FunctionsWithoutANameInTheirCodeHaveOneInReports) {
   for (const char *name : {"method", "get acc", "set acc", "st", "#priv", "call", "arrow", "lit", "prop", "arr", "get g", "o.later", "o.deep.er", "Foo.x", "Foo.bar", ""})
     EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
 }
+
+// A value takes the name of what it is assigned to, whatever operator stands between; an argument and a function that is called at once do not.
+TEST_F(CDPHostTest, AFunctionInAValueIsCalledAsTheVariable) {
+  ask(R"J({"id":1,"method":"Debugger.enable"})J");
+  ask(R"J({"id":2,"method":"Profiler.enable"})J");
+  ask(R"J({"id":3,"method":"Profiler.startPreciseCoverage","params":{"callCount":true}})J");
+  run("var comma = (0, function () {}), or = null || function () {}, cond = 1 ? () => 1 : 0, list = [function () {}], o = {}; o.member = 0 || (() => 1);\n"
+      "const id = f => (f(), f), arg = id(function () { 'passed' }), made = new Promise(function () { 'made' }), now = (function () { 'now' })();\n"
+      "o.arg = id(id(() => 'inner')); class K { field = null || (() => 1) } comma(); or(); cond(); list[0](); o.member(); new K().field();");
+  const std::string m = ask(R"J({"id":4,"method":"Profiler.takePreciseCoverage"})J");
+  for (const char *name : {"comma", "or", "cond", "list", "o.member", "field"})
+    EXPECT_NE(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+  for (const char *name : {"arg", "made", "now", "o.arg"})
+    EXPECT_EQ(m.find(std::string("\"functionName\":\"") + name + "\""), std::string::npos) << name << "\n" << m;
+}
+
+#if QJS_EMBED
+// Programs that expect V8 look at these texts.
+TEST_F(CDPHostTest, ErrorsHaveTheTextsOfV8) {
+  const auto text = [&](const std::string &code) {
+    run("var text; try { " + code + "; text = 'none' } catch (e) { text = e.message }");
+    return ask(R"J({"id":1,"method":"Runtime.evaluate","params":{"expression":"text"}})J");
+  };
+  const std::pair<const char *, const char *> all[] = {
+      {"Promise.prototype.then.call(1)", "Method Promise.prototype.then called on incompatible receiver 1"},
+      {"Promise.prototype.finally.call(1)", "Promise.prototype.finally called on non-object"},
+      {"JSON.parse('ping')", R"(Unexpected token 'p', \"ping\" is not valid JSON)"},
+      {"JSON.parse('trx')", R"(Unexpected token 'x', \"trx\" is not valid JSON)"},
+      {"JSON.parse('tru')", "Unexpected end of JSON input"},
+      {"JSON.parse('x'.repeat(60))", R"(Unexpected token 'x', \"xxxxxxxxxx\"... is not valid JSON)"},
+      {"JSON.parse('[' + '1,'.repeat(9) + 'x,' + '1,'.repeat(9) + '1]')", R"(Unexpected token 'x', ...\"1,1,1,1,1,x,1,1,1,1,\"... is not valid JSON)"},
+      {"JSON.parse(undefined)", R"(\"undefined\" is not valid JSON)"},
+      {"JSON.parse('[1] 2')", "Unexpected non-whitespace character after JSON at position 4 (line 1 column 5)"},
+      {"JSON.parse('{\"a\":1,}')", "Expected double-quoted property name in JSON at position 7 (line 1 column 8)"},
+      {"JSON.parse('\"ab')", "Unterminated string in JSON at position 3 (line 1 column 4)"},
+      {"new RegExp('(', 'yg')", "Invalid regular expression: /(/gy: Unterminated group"},
+      {"new RegExp('[')", "Invalid regular expression: /[/: Unterminated character class"},
+      {"new RegExp('a', 'xx')", "Invalid flags supplied to RegExp constructor 'xx'"},
+      {"new RegExp('a'.repeat(400) + ')')", "a)/: Unmatched ')'"},
+  };
+  for (const auto &[code, expected] : all) EXPECT_NE(text(code).find(expected), std::string::npos) << code << "\n" << text(code);
+}
+#endif
