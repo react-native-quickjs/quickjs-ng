@@ -1429,6 +1429,10 @@ static uint32_t hs_gc_node(HeapSnap *h, JSGCObjectHeader *gp, uint32_t *slot)
             len = insp_string(p->u.regexp.pattern, tmp, sizeof(tmp));
         } else {
             len = insp_class_name(rt, p, tmp, sizeof(tmp));
+#if QJS_EMBED
+            if (p->class_id == JS_CLASS_SCRIPT)
+                len = snprintf(tmp, sizeof(tmp), "system / Script");
+#endif
             /* a frontend puts all functions into a group of this name, which an object that only inherits from them would take the place of */
             if (len == 8 && memcmp(tmp, "Function", 8) == 0)
                 len = snprintf(tmp, sizeof(tmp), "Object");
@@ -1553,12 +1557,21 @@ static void hs_value(HeapSnap *h, int type, uint32_t name, JSValue v)
     case JS_TAG_INT:
     case JS_TAG_FLOAT64: {
         char tmp[40];
-        double d = JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v);
+        const bool whole = JS_VALUE_GET_TAG(v) == JS_TAG_INT;
+        double d = whole ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v);
+        uint32_t cur;
 
         if (h->opt == NULL || !h->opt->numbers)
             return;
         snprintf(tmp, sizeof(tmp), "%.17g", d);
-        to = hs_new_node(h, HN_NUMBER, hs_cstr(h, tmp), 0, 0, HT_NUMBER, NULL);
+        /* as in V8 the number itself is a text below it */
+        to = hs_new_node(h, HN_NUMBER, hs_cstr(h, whole ? "smi number" : "heap number"), 0, 0, HT_NUMBER, NULL);
+        cur = h->cur;
+        if (!h->failed) {
+            h->cur = to;
+            hs_edge(h, HE_INTERNAL, hs_cstr(h, "value"), hs_new_node(h, HN_STRING, hs_cstr(h, tmp), 0, 0, HT_NUMBER, NULL));
+            h->cur = cur;
+        }
         break;
     }
     default:
@@ -1648,6 +1661,19 @@ static void hs_object(HeapSnap *h, JSObject *p)
 
     if (sh->proto != NULL)
         hs_edge(h, HE_PROPERTY, hs_cstr(h, "__proto__"), hs_gc(h, &sh->proto->header));
+#if QJS_EMBED
+    if ((p->class_id == JS_CLASS_HOST || p->class_id == JS_CLASS_HOST_EXOTIC || p->class_id == JS_CLASS_HOST_DATA) && h->opt != NULL && h->opt->host_object != NULL)
+        h->opt->host_object(h->opt->opaque, (JSHeapSnapshotSink *)h, JS_MKPTR(JS_TAG_OBJECT, p), h->cur);
+    if (p->class_id == JS_CLASS_SCRIPT && p->u.opaque != NULL && ((JSScript *)p->u.opaque)->text != NULL) {
+        const JSSourceText *t = ((JSScript *)p->u.opaque)->text;
+        size_t len = t->len;
+
+        if (len > 1024)
+            for (len = 1024; len > 0 && ((uint8_t)t->buf[len] & 0xc0) == 0x80;)
+                len--;
+        hs_edge(h, HE_INTERNAL, hs_cstr(h, "source"), hs_new_node(h, HN_STRING, hs_str(h, t->buf, len), 0, t->len, HT_NONE, NULL));
+    }
+#endif
     hs_named_gc(h, HE_INTERNAL, "map", &sh->header);
     for (i = 0; i < sh->prop_count; i++, prs++) {
         JSProperty *pr = &p->prop[i];
@@ -1856,6 +1882,22 @@ uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v)
     if (h->failed || (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT && JS_VALUE_GET_TAG(v) != JS_TAG_FUNCTION_BYTECODE))
         return 0;
     return hs_gc(h, JS_VALUE_GET_PTR(v));
+}
+
+#if QJS_EMBED
+static JSFunctionBytecode *js_code_of(JSValueConst v);
+#endif
+uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code)
+{
+#if QJS_EMBED
+    HeapSnap *h = (HeapSnap *)sink;
+    const JSFunctionBytecode *b = js_code_of(code);
+
+    return h->failed || b == NULL || b->script == NULL ? 0 : hs_gc(h, &b->script->header);
+#else
+    (void)sink; (void)code;
+    return 0;
+#endif
 }
 
 void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name)

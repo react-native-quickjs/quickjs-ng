@@ -55,8 +55,6 @@ static int js_stops_order(const JSFunctionBytecode *a, const JSFunctionBytecode 
         return a->col_num < b->col_num ? -1 : 1;
     if (a->source_len != b->source_len)
         return a->source_len < b->source_len ? -1 : 1;
-    if (a->func_name != b->func_name)
-        return a->func_name < b->func_name ? -1 : 1;
     return 0;
 }
 
@@ -147,6 +145,9 @@ static bool js_stops_give(JSRuntime *rt, JSObject *p, JSFunctionBytecode *from, 
         (free)(old);
     }
     p->u.func.function_bytecode = to;
+    /* that of `const f = () => 1` is found out in one of them only */
+    if (to->func_name == JS_ATOM_NULL && from->func_name != JS_ATOM_NULL)
+        to->func_name = JS_DupAtomRT(rt, from->func_name);
     js_dup(JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, to));
     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, from)); /* not the last one: JS_AddScriptStops has it */
     return true;
@@ -222,7 +223,9 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
     js_dup(JS_MKPTR(JS_TAG_OBJECT, script));
     pending = JS_GetException(ctx);
     kind = s->is_module ? JS_CODE_MODULE : s->skip ? JS_CODE_FUNCTION : JS_CODE_SCRIPT;
+    rt->debug_adds_stops = true;
     v = js_embed_compile(ctx, script, NULL, kind, s->line_offset + (kind != JS_CODE_FUNCTION), kind == JS_CODE_FUNCTION ? 0 : s->column_offset, 0);
+    rt->debug_adds_stops = false;
     top = JS_IsException(v) ? NULL : js_code_of(v);
     if (!top)
         goto done;

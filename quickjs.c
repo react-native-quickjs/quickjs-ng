@@ -926,6 +926,7 @@ struct JSRuntime {
     int debug_coverage, debug_far;    /* the mode of JS_SetDebugCoverage; what JS_MARK_FAR has added up */
     struct { const uint8_t *text; size_t len, skip; uint32_t *units; } debug_text; /* what is compiled, and the UTF-16 units before each 64 bytes of it */
     void *debug_script_opaque;
+    bool debug_adds_stops; /* JS_AddScriptStops compiles: functions capture what they name and no more, as the ones that are there do */
     JSDebugContextFunc *debug_context;
     void *debug_context_opaque;
 #endif
@@ -9222,6 +9223,7 @@ void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen) { (void)ctx; (void)id; (void)plen; return NULL; }
 JSContext *JS_GetFirstContext(JSRuntime *rt) { (void)rt; return NULL; }
+uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code) { (void)sink; (void)code; return 0; }
 bool JS_StartAllocationProfile(JSContext *ctx, size_t interval, int depth, int flags) { (void)ctx; (void)interval; (void)depth; (void)flags; return false; }
 char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen) { (void)ctx; (void)plen; return NULL; }
 void JS_StopAllocationProfile(JSContext *ctx) { (void)ctx; }
@@ -102900,7 +102902,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if JS_ENABLE_DEBUGGER
     if (unlikely(JS_DEBUG_STOPS(ctx)) && !fd->names_resolved &&
-        (js_debug_resolve_names(ctx, fd) || js_debug_add_outer(ctx, fd)))
+        (js_debug_resolve_names(ctx, fd) || (!ctx->rt->debug_adds_stops && js_debug_add_outer(ctx, fd))))
         goto fail;
     if (likely(!fd->names_resolved)) {
 #endif

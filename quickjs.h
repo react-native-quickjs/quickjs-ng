@@ -1157,16 +1157,20 @@ typedef struct JSHeapSnapshotOptions {
     bool no_gc;             /* do not collect first */
     const char *(*context_name)(void *opaque, JSContext *ctx);  /* or NULL */
     void (*holds)(void *opaque, JSHeapSnapshotSink *sink);      /* or NULL: calls JS_HeapSnapshotHold() for what the embedder holds */
+    /* Told of each object of a host class when its edges are written: it can describe the node and add edges to it. */
+    void (*host_object)(void *opaque, JSHeapSnapshotSink *sink, JSValueConst object, uint32_t node);
 } JSHeapSnapshotOptions;
 JS_EXTERN int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInspectWriteFunc *write, void *opaque);
 JS_EXTERN void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name);
-/* The embedder's own objects, while `holds` runs. The first makes a node for one, the second gives that of an object of the program; 0: there is
+/* The embedder's own objects, while `holds` or `host_object` runs. The first makes a node for one, the second gives that of an object of the program; 0: there is
    none. An edge from 0 comes from the embedder itself, and one without a name has a number. The last one changes a node: its name, unless that is
    NULL, `size` more bytes, and 1: it is attached, 2: detached. */
 JS_EXTERN uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size);
 JS_EXTERN uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v);
 JS_EXTERN void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name);
 JS_EXTERN void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached);
+/* The node of the script that a function or compiled code is from; 0: none. Its text is the edge "source". */
+JS_EXTERN uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code);
 /* The number an object has in snapshots (0: it has none), and the object with a number: undefined if there is none. */
 JS_EXTERN uint64_t JS_GetHeapObjectId(JSValueConst v);
 JS_EXTERN JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id);
