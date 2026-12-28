@@ -1,4 +1,7 @@
 // What a host can ask of the engine and give it. embed.c, with the defines and the library the engine was built with.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
