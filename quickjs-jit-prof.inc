@@ -1695,6 +1695,20 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
 
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_prof(REGVM_ARGS)
 {
-    regvm_k = js_jit_profile(ctx, f, fr, ip);
+    JSJit *J = ctx->rt->jit;
+    JSFunctionBytecode *b = f->b;
+    JSJitFn *jf = b->jit;
+    uint32_t pc = (uint32_t)(ip - b->regvm_code);
+
+    /* What only moves a value, with nothing else to do here, is counted and no more. The first limit is the lower of the two in js_jit_profile. */
+    if (likely(J->prof_op[*ip] == PROF_SILENT && jf != NULL && JIT_IS_PROF(jf->state) && jf->quiet < 2 * jf->nins && jf->seen + 1 < jf->budget &&
+               J->br_f == NULL && J->ndone == 0 && pc < (uint32_t)b->regvm_len)) {
+        jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
+        jf->seen++;
+        jf->quiet++;
+        regvm_k = regvm_prof_table;
+    } else {
+        regvm_k = js_jit_profile(ctx, f, fr, ip);
+    }
     __attribute__((musttail)) return regvm_threaded[*ip](REGVM_PASS);
 }
