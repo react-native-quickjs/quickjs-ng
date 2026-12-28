@@ -35600,6 +35600,7 @@ static int js_debug_return_reg(JSRuntime *rt, const JSFunctionBytecode *b, const
 #endif
 
 /* An exception leaves the instruction the innermost frame is at. Its position is known, and nothing was unwound. */
+static bool js_debug_same(JSValueConst a, JSValueConst b);
 static no_inline void js_debug_exception(JSContext *ctx);
 static no_inline void js_debug_take_call(JSContext *ctx, JSValueConst func, JSValueConst this_val, int argc, JSValueConst *argv);
 static no_inline JSValue js_debug_call_again(JSContext *ctx);
@@ -131846,6 +131847,14 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
     }
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0,
                     JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL) && js_debug_same(error, ctx->rt->debug_thrown)) {
+        /* it goes on in the place of the error that the debugger was told of */
+        JSValue old = ctx->rt->debug_thrown;
+        ctx->rt->debug_thrown = js_dup(obj);
+        JS_FreeValue(ctx, old);
+    }
+#endif
     return obj;
 }
 

@@ -1103,6 +1103,13 @@ TEST_F(CDPWaitTest, AnErrorOfAnEvaluationListsEachFrameOnce) {
   EXPECT_NE(find(R"J("id":6)J").find(R"J("value":"2 2")J"), std::string::npos) << find(R"J("id":6)J");
 }
 
+TEST_F(CDPWaitTest, ASuppressedErrorIsNoSecondException) {
+  send(R"J({"id":3,"method":"Debugger.setPauseOnExceptions","params":{"state":"all"}})J");
+  run("let got; try { using a = { [Symbol.dispose]() { throw new Error('two'); } }; throw new Error('one'); } catch (e) { got = e; }\n"
+      "if (!(got instanceof SuppressedError)) throw 'wrong';", "using.js");
+  EXPECT_EQ(pauses(), 2);
+}
+
 TEST_F(CDPWaitTest, ALoopWithoutAStatementHasAPlaceToStop) {
   send(R"J({"id":2,"method":"Debugger.setBreakpointByUrl","params":{"url":"empty.js","lineNumber":1}})J");
   run("function f() {\n  while (true) {}\n}\n0", "empty.js");
