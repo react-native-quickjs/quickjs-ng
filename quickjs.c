@@ -18319,10 +18319,13 @@ static void gc_free_cycle_plain(JSRuntime *rt, JSObject *p, bool pure)
 
 /* ---- weak maps with symbols as keys ----
    A symbol is counted but not collected, so an entry whose value leads to its own key would stay forever. While gc_scan searches from what is alive, such
-   entries of the maps that it meets wait here. The value of one is alive if its key is: if something refers to the symbol that is not garbage so far. */
+   entries of the maps that it meets wait here. The value of one is alive if its key is: if something refers to the symbol that is not garbage so far.
+   So the references from what may be garbage are counted once, and those of each object that turns out to be alive are taken off again. */
 typedef struct JSSymbolKeys {
-    struct JSSymbolKey { JSAtomStruct *symbol; JSMapRecord *mr; int held; } *v; /* sorted by symbol in gc_symbol_round; `held` is at the first of each */
+    struct JSSymbolKey { JSAtomStruct *symbol; JSMapRecord *mr; int held; } *v; /* mr: NULL for one that is alive; `held` is at the first of each symbol */
     uint32_t n, size;
+    uint32_t counted; /* so many are sorted by symbol, and counted; the others came later */
+    bool leaving; /* objects leave the garbage, or are counted */
 } JSSymbolKeys;
 
 static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr);
@@ -18353,9 +18356,10 @@ static int gc_symbol_key_cmp(const void *a, const void *b)
     return (x > y) - (x < y);
 }
 
+/* The first entry of the symbol. */
 static struct JSSymbolKey *gc_symbol_key_find(JSSymbolKeys *k, uintptr_t symbol)
 {
-    uint32_t lo = 0, hi = k->n;
+    uint32_t lo = 0, hi = k->counted;
 
     while (lo < hi) {
         uint32_t mid = (lo + hi) / 2;
@@ -18365,15 +18369,42 @@ static struct JSSymbolKey *gc_symbol_key_find(JSSymbolKeys *k, uintptr_t symbol)
         else
             hi = mid;
     }
-    return lo < k->n && (uintptr_t)k->v[lo].symbol == symbol ? &k->v[lo] : NULL;
+    return lo < k->counted && (uintptr_t)k->v[lo].symbol == symbol ? &k->v[lo] : NULL;
 }
 
+static void gc_symbol_key_lives(JSRuntime *rt, struct JSSymbolKey *e)
+{
+    gc_scan_incref_child(rt, JS_VALUE_GET_PTR(e->mr->value));
+    e->mr = NULL;
+}
+
+/* `e` is the first entry of its symbol. */
+static void gc_symbol_look(JSRuntime *rt, JSSymbolKeys *k, struct JSSymbolKey *e)
+{
+    struct JSSymbolKey *first = e, *end = k->v + k->counted;
+
+    if (JS_REF_COUNT(first->symbol) > first->held) {
+        for (; e < end && e->symbol == first->symbol; e++) {
+            if (e->mr)
+                gc_symbol_key_lives(rt, e);
+        }
+    }
+}
+
+/* An object that is counted, or leaves, has a reference to the symbol. */
 static void gc_symbol_held(JSRuntime *rt, JSAtomStruct *symbol)
 {
-    struct JSSymbolKey *e = symbol->first_weak_ref ? gc_symbol_key_find(rt->gc_symbol_keys, (uintptr_t)symbol) : NULL;
+    JSSymbolKeys *k = rt->gc_symbol_keys;
+    struct JSSymbolKey *e = symbol->first_weak_ref ? gc_symbol_key_find(k, (uintptr_t)symbol) : NULL;
 
-    if (e)
+    if (!e)
+        return;
+    if (!k->leaving) {
         e->held++;
+    } else {
+        e->held--;
+        gc_symbol_look(rt, k, e);
+    }
 }
 
 /* A compiled function can have a symbol that it did not count. */
@@ -18390,53 +18421,54 @@ static __attribute__((noinline)) SS_NO_ASAN void gc_symbols_on_stack(JSRuntime *
     }
 }
 
-/* Puts what is alive on the list of the living; false if nothing was. The entries that are left at the end go. */
-static bool gc_symbol_round(JSRuntime *rt, JSSymbolKeys *k, bool all)
+/* Counts for all entries that wait, and puts the values of those whose key is alive on the list of the living. */
+static void gc_symbol_count(JSRuntime *rt, JSSymbolKeys *k)
 {
     struct list_head *el;
     uint32_t i, n = 0;
-    int held = 0;
-    bool more = false;
 
-    if (k->n == 0)
-        return false;
-    qsort(k->v, k->n, sizeof(*k->v), gc_symbol_key_cmp);
-    for (i = 0; i < k->n; i++)
-        k->v[i].held = 0;
-    if (!all) {
-        list_for_each(el, &rt->tmp_obj_list)
-            mark_children(rt, list_entry(el, JSGCObjectHeader, link), gc_count_symbol);
-        list_for_each(el, &rt->tmp_pure_list)
-            mark_children(rt, list_entry(el, JSGCObjectHeader, link), gc_count_symbol);
-        gc_symbols_on_stack(rt, k);
-    }
     for (i = 0; i < k->n; i++) {
-        struct JSSymbolKey e = k->v[i];
-        JSGCObjectHeader *p = JS_VALUE_GET_PTR(e.mr->value);
-
-        if (i == 0 || k->v[i - 1].symbol != e.symbol)
-            held = e.held;
-        k->v[i].held = held;
-        if (all || JS_REF_COUNT(p) > 0 || JS_REF_COUNT(e.symbol) > held) {
-            more |= JS_REF_COUNT(p) == 0;
-            gc_scan_incref_child(rt, p);
-            k->v[i].mr = NULL;
+        if (k->v[i].mr) {
+            k->v[n] = k->v[i];
+            k->v[n++].held = 0;
         }
     }
+    k->n = k->counted = n;
+    if (n == 0)
+        return;
+    qsort(k->v, n, sizeof(*k->v), gc_symbol_key_cmp);
+    k->leaving = false;
+    list_for_each(el, &rt->tmp_obj_list)
+        mark_children(rt, list_entry(el, JSGCObjectHeader, link), gc_count_symbol);
+    list_for_each(el, &rt->tmp_pure_list)
+        mark_children(rt, list_entry(el, JSGCObjectHeader, link), gc_count_symbol);
+    gc_symbols_on_stack(rt, k);
+    k->leaving = true;
+    for (i = 0; i < n; i++) {
+        if (i == 0 || k->v[i - 1].symbol != k->v[i].symbol)
+            gc_symbol_look(rt, k, &k->v[i]);
+    }
+}
+
+/* Nothing else is alive: the entries that still wait go. */
+static void gc_symbol_end(JSRuntime *rt, JSSymbolKeys *k)
+{
+    uint32_t i;
+
+    rt->gc_symbol_keys = NULL;
     for (i = 0; i < k->n; i++) {
         JSMapRecord *mr = k->v[i].mr;
 
         if (!mr)
             continue;
-        if (more) {
-            k->v[n++] = k->v[i];
+        if (JS_REF_COUNT((JSGCObjectHeader *)JS_VALUE_GET_PTR(mr->value)) > 0) {
+            gc_symbol_key_lives(rt, &k->v[i]); /* the value is used elsewhere; this only gives the map's count back */
         } else {
             mr->value = JS_UNDEFINED; /* the map's count is out already */
             map_delete_record(rt, mr->map, mr);
         }
     }
-    k->n = n;
-    return more;
+    (free)(k->v);
 }
 
 static void gc_scan(JSRuntime *rt)
@@ -18444,6 +18476,7 @@ static void gc_scan(JSRuntime *rt)
     struct list_head *el, *last = &rt->gc_obj_list;
     JSSymbolKeys keys = { 0 };
     JSGCObjectHeader *p;
+    uint32_t i;
     int round = 0;
 
     rt->gc_symbol_keys = &keys;
@@ -18458,11 +18491,23 @@ again:
             ((JSObject *)p)->gc_old = 1;
         if (!mark_children_fast(rt, p, gc_scan_incref_child))
             mark_children(rt, p, gc_scan_incref_child);
+        if (unlikely(keys.counted != 0))
+            mark_children(rt, p, gc_count_symbol);
     }
-    if (unlikely(keys.n != 0) && gc_symbol_round(rt, &keys, ++round > 16))
+    /* entries of maps that were found since the last count: a map that only such an entry leads to makes one more round */
+    if (unlikely(keys.n != keys.counted)) {
+        if (++round <= 16) {
+            gc_symbol_count(rt, &keys);
+        } else {
+            for (i = 0; i < keys.n; i++) {
+                if (keys.v[i].mr)
+                    gc_symbol_key_lives(rt, &keys.v[i]);
+            }
+            keys.n = keys.counted = 0;
+        }
         goto again;
-    rt->gc_symbol_keys = NULL;
-    (free)(keys.v);
+    }
+    gc_symbol_end(rt, &keys);
 
     /* restore the refcount of the objects to be deleted. */
     list_for_each(el, &rt->tmp_obj_list) {
