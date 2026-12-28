@@ -97,7 +97,7 @@ static js_mutex_t done_lock; /* for tasks that somebody waits for */
 static js_cond_t done_cond;
 static const char *root = "";
 static bool expose_gc, natives;
-static int stack_kb;
+static int stack_kb, memory_mb = 400;
 static Runner *runner_of(JSContext *ctx) { return JS_GetRuntimeOpaque(JS_GetRuntime(ctx)); }
 
 static void fail(const char *text) {
@@ -388,11 +388,13 @@ static void client_console(
   JSDebugFrameInfo f;
   for (int i = 0; JS_GetFrameInfoAtLevel(ctx, i, &f) == 0; i++) {
     if (f.is_native) continue;
-    const char *name = f.func_name ? JS_AtomToCString(ctx, f.func_name) : NULL;
-    const char *file = f.filename ? JS_AtomToCString(ctx, f.filename) : NULL;
-    printf("\n    at %s (%s:%d:%d)", name && *name != '<' ? name : "(anonymous function)", file ? file : "", f.line, f.col);
+    JSValue v = JS_GetDebugFrameName(ctx, i);
+    const char *name = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
+    const char *file = f.filename ? JS_AtomToCString(ctx, f.filename) : NULL, *url = file ? NULL : qjs_cdp_script_url(r->agent, f.script_id);
+    printf("\n    at %s (%s:%d:%d)", name && *name && *name != '<' ? name : "(anonymous function)", file ? file : url ? url : "", f.line, f.col);
     JS_FreeCString(ctx, name);
     JS_FreeCString(ctx, file);
+    JS_FreeValue(ctx, v);
   }
   printf("\n");
 }
@@ -1298,7 +1300,7 @@ static void run_thread(void *opaque) {
 #if QJS_EMBED
   JS_SetCodegenHook(r->rt, may_codegen, r);
 #endif
-  JS_SetMemoryLimit(r->rt, (size_t)400 << 20);
+  JS_SetMemoryLimit(r->rt, (size_t)memory_mb << 20);
   if (r->backend && stack_kb > 0) JS_SetMaxStackSize(r->rt, (size_t)stack_kb << 10);
   JS_SetRuntimeOpaque(r->rt, r);
   r->id_key = r->hidden_key = r->data_key = JS_UNDEFINED;
@@ -1355,6 +1357,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--expose-gc") || !strcmp(argv[i], "--expose_gc")) expose_gc = true;
     else if (!strcmp(argv[i], "--allow-natives-syntax")) natives = true;
     else if (!strncmp(argv[i], "--stack-size=", 13)) stack_kb = atoi(argv[i] + 13);
+    else if (!strncmp(argv[i], "--memory=", 9)) memory_mb = atoi(argv[i] + 9);
   }
   start(&frontend);
   start(&backend);

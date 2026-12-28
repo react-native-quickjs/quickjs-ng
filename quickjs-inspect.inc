@@ -697,13 +697,29 @@ static struct JSProfiler *js_profiler(JSRuntime *rt)
     return pr;
 }
 
-static void prof_set_poll(JSRuntime *rt)
+/* The program looks for what is asked of it at its next call or turn of a loop. On its thread only. */
+static void js_debug_poll_soon(JSRuntime *rt)
 {
     struct list_head *el;
 
+    rt->debug_hurry = js_atomic_load_relaxed(&rt->debug_interrupt);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+
+        ctx->interrupt_counter = 1;
+#if QJS_JIT
+        ctx->jit_tick = 1;
+#endif
+    }
+#if QJS_WASM && !QJS_JIT_TPL
+    js_wasm_poll_soon(rt);
+#endif
+}
+
+static void prof_set_poll(JSRuntime *rt)
+{
     rt->prof_cpu = rt->prof->cpu != NULL;
-    list_for_each(el, &rt->context_list)
-        list_entry(el, JSContext, link)->interrupt_counter = 1;
+    js_debug_poll_soon(rt);
 }
 
 static void prof_free_cpu(JSRuntime *rt, CPUProfile *c)
@@ -1057,6 +1073,8 @@ static no_inline bool js_debug_memory(JSRuntime *rt, size_t size)
         return false;
     rt->debug_memory_limit = *limit;
     *limit *= 2;
+    /* some programs would use that up, too, before they look the next time */
+    js_debug_poll_soon(rt);
     return !rt->prof_alloc && rt->malloc_state.malloc_size + size <= *limit - 1;
 }
 
@@ -1068,8 +1086,13 @@ void JS_SetDebugMemoryHandler(JSRuntime *rt, JSDebugMemoryFunc *cb, void *opaque
 
 void JS_RestoreMemoryLimit(JSRuntime *rt)
 {
-    if (rt->debug_memory_limit != 0)
-        *(rt->prof_alloc ? &rt->prof->alloc_real_limit : &rt->malloc_state.malloc_limit) = rt->debug_memory_limit;
+    const size_t limit = rt->debug_memory_limit;
+
+    /* a program that goes on with what it has would reach the limit again at once */
+    rt->debug_memory_over = limit != 0 && rt->debug_memory != NULL && rt->malloc_state.malloc_size > limit - limit / 8;
+    if (limit == 0 || rt->debug_memory_over)
+        return;
+    *(rt->prof_alloc ? &rt->prof->alloc_real_limit : &rt->malloc_state.malloc_limit) = limit;
     rt->debug_memory_limit = 0;
 }
 
@@ -1142,6 +1165,10 @@ char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen)
         *plen = 0;
     if (pr == NULL || !pr->alloc_on)
         return NULL;
+#if QJS_DRC
+    /* what nothing refers to any more and only waits to be freed is not in use */
+    js_drc_reconcile(ctx->rt);
+#endif
     insp_puts(&o, "{\"head\":");
     alloc_write_node(ctx->rt, &o, pr->alloc_root);
     insp_puts(&o, ",\"samples\":[");
@@ -2217,6 +2244,10 @@ JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_UNDEFINED;
     n = insp_class_name(ctx->rt, JS_VALUE_GET_OBJ(v), tmp, sizeof(tmp));
+    /* these two are shown under the name of their class and not of their tag */
+    if (n == 12 && (memcmp(tmp, "Map Iterator", 12) == 0 || memcmp(tmp, "Set Iterator", 12) == 0) &&
+        JS_GetDebugKind(v) == JS_DEBUG_KIND_COLLECTION_ITERATOR)
+        return JS_NewString(ctx, tmp[0] == 'M' ? "MapIterator" : "SetIterator");
     if (n == 6 && memcmp(tmp, "Object", 6) == 0 && JS_VALUE_GET_TAG(ctx->global_obj) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(v) == JS_VALUE_GET_OBJ(ctx->global_obj))
         return JS_NewString(ctx, "global");
@@ -3257,6 +3288,8 @@ static int js_debug_mark(JSContext *ctx, const JSFunctionBytecode *b, int kind)
 
     if (kind == JS_MARK_SUSPEND)
         return JS_DEBUG_TRACE_SUSPEND;
+    if (kind == JS_MARK_TURN)
+        return 0;
     if (kind == JS_DEBUG_TRACE_RETURN || kind == JS_DEBUG_TRACE_CALL)
         return kind;
     if (kind == JS_MARK_FAR)
@@ -3804,7 +3837,8 @@ int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops)
                 insp_lines_step(&l);
             if (kind == JS_DEBUG_TRACE_SUSPEND)
                 continue; /* a step ends there, but no breakpoint can be set */
-            stops[n] = (JSDebugStop){ l.line, l.col, kind, f->start_line, f->start_col, true, f->end_line, f->end_col };
+            stops[n] = (JSDebugStop){ l.line, l.col, kind == JS_MARK_TURN ? 0 : kind, f->start_line, f->start_col, true, f->end_line, f->end_col,
+                                      kind == JS_MARK_TURN };
             /* the same place again: a call at the start of its statement, or code that is there twice */
             for (int i = n - 1; i >= from && i >= n - 64; i--)
                 if (stops[i].line == l.line && stops[i].col == l.col) {

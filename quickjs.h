@@ -1184,6 +1184,7 @@ typedef struct JSDebugStop {
     int func_line, func_col; /* of the function it is in, as in JSDebugFrameInfo */
     bool first;              /* the first of those at this place to be reached */
     int func_end_line, func_end_col; /* the last `}` of the function; 0 if not known, as of a script */
+    bool turn;               /* at the variable of a for-of or for-in loop: reached in each turn */
 } JSDebugStop;
 JS_EXTERN int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **stops);
 /* The functions of a script that is remembered (JS_KeepScripts), and that was compiled without a trace handler, get code with stops: it is
@@ -1255,6 +1256,9 @@ JS_EXTERN JSValue JS_GetGlobalLexicalNames(JSContext *ctx);
 typedef bool JSDebugInterruptFunc(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *opaque);
 JS_EXTERN void JS_RequestDebugInterrupt(JSRuntime *rt);
+/* The same from the thread of the program, which looks at its next call or turn of a loop and not only now and then. Compiled loops of
+   WebAssembly still count their turns. */
+JS_EXTERN void JS_HurryDebugInterrupt(JSRuntime *rt);
 
 /* ---- what an inspector shows of a value ----
    These read the engine's state and run no code of the program: no getter, no trap of a proxy. */
@@ -1308,9 +1312,10 @@ JS_EXTERN JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v);
 JS_EXTERN JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v);
 /* The callback is asked when the memory limit is reached. true: the limit is twice as high from now on, until JS_RestoreMemoryLimit(), so that the
    program can be stopped and looked at. It is called from inside an allocation and may do nothing with the engine but
-   JS_RequestDebugInterrupt(). */
+   JS_RequestDebugInterrupt() and JS_SetDebugTraceArmed(). */
 typedef bool JSDebugMemoryFunc(JSRuntime *rt, void *opaque);
 JS_EXTERN void JS_SetDebugMemoryHandler(JSRuntime *rt, JSDebugMemoryFunc *cb, void *opaque);
+/* The pause is over: the limit comes back, at once or when the program has freed some of its memory. */
 JS_EXTERN void JS_RestoreMemoryLimit(JSRuntime *rt);
 /* Until it is taken back, code that is compiled may use a private name that no class around it declares: `object.#name` then asks the object. */
 JS_EXTERN void JS_SetDebugPrivateNames(JSRuntime *rt, bool allowed);
