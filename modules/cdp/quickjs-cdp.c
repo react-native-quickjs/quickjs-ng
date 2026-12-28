@@ -118,6 +118,8 @@ typedef struct {
   const char *what; /* a constant, or `own` */
   char *own;
   Json *frames;
+  char *outer_debugger; /* or a stack of another program is what led to it: whose, */
+  uint32_t outer;       /* and its number there */
 } AsyncStack;
 enum { MAX_ASYNC_STACKS = 8192 };
 
@@ -1278,7 +1280,7 @@ QJSCDPStackId qjs_cdp_store_stack(QJSCDPAgent *agent, JSContext *ctx, const char
 }
 
 void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id) {
-  if (agent->dead || !id->id) return;
+  if (agent->dead || !id->id || !agent->async_depth) return;
   if (grow(&agent->external, agent->nexternal, sizeof(ExternalStack))) {
     ExternalStack *e = &agent->external[agent->nexternal++];
     e->id = id->id;
@@ -1295,11 +1297,9 @@ void qjs_cdp_external_task_started(QJSCDPAgent *agent, const QJSCDPStackId *id) 
 }
 
 void qjs_cdp_external_task_finished(QJSCDPAgent *agent, const QJSCDPStackId *id) {
-  if (agent->dead || !id->id) return;
-  if (agent->nexternal) {
-    agent->nexternal--;
-    end_running(agent);
-  }
+  if (agent->dead || !agent->nexternal) return;
+  agent->nexternal--;
+  end_running(agent);
   if (id->should_pause) end_task(agent, agent);
 }
 

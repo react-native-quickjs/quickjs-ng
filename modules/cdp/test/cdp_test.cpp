@@ -647,6 +647,28 @@ TEST_F(CDPWaitTest, TheBufferOfAMemoryNamesIt) {
   EXPECT_EQ(plain.find("[[WebAssemblyMemory]]"), std::string::npos) << plain;
 }
 
+// A module made before the debugger was enabled runs code that cannot stop: a breakpoint in it is refused, not shown as set.
+// What another program started is not here: the frontend is told where to ask for it, also in what was started from there.
+TEST_F(CDPWaitTest, AStackNamesTheOneOfAnotherProgramThatLedToIt) {
+  static QJSCDPAgent *agent;
+  static QJSCDPStackId stored;
+  agent = agent_;
+  send(R"J({"id":40,"method":"Debugger.setAsyncCallStackDepth","params":{"maxDepth":4}})J");
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "outer", JS_NewCFunction(ctx_, [](JSContext *ctx, JSValueConst, int, JSValueConst *) {
+    QJSCDPStackId id = {5, "7.1", false};
+    qjs_cdp_external_task_started(agent, &id);
+    stored = qjs_cdp_store_stack(agent, ctx, "inner");
+    qjs_cdp_external_task_finished(agent, &id);
+    return JS_UNDEFINED;
+  }, "outer", 0));
+  JS_FreeValue(ctx_, global);
+  run("function f() { outer(); } f(); 0", "stacks.js");
+  ASSERT_NE(stored.id, 0u);
+  send(R"J({"id":41,"method":"Debugger.getStackTrace","params":{"stackTraceId":{"id":")J" + std::to_string(stored.id) + "\"}}}");
+  EXPECT_NE(find(R"J("id":41)J").find(R"J("parentId":{"id":"5","debuggerId":"7.1"})J"), std::string::npos) << find(R"J("id":41)J");
+}
+
 // A module is compiled without places to stop as long as nobody debugs. It gets them later, with its instances and those that it calls.
 TEST_F(CDPWaitTest, AModuleFromBeforeTheDebuggerStops) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;

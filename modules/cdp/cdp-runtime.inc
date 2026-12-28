@@ -376,6 +376,22 @@ static uint32_t running_stack(const QJSCDPAgent *agent) {
   return agent->nrunning ? agent->running[agent->nrunning - 1] : 0;
 }
 
+/* The stack of another program that led to what runs, or NULL. */
+static const ExternalStack *outer_stack(const QJSCDPAgent *agent) {
+  const ExternalStack *e = agent->nexternal ? &agent->external[agent->nexternal - 1] : NULL;
+  return e && e->running == agent->nrunning ? e : NULL;
+}
+
+/* A Runtime.StackTraceId: what the frontend can ask for. `debugger` is NULL for a stack of this program. */
+static Json *stack_id(uint32_t id, const char *debugger) {
+  Json *t = json_object();
+  char name[16];
+  snprintf(name, sizeof(name), "%u", (unsigned)id);
+  json_set_string(t, "id", name);
+  if (debugger) json_set_string(t, "debuggerId", debugger);
+  return t;
+}
+
 /* The stack `id` and what led to it, `depth` of them. */
 static Json *stored_trace(QJSCDPAgent *agent, uint32_t id, int depth) {
   Json *first = NULL, *last = NULL;
@@ -391,21 +407,15 @@ static Json *stored_trace(QJSCDPAgent *agent, uint32_t id, int depth) {
     else
       first = trace;
     last = trace;
+    if (s->outer_debugger) json_set(trace, "parentId", stack_id(s->outer, s->outer_debugger));
     /* an older one may have made room, and its place may be taken */
     s = s->parent && s->parent != s->id ? async_stack(agent, s->parent) : NULL;
   }
-  if (s && last) {
-    /* the frontend can ask for the rest */
-    Json *more = json_object();
-    char name[16];
-    snprintf(name, sizeof(name), "%u", (unsigned)s->id);
-    json_set_string(more, "id", name);
-    json_set(last, "parentId", more);
-  }
+  if (s && last) json_set(last, "parentId", stack_id(s->id, NULL)); /* the frontend can ask for the rest */
   return first;
 }
 
-/* A Runtime.StackTrace of what runs. NULL: nothing does. */
+/* A Runtime.StackTrace of what runs. NULL: nothing does. Without `async` it only names what led to it. */
 static Json *stack_trace(
     QJSCDPAgent *agent, JSContext *ctx, int skip, int max, bool async) {
   Json *frames = capture_frames(agent, ctx, skip, max);
@@ -420,6 +430,12 @@ static Json *stack_trace(
   Json *t = json_object();
   json_set(t, "callFrames", frames);
   json_set(t, "parent", parent);
+  if (agent->async_depth && !parent) {
+    const ExternalStack *outer = outer_stack(agent);
+    const AsyncStack *before = async_stack(agent, running_stack(agent));
+    if (outer) json_set(t, "parentId", stack_id(outer->id, outer->debugger));
+    else if (before) json_set(t, "parentId", stack_id(before->id, NULL));
+  }
   return t;
 }
 
@@ -1128,12 +1144,8 @@ static void report_message(Session *s, Message *m, bool preview) {
       Json *t = json_copy(m->trace);
       if (!keeps_async(m->type) && json_get(t, "parent")) {
         /* only where to ask for what was before */
-        Json *before = json_object();
-        char name[16];
-        snprintf(name, sizeof(name), "%u", (unsigned)m->behind);
-        json_set_string(before, "id", name);
         json_remove(t, "parent");
-        json_set(t, "parentId", before);
+        json_set(t, "parentId", stack_id(m->behind, NULL));
       }
       json_set(p, "stackTrace", t);
     }

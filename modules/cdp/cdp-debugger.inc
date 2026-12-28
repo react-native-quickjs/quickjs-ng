@@ -817,6 +817,7 @@ static bool path_in_box(QJSCDPAgent *agent, JSContext *ctx, int group) {
 static void drop_stack(AsyncStack *s) {
   json_free(s->frames);
   free(s->own);
+  free(s->outer_debugger);
   memset(s, 0, sizeof(*s));
 }
 
@@ -868,7 +869,8 @@ static uint32_t record_stack(
   const char *name = own ? own : what;
   Json *frames = agent->stacks ? capture_frames(agent, ctx, skip, trace_limit(agent)) : NULL;
   const AsyncStack *up = async_stack(agent, running_stack(agent));
-  if (!frames || (!frames->first && !up)) {
+  const ExternalStack *outer = outer_stack(agent);
+  if (!frames || (!frames->first && !up && !outer)) {
     json_free(frames);
     free(own);
     return 0;
@@ -888,6 +890,10 @@ static uint32_t record_stack(
   s->what = name;
   s->own = own;
   s->frames = frames;
+  if (outer) {
+    s->outer = outer->id;
+    s->outer_debugger = copy_string(outer->debugger);
+  }
   if (++agent->nstacks > agent->max_stacks) keep_stacks(agent, (agent->max_stacks + 1) / 2);
   return s->id;
 }
@@ -1008,7 +1014,7 @@ static void set_async_depth(Session *s, int depth) {
     for (int i = 0; agent->stacks && i < MAX_ASYNC_STACKS; i++)
       drop_stack(&agent->stacks[i]);
     agent->nstacks = 0;
-    agent->nrunning = agent->ntasks = 0;
+    agent->nrunning = agent->ntasks = agent->nexternal = 0;
   }
   agent->async_depth = most;
   if (agent->client.async_depth_changed)
@@ -1028,7 +1034,8 @@ void qjs_cdp_async_task_scheduled(
   if (agent->async_depth) {
     AsyncTask *t = find_task(agent, task);
     char *own = copy_string(name ? name : "");
-    const uint32_t id = own ? record_stack(agent, ctx, NULL, own, 0) : 0;
+    const uint32_t id = own && ctx ? record_stack(agent, ctx, NULL, own, 0) : 0;
+    if (!ctx) free(own);
     if (id && (t || grow(&agent->tasks, agent->ntasks, sizeof(AsyncTask)))) {
       if (!t) t = &agent->tasks[agent->ntasks++];
       t->task = task;
@@ -1361,15 +1368,8 @@ static bool pause_here(
       Json *before = stored_trace(agent, running_stack(agent), agent->async_depth);
       if (before) json_set(p, "asyncStackTrace", before);
     }
-    const ExternalStack *up = agent->nexternal ? &agent->external[agent->nexternal - 1] : NULL;
-    if (up && up->running == agent->nrunning) {
-      Json *t = json_object();
-      char id[24];
-      snprintf(id, sizeof(id), "%u", (unsigned)up->id);
-      json_set_string(t, "id", id);
-      json_set_string(t, "debuggerId", up->debugger);
-      json_set(p, "asyncStackTraceId", t);
-    }
+    const ExternalStack *up = outer_stack(agent);
+    if (up) json_set(p, "asyncStackTraceId", stack_id(up->id, up->debugger));
     send_event(s, "Debugger.paused", p);
   }
   for (int i = 0; i < agent->nplaces; i++) agent->places[i].hit = false;

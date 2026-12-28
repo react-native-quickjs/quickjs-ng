@@ -164,7 +164,7 @@ char *qjs_cdp_capture_stack_trace(QJSCDPAgent *agent, int frames_to_skip);
    timer, so that a pause in it shows where that was (asynchronous stacks). The
    agent follows promises by itself. `task` is any address that stands for the
    task; `name` is what the frontend shows, such as "setTimeout". A task that is
-   `recurring` stays known until it is canceled. Calls cost nothing while no
+   `recurring` stays known until it is canceled. `ctx` is NULL if no program asked for it. Calls cost nothing while no
    frontend asked for such stacks. JS thread only. */
 void qjs_cdp_async_task_scheduled(
     QJSCDPAgent *agent, JSContext *ctx, const char *name, const void *task,

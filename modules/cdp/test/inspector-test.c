@@ -743,7 +743,7 @@ FUNCTION(schedule_with_stack) {
   t->group = group_of(r, ctx);
   t->func = JS_DupValue(ctx, ARG(0));
   t->async = true;
-  qjs_cdp_async_task_scheduled(r->agent, ctx, name, t, false);
+  qjs_cdp_async_task_scheduled(r->agent, JS_ToBool(ctx, ARG(2)) ? NULL : ctx, name, t, false);
   free(name);
   append(r, t);
   return JS_UNDEFINED;
