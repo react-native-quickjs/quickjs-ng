@@ -112669,6 +112669,13 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
                                  JS_CLASS_ERROR);
     if (JS_IsException(obj))
         return obj;
+#if QJS_EMBED
+    if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_message, js_new_string8(ctx, "All promises were rejected"),
+                               JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+#endif
     if (JS_DefinePropertyValueConst(ctx, obj, JS_ATOM_errors, errors,
                                     JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
         JS_FreeValue(ctx, obj);
