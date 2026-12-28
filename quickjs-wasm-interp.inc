@@ -398,6 +398,7 @@ static __attribute__((noinline)) void jw_test_walk(JSRuntime *rt, const JWSlot *
 static __attribute__((noinline)) int jw_stop(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
     JSContext *ctx = in->own->ctx;
+    JWOut o = { .in = in, .slots = fp, .pc = pc + 1 };
 
     ctx->rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;
 #if JW_TEST_ENV
@@ -408,8 +409,11 @@ static __attribute__((noinline)) int jw_stop(JWInstance *in, JWSlot *fp, const J
 #endif
     if (ctx->debug_trace == NULL || !js_atomic_load_relaxed(&ctx->debug_trace_armed))
         return 0;
+    /* what is evaluated at the stop has these frames in its backtraces */
+    jw_out(ctx->rt, &o, __builtin_frame_address(0));
     if (ctx->debug_trace(ctx, JS_ATOM_NULL, JS_ATOM_NULL, 1, (int)pc[1].x + 1, 0, ctx->debug_trace_opaque) != 0 && !JS_HasException(ctx))
         JS_ThrowInternalError(ctx, "aborted by debugger");
+    ctx->rt->wasm->out = o.prev;
     return JS_HasException(ctx);
 }
 

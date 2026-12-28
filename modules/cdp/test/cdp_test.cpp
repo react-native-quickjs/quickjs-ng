@@ -866,7 +866,8 @@ TEST_F(CDPWaitTest, AFrameOfWebAssemblyHasScopesAndEvaluations) {
       R"J({"id":7,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","throwOnSideEffect":true,"expression":"$x.value + 1"}})J",
       R"J({"id":8,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","throwOnSideEffect":true,"expression":"globalThis.seen = 1"}})J",
       R"J({"id":9,"method":"Debugger.evaluateOnCallFrame","params":{"callFrameId":"0","expression":"$y"}})J",
-      R"J({"id":10,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":1,"variableName":"$x","newValue":{"value":4}}})J"};
+      R"J({"id":10,"method":"Debugger.setVariableValue","params":{"callFrameId":"0","scopeNumber":1,"variableName":"$x","newValue":{"value":4}}})J",
+      R"J({"id":11,"method":"Runtime.evaluate","params":{"expression":"new Error('here').stack"}})J"};
   EXPECT_EQ(run("f(2, 0) + f(3, 9)", "call.js"), 15);
   const std::string paused = find("Debugger.paused");
   EXPECT_NE(paused.find(R"J("type":"wasm-expression-stack")J"), std::string::npos) << paused;
@@ -878,6 +879,66 @@ TEST_F(CDPWaitTest, AFrameOfWebAssemblyHasScopesAndEvaluations) {
   EXPECT_NE(find(R"J("id":8)J").find("side-effect"), std::string::npos) << find(R"J("id":8)J");
   EXPECT_NE(find(R"J("id":9)J").find("$y is not defined"), std::string::npos) << find(R"J("id":9)J");
   EXPECT_NE(find(R"J("id":10)J").find("error"), std::string::npos) << find(R"J("id":10)J");
+  EXPECT_NE(find(R"J("id":11)J").find("wasm-function[0]"), std::string::npos) << find(R"J("id":11)J");
+}
+
+// A breakpoint on the line of a loop stops in front of it, and in each turn only where the variable itself is asked for.
+TEST_F(CDPWaitTest, ABreakpointOnTheLineOfALoopStopsOnce) {
+  send(R"J({"id":3,"method":"Debugger.setBreakpointByUrl","params":{"url":"once.js","lineNumber":1}})J");
+  send(R"J({"id":4,"method":"Debugger.setBreakpointByUrl","params":{"url":"in.js","lineNumber":1}})J");
+  send(R"J({"id":5,"method":"Debugger.setBreakpointByUrl","params":{"url":"turns.js","lineNumber":1,"columnNumber":11}})J");
+  EXPECT_EQ(run("var n = 0;\nfor (const v of [1, 2, 3]) n += v;\nn", "once.js"), 6);
+  EXPECT_EQ(pauses(), 1);
+  EXPECT_EQ(run("var n = 0;\nfor (const [k] in {a: 1, b: 2}) n++;\nn", "in.js"), 2);
+  EXPECT_EQ(pauses(), 2);
+  EXPECT_EQ(run("var n = 0;\nfor (const v of [1, 2, 3]) n += v;\nn", "turns.js"), 6);
+  EXPECT_EQ(pauses(), 5);
+}
+
+// The text of a module: names, a label where one is used, numbers, and where each line starts.
+TEST_F(CDPWaitTest, AModuleOfWebAssemblyHasAText) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run("new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,6,1,96,1,127,1,127, 2,7,1,1,109,1,102,0,0, 3,2,1,0, 5,3,1,0,1,"
+      " 7,8,1,4,109,34,105,110,0,1, 10,37,1,35,1,1,124, 2,64,32,0,13,0,3,64,11,11, 68,154,153,153,153,153,153,185,63,33,1,"
+      " 32,0,40,0,4,26, 32,0,16,0, 11])); 1", "module.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  send(R"J({"id":3,"method":"Debugger.disassembleWasmModule","params":{"scriptId":")J" + parsed.substr(at, parsed.find('"', at) - at) + R"J("}})J");
+  const std::string text = find(R"J("id":3)J");
+  for (const char *part : {R"J("(module","  (func $m.f (;0;) (import \"m\" \"f\") (param i32) (result i32))","  (memory $memory0 1)",)J",
+                           R"J("  (func $m_in (;1;) (export \"m\\\"in\") (param $var0 i32) (result i32)","    (local $var1 f64)","    block $label0",)J",
+                           R"J("      local.get $var0","      br_if $label0","      loop","      end","    end $label0","    f64.const 0.1",)J",
+                           R"J("    i32.load offset=4 align=1","    drop","    local.get $var0","    call $m.f","  )",")"])J",
+                           R"J("bytecodeOffsets":[0,19,32,48,48,51,)J", R"J("totalNumberOfLines":20)J", R"J("functionBodyOffsets":[51,83])J"})
+    EXPECT_NE(text.find(part), std::string::npos) << part << "\n" << text;
+  EXPECT_EQ(text.find("streamId"), std::string::npos);
+}
+
+// A long text comes in parts, each from the start of a function, until one is empty.
+TEST_F(CDPWaitTest, TheTextOfALargeModuleComesInParts) {
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  run("const leb = n => [n & 127 | 128, n >> 7 & 127 | 128, n >> 14], body = [...leb(60002), 0, ...Array(60000).fill(1), 11];"
+      "new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 3,4,3,0,0,0, 10,...leb(180016),3,...body,...body,...body])); 1", "large.js");
+  const std::string parsed = find("\"WebAssembly\"");
+  ASSERT_NE(parsed, "");
+  const size_t at = parsed.find(R"J("scriptId":")J") + 12;
+  send(R"J({"id":3,"method":"Debugger.disassembleWasmModule","params":{"scriptId":")J" + parsed.substr(at, parsed.find('"', at) - at) + R"J("}})J");
+  const std::string more = R"J(,"method":"Debugger.nextWasmDisassemblyChunk","params":{"streamId":"0"}})J";
+  for (const char *id : {"4", "5", "6"}) send(std::string(R"J({"id":)J") + id + more);
+  auto lines = [&](const std::string &m) {
+    int n = 0;
+    for (size_t i = m.find("    nop"); i != std::string::npos; i = m.find("    nop", i + 1)) n++;
+    return n;
+  };
+  const std::string first = find(R"J("id":3)J"), second = find(R"J("id":4)J");
+  EXPECT_NE(first.find(R"J("streamId":"0")J"), std::string::npos);
+  EXPECT_NE(first.find(R"J("totalNumberOfLines":180008)J"), std::string::npos);
+  EXPECT_EQ(lines(first), 120000);
+  EXPECT_EQ(lines(second), 60000);
+  EXPECT_NE(second.find(R"J("lines":["  (func $func2",)J"), std::string::npos);
+  EXPECT_NE(find(R"J("id":5)J").find(R"J("lines":[])J"), std::string::npos) << find(R"J("id":5)J");
+  EXPECT_NE(find(R"J("id":6)J").find("No chunks available"), std::string::npos) << find(R"J("id":6)J");
 }
 
 static int hits(const std::string &profile, const std::string &name) {
