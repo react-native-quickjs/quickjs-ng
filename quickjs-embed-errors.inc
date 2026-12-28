@@ -191,9 +191,12 @@ static JSObject *js_awaiting(JSObject *promise, JSAsyncFunctionData **waiter, in
     if (JS_IsObject(e->argv[JR_HANDLER]) && (p = JS_VALUE_GET_OBJ(e->argv[JR_HANDLER]))->class_id == JS_CLASS_C_FUNCTION_DATA) {
         JSCFunctionDataRecord *r = p->u.c_function_data_record;
 
-        if (r->func != js_promise_all_resolve_element || (r->magic & 3) != 0 || !JS_IsObject(r->data[3]) || JS_VALUE_GET_TAG(r->data[1]) != JS_TAG_INT)
+        /* the function is for one element, or for all, and then the reaction has the place */
+        const JSValue at = JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT ? e->argv[JR_RESOLVE] : r->data[1];
+
+        if (r->func != js_promise_all_resolve_element || (r->magic & 3) != 0 || !JS_IsObject(r->data[3]) || JS_VALUE_GET_TAG(at) != JS_TAG_INT)
             return NULL;
-        *index = JS_VALUE_GET_INT(r->data[1]);
+        *index = JS_VALUE_GET_INT(at);
         p = JS_VALUE_GET_OBJ(r->data[3]);
         return p->class_id == JS_CLASS_PROMISE_RESOLVE_FUNCTION ? js_promise_of(p->u.promise_function_data->promise) : NULL;
     }
