@@ -2494,6 +2494,9 @@ typedef struct JSFunctionBytecode {
     uint8_t args_captured : 1;
     uint8_t has_stops : 1; /* parsed for a debugger: compiled code would run over its stops, so it has none */
     uint8_t is_builtin : 1; /* a function of the engine that is written in JavaScript: its text is that of a native one */
+#if QJS_REGVM
+    uint8_t argc_seen : 2;  /* js_sees_argc: 0 not asked yet, 1 no, 2 yes */
+#endif
 #if JS_ENABLE_DEBUGGER
     uint8_t quiet : 2;      /* 0, or JS_QUIET_CODE, _CALL or _RECEIVER */
 #endif
@@ -19640,10 +19643,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
         case JS_CLASS_ARRAY_ITERATOR:    /* u.array_iterator_data, stored inline */
         case JS_CLASS_STRING_ITERATOR:   /* no separate block to account for */
         case JS_CLASS_PROMISE:
+        case JS_CLASS_PROMISE_RESOLVE_FUNCTION:  /* u.promise_function_data, stored inline */
+        case JS_CLASS_PROMISE_REJECT_FUNCTION:
             break;
         case JS_CLASS_PROXY:             /* u.proxy_data */
-        case JS_CLASS_PROMISE_RESOLVE_FUNCTION:  /* u.promise_function_data */
-        case JS_CLASS_PROMISE_REJECT_FUNCTION:   /* u.promise_function_data */
         case JS_CLASS_ASYNC_FROM_SYNC_ITERATOR:  /* u.async_from_sync_iterator_data */
         case JS_CLASS_ASYNC_GENERATOR:   /* u.async_generator_data */
             /* TODO */
@@ -133497,11 +133500,11 @@ static const JSCFunctionListEntry js_async_disposable_stack_proto_funcs[] = {
 
 /* Promise */
 
-/* What the two functions made together share. Each of them holds one count of the promise. */
+/* What the two functions made together share. It is in the block of the resolve function, behind the object, and the reject function holds that one. */
 typedef struct JSPromiseFunctionData {
-    int ref_count;
-    bool already_resolved;
     JSValue promise;
+    JSObject *resolve;
+    bool already_resolved;
 } JSPromiseFunctionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -133841,77 +133844,76 @@ then_done:
     return res;
 }
 
-static int js_create_resolving_functions(JSContext *ctx,
-                                         JSValue *resolving_funcs,
-                                         JSValueConst promise)
-
+/* The resolve function of `promise`, or the reject function that goes with the resolve function `resolve` */
+static JSValue js_settle_function(JSContext *ctx, JSValueConst promise, JSObject *resolve)
 {
+    const JSClassID class_id = resolve == NULL ? JS_CLASS_PROMISE_RESOLVE_FUNCTION : JS_CLASS_PROMISE_REJECT_FUNCTION;
+    const uint32_t words = resolve == NULL ? (sizeof(JSPromiseFunctionData) + sizeof(JSValue) - 1) / sizeof(JSValue) : 0;
+    JSShape *sh = ctx->settle_shape;
+    JSPromiseFunctionData *d;
     JSValue obj;
-    JSPromiseFunctionData *s;
-    int i;
+    JSObject *p;
 
-    resolving_funcs[0] = JS_UNDEFINED;
+    if (unlikely(sh == NULL || sh->proto != JS_VALUE_GET_OBJ(ctx->function_proto))) {
+        obj = JS_NewObjectProto(ctx, ctx->function_proto);
+        if (JS_IsException(obj) || js_function_set_properties(ctx, obj, JS_ATOM_empty_string, 1)) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+        if (sh != NULL)
+            js_free_shape(ctx->rt, sh);
+        ctx->settle_shape = sh = js_dup_shape(JS_VALUE_GET_OBJ(obj)->shape);
+        JS_FreeValue(ctx, obj);
+    }
+    obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(sh), class_id, NULL, 0, words);
+    if (JS_IsException(obj))
+        return obj;
+    p = JS_VALUE_GET_OBJ(obj);
+    p->prop[0].u.value = js_int32(1);
+    p->prop[1].u.value = JS_AtomToValue(ctx, JS_ATOM_empty_string);
+    if (resolve != NULL) {
+        js_dup(JS_MKPTR(JS_TAG_OBJECT, resolve));
+        d = resolve->u.promise_function_data;
+    } else {
+        d = js_object_record(p);
+        d->promise = js_dup(promise);
+        d->resolve = p;
+        d->already_resolved = false;
+    }
+    p->u.promise_function_data = d;
+    return obj;
+}
+
+static int js_create_resolving_functions(JSContext *ctx, JSValue *resolving_funcs, JSValueConst promise)
+{
     resolving_funcs[1] = JS_UNDEFINED;
-    s = js_malloc(ctx, sizeof(*s));
-    if (!s)
-        return -1;
-    s->ref_count = 1;
-    s->already_resolved = false;
-    s->promise = unsafe_unconst(promise);
-    for(i = 0; i < 2; i++) {
-        JSShape *sh = ctx->settle_shape;
-
-        if (likely(sh != NULL && sh->proto == JS_VALUE_GET_OBJ(ctx->function_proto))) {
-            JSProperty props[2];
-
-            props[0].u.value = js_int32(1);
-            props[1].u.value = JS_AtomToValue(ctx, JS_ATOM_empty_string);
-            obj = JS_NewObjectFromShape(ctx, js_dup_shape(sh), JS_CLASS_PROMISE_RESOLVE_FUNCTION + i, props);
-        } else {
-            obj = JS_NewObjectProtoClass(ctx, ctx->function_proto,
-                                         JS_CLASS_PROMISE_RESOLVE_FUNCTION + i);
-            if (!JS_IsException(obj) && js_function_set_properties(ctx, obj, JS_ATOM_empty_string, 1)) {
-                JS_FreeValue(ctx, obj);
-                obj = JS_EXCEPTION;
-            }
-            if (!JS_IsException(obj) && sh == NULL)
-                ctx->settle_shape = js_dup_shape(JS_VALUE_GET_OBJ(obj)->shape);
-        }
-        if (JS_IsException(obj)) {
-            JS_FreeValue(ctx, resolving_funcs[0]);
-            resolving_funcs[0] = JS_UNDEFINED;
-            break;
-        }
-        s->ref_count++;
-        js_dup(promise);
-        JS_SetOpaqueInternal(obj, s);
-        resolving_funcs[i] = obj;
+    resolving_funcs[0] = js_settle_function(ctx, promise, NULL);
+    if (!JS_IsException(resolving_funcs[0])) {
+        resolving_funcs[1] = js_settle_function(ctx, promise, JS_VALUE_GET_OBJ(resolving_funcs[0]));
+        if (!JS_IsException(resolving_funcs[1]))
+            return 0;
+        JS_FreeValue(ctx, resolving_funcs[0]);
     }
-    if (--s->ref_count == 0)
-        js_free_rt(ctx->rt, s);
-    return i == 2 ? 0 : -1;
+    resolving_funcs[0] = resolving_funcs[1] = JS_UNDEFINED;
+    return -1;
 }
 
-static void js_promise_resolve_function_finalizer(JSRuntime *rt,
-                                                  JSValueConst val)
+static void js_promise_resolve_function_finalizer(JSRuntime *rt, JSValueConst val)
 {
-    JSPromiseFunctionData *s = JS_VALUE_GET_OBJ(val)->u.promise_function_data;
-    if (s) {
-        JSValue promise = s->promise;
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    JSPromiseFunctionData *d = p->u.promise_function_data;
 
-        if (--s->ref_count == 0)
-            js_free_rt(rt, s);
-        JS_FreeValueRT(rt, promise);
-    }
+    if (d != NULL)
+        JS_FreeValueRT(rt, d->resolve == p ? d->promise : JS_MKPTR(JS_TAG_OBJECT, d->resolve));
 }
 
-static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val,
-                                             JS_MarkFunc *mark_func)
+static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
-    JSPromiseFunctionData *s = JS_VALUE_GET_OBJ(val)->u.promise_function_data;
-    if (s) {
-        JS_MarkValue(rt, s->promise, mark_func);
-    }
+    JSObject *p = JS_VALUE_GET_OBJ(val);
+    JSPromiseFunctionData *d = p->u.promise_function_data;
+
+    if (d != NULL)
+        JS_MarkValue(rt, d->resolve == p ? d->promise : JS_MKPTR(JS_TAG_OBJECT, d->resolve), mark_func);
 }
 
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
@@ -134114,23 +134116,81 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
     return js_promise_new1(ctx, new_target, resolving_funcs, true);
 }
 
+#if QJS_REGVM
+/* Whether something in the function's own program depends on how many arguments it got: `arguments`, a rest parameter or an eval */
+static bool js_sees_argc(JSFunctionBytecode *b)
+{
+    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
+
+    if (b->argc_seen != 0)
+        return b->argc_seen == 2;
+    if (b->is_lazy || p == NULL)
+        return true;                        /* its program is not there yet, or not the final one */
+    b->argc_seen = 1;
+    while (p < end) {
+        const int op = *p, sz = regvm_rop_wsize(b->realm->rt->regvm_rop_info, op);
+
+        if (sz < 0 || op == ROP_rest || op == ROP_eval || op == ROP_apply_eval || op == ROP_get_arg_el || op == ROP_apply_arguments ||
+            (op == ROP_special_object && (p[3] == OP_SPECIAL_OBJECT_ARGUMENTS || p[3] == OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS ||
+                                          p[3] == OP_SPECIAL_OBJECT_ARG_COUNT))) {
+            b->argc_seen = 2;
+            return true;
+        }
+        p += 1 + sz;
+    }
+    return false;
+}
+#endif
+
+/* A call of the function with one argument is like one with more. */
+static bool js_takes_one_argument(JSObject *p)
+{
+#if QJS_REGVM
+    JSFunctionBytecode *b;
+
+    if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
+        return false;
+    b = p->u.func.function_bytecode;
+    return b->arg_count <= 1 && !js_sees_argc(b);
+#else
+    return false;
+#endif
+}
+
 static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
                                       int argc, JSValueConst *argv)
 {
     JSValueConst executor;
     JSValue obj;
-    JSValue args[2], ret;
+    JSValue args[2] = { JS_UNDEFINED, JS_UNDEFINED }, ret;
+    bool alone;
 
     executor = argv[0];
     if (check_function(ctx, executor))
         return JS_EXCEPTION;
-    obj = js_promise_new(ctx, new_target, args);
+    /* An executor that takes one parameter and cannot tell that there is another argument gets no reject function. */
+    alone = js_takes_one_argument(JS_VALUE_GET_OBJ(executor));
+    obj = js_promise_new1(ctx, new_target, args, !alone);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
-    ret = JS_Call(ctx, executor, JS_UNDEFINED, 2, vc(args));
+    if (alone) {
+        args[0] = js_settle_function(ctx, obj, NULL);
+        if (JS_IsException(args[0])) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+    }
+    ret = JS_Call(ctx, executor, JS_UNDEFINED, 2 - alone, vc(args));
     if (JS_IsException(ret)) {
         JSValue ret2, error;
         error = JS_GetException(ctx);
+        if (alone) {
+            args[1] = js_settle_function(ctx, obj, JS_VALUE_GET_OBJ(args[0]));
+            if (JS_IsException(args[1])) {
+                JS_FreeValue(ctx, error);
+                goto fail;
+            }
+        }
 #if JS_ENABLE_DEBUGGER
         const bool no_reject = ctx->rt->debug_no_reject;
 
