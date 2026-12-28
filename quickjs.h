@@ -1115,6 +1115,9 @@ typedef struct JSDebugScript {
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
+/* Called when a context is about to be freed, perhaps by a collection: it may not be used any more, and nothing of the engine may be called. */
+typedef void JSDebugContextFunc(const JSContext *ctx, void *opaque);
+JS_EXTERN void JS_SetDebugContextHandler(JSRuntime *rt, JSDebugContextFunc *cb, void *opaque);
 /* WebAssembly modules that are made while this is on call the trace handler in front of each instruction, and their functions are among the frames:
    line 1, and the offset of the instruction in the module plus one as the column. They are interpreted, as long as they are used. */
 JS_EXTERN void JS_SetDebugWasm(JSRuntime *rt, bool on);
@@ -1155,6 +1158,13 @@ typedef struct JSHeapSnapshotOptions {
 } JSHeapSnapshotOptions;
 JS_EXTERN int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInspectWriteFunc *write, void *opaque);
 JS_EXTERN void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name);
+/* The embedder's own objects, while `holds` runs. The first makes a node for one, the second gives that of an object of the program; 0: there is
+   none. An edge from 0 comes from the embedder itself, and one without a name has a number. The last one changes a node: its name, unless that is
+   NULL, `size` more bytes, and 1: it is attached, 2: detached. */
+JS_EXTERN uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size);
+JS_EXTERN uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v);
+JS_EXTERN void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name);
+JS_EXTERN void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached);
 /* The number an object has in snapshots (0: it has none), and the object with a number: undefined if there is none. */
 JS_EXTERN uint64_t JS_GetHeapObjectId(JSValueConst v);
 JS_EXTERN JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id);

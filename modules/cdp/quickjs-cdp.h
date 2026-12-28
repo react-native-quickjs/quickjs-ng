@@ -234,6 +234,9 @@ typedef struct QJSCDPClient {
      own shell sends it. Browsers and node send "Uncaught" and the exception
      beside it, and frontends put the two together. */
   bool message_in_text;
+  /* Code that a debugger can stop in is only interpreted. True: that begins when the first session enables the debugger or asks for coverage,
+     and not with the context. What was compiled before can be stopped in only if the engine was built for a host that keeps the texts. */
+  bool stops_on_demand;
 } QJSCDPClient;
 
 /* To be called before anything is compiled, as qjs_cdp_new(). One agent for a
@@ -248,6 +251,11 @@ typedef struct QJSCDPContextInfo {
 } QJSCDPContextInfo;
 /* Returns the context's id, or 0. The end is qjs_cdp_remove_context(). */
 int qjs_cdp_context_created(QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info);
+/* A context can go in a collection of garbage, without qjs_cdp_remove_context(): the agent notices, and tells the sessions of it here. To be
+   called when code may run again. */
+void qjs_cdp_contexts_collected(QJSCDPAgent *agent);
+/* The debugger can stop in what is compiled from now on, for a client with `stops_on_demand`. */
+void qjs_cdp_make_stops(QJSCDPAgent *agent);
 /* The page goes: all contexts and scripts of the group are forgotten. */
 void qjs_cdp_reset_group(QJSCDPAgent *agent, int group);
 

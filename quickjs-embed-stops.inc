@@ -200,7 +200,7 @@ static void js_stops_keep_state(JSStopSwap *swaps, int count, const JSAsyncFunct
     js_stops_keep(swaps, count, js_code_of(state->frame.cur_func));
 }
 
-bool JS_AddScriptStops(JSContext *ctx, int script_id)
+int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
 {
     JSRuntime *rt = ctx->rt;
     JSScript *s = js_script_by_id(ctx, script_id);
@@ -213,19 +213,20 @@ bool JS_AddScriptStops(JSContext *ctx, int script_id)
     JSDebugWalk walk;
     JSDebugFrame frame;
     int i, j, kind;
-    bool ok;
+    int count = -1;
 
+    *stops = NULL;
     if (!s || !s->text || s->is_eval || !ctx->debug_trace)
-        return false;
+        return -1;
     script = s->obj;
     js_dup(JS_MKPTR(JS_TAG_OBJECT, script));
     pending = JS_GetException(ctx);
     kind = s->is_module ? JS_CODE_MODULE : s->skip ? JS_CODE_FUNCTION : JS_CODE_SCRIPT;
     v = js_embed_compile(ctx, script, NULL, kind, s->line_offset + (kind != JS_CODE_FUNCTION), kind == JS_CODE_FUNCTION ? 0 : s->column_offset, 0);
     top = JS_IsException(v) ? NULL : js_code_of(v);
-    ok = top != NULL;
     if (!top)
         goto done;
+    count = JS_GetDebugStops(ctx, (uint32_t)script_id, stops);
     js_stops_tree(ctx, &made, top);
     if (made.failed)
         goto done;
@@ -328,11 +329,13 @@ done:
     if (!JS_IsUninitialized(pending))
         JS_Throw(ctx, pending);
     JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, script));
-    return ok;
+    return count;
 }
 #else
-bool JS_AddScriptStops(JSContext *ctx, int script_id)
+int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
 {
-    return false;
+    (void)ctx; (void)script_id;
+    *stops = NULL;
+    return -1;
 }
 #endif

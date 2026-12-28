@@ -1196,7 +1196,7 @@ enum { HN_HIDDEN, HN_ARRAY, HN_STRING, HN_OBJECT, HN_CODE, HN_CLOSURE, HN_REGEXP
 enum { HE_CONTEXT, HE_ELEMENT, HE_PROPERTY, HE_INTERNAL, HE_HIDDEN, HE_SHORTCUT, HE_WEAK };
 enum { HT_NONE, HT_GC, HT_STRING, HT_ROPE, HT_BIGINT, HT_NUMBER, HT_WEAK_CELL };  /* what the pointer of a node is */
 
-typedef struct HSNode { uint8_t type, what; uint32_t name, edges; uint64_t id, size; void *ptr; } HSNode;
+typedef struct HSNode { uint8_t type, what, detached; uint32_t name, edges; uint64_t id, size; void *ptr; } HSNode;
 typedef struct HSEdge { uint32_t from, to, name; uint8_t type; } HSEdge;    /* `name` is an index of a string, or a number */
 
 typedef struct HeapSnap {
@@ -1313,6 +1313,7 @@ static uint32_t hs_new_node(HeapSnap *h, int type, uint32_t name, uint64_t id, u
     n = &h->nodes[h->nnodes];
     n->type = (uint8_t)type;
     n->what = (uint8_t)what;
+    n->detached = 0;
     n->name = name;
     n->edges = 0;
     n->id = id ? id : (h->next_extra += 2);
@@ -1838,6 +1839,52 @@ static void hs_held(JSHeapSnapshotSink *sink, JSValueConst v, const char *name)
 }
 void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name) { hs_held(sink, v, name); }
 
+/* Number 0 is the root, which nobody outside asks for. */
+uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    return h->failed ? 0 : hs_new_node(h, HN_NATIVE, hs_cstr(h, name), 0, size, HT_NONE, NULL);
+}
+
+uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    if (h->failed || (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT && JS_VALUE_GET_TAG(v) != JS_TAG_FUNCTION_BYTECODE))
+        return 0;
+    return hs_gc(h, JS_VALUE_GET_PTR(v));
+}
+
+void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+    const uint32_t cur = h->cur;
+
+    if (h->failed || to == 0)
+        return;
+    if (from != 0)
+        h->cur = from;
+    if (name != NULL)
+        hs_edge(h, HE_INTERNAL, hs_cstr(h, name), to);
+    else
+        hs_edge(h, HE_ELEMENT, h->nodes[h->cur].edges + 1, to);
+    h->cur = cur;
+}
+
+void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    if (h->failed || node == 0)
+        return;
+    if (name != NULL)
+        h->nodes[node].name = hs_cstr(h, name);
+    h->nodes[node].size += size;
+    h->counted += size;
+    h->nodes[node].detached = (uint8_t)detached;
+}
+
 static void hs_build(HeapSnap *h)
 {
     JSRuntime *rt = h->rt;
@@ -1988,7 +2035,7 @@ static void hs_write(HeapSnap *h, InspOut *o)
         insp_num(o, n->size);
         insp_puts(o, ",");
         insp_num(o, n->edges);
-        insp_puts(o, ",0\n");
+        insp_puts(o, n->detached == 0 ? ",0\n" : n->detached == 1 ? ",1\n" : ",2\n");
     }
     insp_puts(o, "],\n\"edges\":[");
     for (i = 0; i < h->nedges && !o->failed; i++) {
@@ -3035,6 +3082,7 @@ static int insp_text_unit(const JSRuntime *rt, size_t at)
     const uint8_t *p = rt->debug_text.text;
     uint32_t n;
 
+    at = at > rt->debug_text.skip ? at - rt->debug_text.skip : 0;
     if (at > rt->debug_text.len)
         at = rt->debug_text.len;
     if (rt->debug_text.units == NULL)
@@ -3064,10 +3112,11 @@ static void insp_keep_parts(JSRuntime *rt, const JSFunctionDef *fd, JSDebugFnInf
     if (rt->debug_text.text == NULL)
         return;
     if (fd->is_eval) {
-        f->end = insp_text_unit(rt, rt->debug_text.len);
+        /* the function in a wrapper stands for the whole text, and the code around it for nothing */
+        f->end = rt->debug_text.skip ? 0 : insp_text_unit(rt, rt->debug_text.len);
     } else if (fd->source != NULL) {
-        f->start = insp_text_unit(rt, (const uint8_t *)fd->source - rt->debug_text.text);
-        f->end = insp_text_unit(rt, (const uint8_t *)fd->source - rt->debug_text.text + fd->source_len);
+        f->start = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip));
+        f->end = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip) + fd->source_len);
     }
     if (rt->debug_coverage < 2 || fd->cover_full)
         return;

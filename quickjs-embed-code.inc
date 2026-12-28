@@ -200,7 +200,11 @@ static JSObject *js_new_script(JSContext *ctx, JSSourceText *text, JSValueConst 
         return NULL;
     }
     s->obj = p;
+#if JS_ENABLE_DEBUGGER
+    s->id = rt->embed.last_script_id = (int)++rt->next_script; /* the debugger knows it by the same number */
+#else
     s->id = ++rt->embed.last_script_id;
+#endif
     s->name = js_dup(name);
     s->source_url = s->source_map_url = s->host_data = s->eval_name = s->import_name = JS_UNDEFINED;
     s->text = text;
@@ -294,12 +298,12 @@ static JSScript *js_script_by_id(JSContext *ctx, int id)
 {
     struct list_head *el;
 
-    /* one that is asked for is mostly a late one */
+    /* one that is asked for is mostly a late one. A debugger's own scripts have numbers out of the order. */
     for (el = ctx->rt->embed.scripts.prev; el != &ctx->rt->embed.scripts; el = el->prev) {
         JSScript *s = list_entry(el, JSScript, link);
 
-        if (s->id <= id)
-            return s->id == id ? s : NULL;
+        if (s->id == id)
+            return s;
     }
     return NULL;
 }
@@ -317,14 +321,15 @@ bool JS_GetScriptInfoById(JSContext *ctx, int script_id, QJSScriptInfo *out)
 int JS_GetNextScriptId(JSRuntime *rt, int script_id)
 {
     struct list_head *el;
+    int next = 0;
 
     list_for_each(el, &rt->embed.scripts) {
         JSScript *s = list_entry(el, JSScript, link);
 
-        if (s->id > script_id)
-            return s->id;
+        if (s->id > script_id && (next == 0 || s->id < next))
+            next = s->id;
     }
-    return 0;
+    return next;
 }
 
 JSValue JS_GetScriptSource(JSContext *ctx, int script_id)
@@ -722,6 +727,46 @@ static int js_make_requests(JSContext *ctx, JSModuleDef *m, bool compiled)
     return 0;
 }
 
+#if JS_ENABLE_DEBUGGER
+/* What a debugger is told of a script of the host: its text without what a wrapped function has around it. */
+static void js_script_debug_info(const JSScript *s, JSDebugScript *info)
+{
+    info->id = (uint32_t)s->id;
+    if (s->text)
+        info->source = js_script_text(s, &info->source_len);
+    info->line = s->line_offset + 1;
+    info->col = s->column_offset + 1;
+    info->is_module = s->is_module;
+    info->is_eval = s->is_eval;
+    if (!JS_IsString(s->name))
+        info->filename = info->given_name = "";
+}
+
+static void js_tell_of_script(JSContext *ctx, const JSScript *s, JSDebugScriptFunc *tell, void *opaque)
+{
+    const char *name = JS_AtomToCString(ctx, s->filename);
+    JSDebugScript info = { .ctx = ctx, .filename = name ? name : "", .given_name = name ? name : "" };
+
+    js_script_debug_info(s, &info);
+    tell(&info, opaque);
+    JS_FreeCString(ctx, name);
+}
+
+void JS_TellOfScripts(JSContext *ctx, JSDebugScriptFunc *tell, void *opaque)
+{
+    int id = 0;
+
+    while ((id = JS_GetNextScriptId(ctx->rt, id)) != 0) {
+        const JSScript *s = js_script_by_id(ctx, id);
+
+        if (s->text)
+            js_tell_of_script(ctx, s, tell, opaque);
+    }
+}
+#else
+void JS_TellOfScripts(JSContext *ctx, JSDebugScriptFunc *tell, void *opaque) { (void)ctx; (void)tell; (void)opaque; }
+#endif
+
 /* Compiles the script `obj`, or takes it from `code`. */
 static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, int kind, int line, int column, int flags)
 {
@@ -735,6 +780,18 @@ static JSValue js_embed_compile(JSContext *ctx, JSObject *obj, QJSCode *code, in
     if (code) {
         v = js_read_code(ctx, obj, code->data, code->len, kind);
         code->rejected = JS_IsUninitialized(v);
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(ctx->debug_trace != NULL) && !code->rejected) {
+            /* a debugger needs the places to stop at, which only new code has. The host is told that its code was good. */
+            if (kind == JS_CODE_MODULE)
+                js_free_module_def(ctx, JS_VALUE_GET_PTR(v));
+            else
+                JS_FreeValue(ctx, v);
+            v = JS_UNINITIALIZED;
+        } else if (unlikely(ctx->rt->debug_script != NULL) && !code->rejected) {
+            js_tell_of_script(ctx, s, ctx->rt->debug_script, ctx->rt->debug_script_opaque);
+        }
+#endif
     }
     if (JS_IsUninitialized(v)) {
         JSSourceText *text = e->text;

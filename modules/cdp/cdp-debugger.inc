@@ -234,6 +234,23 @@ static void script_place(const Script *k, int64_t offset, int *line, int *col) {
   while (start < at) *col += next_char(&start, at) >= 0x10000 ? 2 : 1;
 }
 
+static void take_stops(Script *k, const JSDebugStop *stops, int n) {
+  if (n <= 0 || !(k->stops = malloc(sizeof(*stops) * (size_t)n))) return;
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    JSDebugStop *last = m ? &k->stops[m - 1] : NULL;
+    if (last && last->line == stops[i].line && last->col == stops[i].col &&
+        last->func_line == stops[i].func_line &&
+        last->func_col == stops[i].func_col) {
+      /* one place for the frontend: the call at the start of a statement */
+      if (last->kind == 0) last->kind = stops[i].kind;
+    } else {
+      k->stops[m++] = stops[i];
+    }
+  }
+  k->nstops = m;
+}
+
 /* Where the program can stop in the script, in the order of its text. What the
    engine has of code that ran once goes with the code, so the text is compiled
    again when somebody asks later. */
@@ -251,6 +268,21 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     return;
   }
   k->have_stops = true;
+#if QJS_EMBED
+  if (!k->fresh && k->id < JS_DEBUG_OWN_SCRIPTS) {
+    const bool had = JS_HasException(ctx);
+    JSValue outer = had ? JS_GetException(ctx) : JS_UNDEFINED;
+    agent->quiet++;
+    const int added = JS_AddScriptStops(ctx, (int)k->id, &stops);
+    agent->quiet--;
+    if (had) JS_Throw(ctx, outer);
+    if (added >= 0) {
+      take_stops(k, stops, added);
+      js_free(ctx, stops);
+      return;
+    }
+  }
+#endif
   if (!k->fresh && !k->module && k->source) {
     /* an exception of the program's can be on its way */
     const bool had = JS_HasException(ctx);
@@ -277,21 +309,7 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     if (had) JS_Throw(ctx, outer);
   }
   const int n = JS_GetDebugStops(ctx, id, &stops);
-  if (n > 0 && (k->stops = malloc(sizeof(*stops) * (size_t)n))) {
-    int m = 0;
-    for (int i = 0; i < n; i++) {
-      JSDebugStop *last = m ? &k->stops[m - 1] : NULL;
-      if (last && last->line == stops[i].line && last->col == stops[i].col &&
-          last->func_line == stops[i].func_line &&
-          last->func_col == stops[i].func_col) {
-        /* one place for the frontend: the call at the start of a statement */
-        if (last->kind == 0) last->kind = stops[i].kind;
-      } else {
-        k->stops[m++] = stops[i];
-      }
-    }
-    k->nstops = m;
-  }
+  take_stops(k, stops, n);
   js_free(ctx, stops);
   JS_FreeValue(ctx, again);
 }
@@ -665,6 +683,11 @@ static bool on_known_wasm(QJSCDPAgent *agent, const Context *c, const JSDebugScr
 static void on_script(const JSDebugScript *info, void *opaque) {
   QJSCDPAgent *agent = opaque;
   Context *c = agent->dead ? NULL : context_of(agent, info->ctx);
+  if (agent->nscripts != 0 && info->id < JS_DEBUG_OWN_SCRIPTS) {
+    /* one that got its stops later is told of again */
+    const Script *known = script_by_id(agent, info->id);
+    if (known && !known->internal) return;
+  }
   if (agent->hidden_scripts || !c) {
     Script *h = &agent->hidden[agent->next_hidden++ % countof(agent->hidden)];
     h->id = info->id;
@@ -1962,6 +1985,7 @@ static void send_debugger_id(Session *s, int id) {
 static void start_debugger(Session *s) {
   QJSCDPAgent *agent = s->agent;
   s->debugger_enabled = true;
+  qjs_cdp_make_stops(agent);
   update_armed(agent);
   watch_exceptions(agent);
   s->only_asker = s->shared;

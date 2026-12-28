@@ -20,9 +20,9 @@ static uint32_t start_recording(Session *s) {
   return ctx ? JS_StartCPUProfile(ctx, (uint32_t)s->sampling_interval) : 0;
 }
 
-/* The engine does not know what modules of WebAssembly are called here: it leaves their `url` empty. */
-static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
-  static const char mark[] = "\"scriptId\":\"", empty[] = "\",\"url\":\"";
+/* The engine does not know what scripts are called here: it gives the name they came with, and none for modules of WebAssembly. */
+static char *with_urls(const Session *s, const char *text, size_t *len) {
+  static const char mark[] = "\"scriptId\":\"", mark2[] = "\",\"url\":\"";
   DynBuf b;
   dbuf_init(&b);
   /* no name looks like the mark, as its quotes have a backslash */
@@ -34,13 +34,15 @@ static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
     }
     char *end;
     const uint32_t id = (uint32_t)strtoul(at + sizeof(mark) - 1, &end, 10);
-    const Script *k = id && strncmp(end, empty, sizeof(empty) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
+    const Script *k = id && strncmp(end, mark2, sizeof(mark2) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
     at = end;
-    if (k && k->wasm && k->url) at += sizeof(empty) - 2;
+    if (k && !k->internal && k->url) at += sizeof(mark2) - 2;
     dbuf_put(&b, p, (size_t)(at - p));
     if (at != end) {
       json_write_string(&b, k->url, strlen(k->url));
-      at += 2;
+      for (at++; *at && *at != '"'; at++)
+        if (*at == '\\' && at[1]) at++;
+      if (*at) at++;
     }
   }
   if (dbuf_error(&b)) {
@@ -56,7 +58,7 @@ static Json *stop_recording(Session *s, uint32_t recording) {
   size_t len = 0;
   JSContext *ctx = any_context(s);
   char *text = ctx && recording ? JS_StopCPUProfile(ctx, recording, &len) : NULL;
-  char *named = text ? with_wasm_urls(s, text, &len) : NULL;
+  char *named = text ? with_urls(s, text, &len) : NULL;
   Json *j = named ? json_text(J_RAW, named, len) : NULL;
   free(named);
   JS_FreeInspectText(text);
@@ -249,6 +251,7 @@ static void profiler_start_coverage(Session *s, int id, const Json *params) {
   s->coverage = true;
   s->coverage_counts = json_get_bool(params, "callCount", false);
   s->coverage_blocks = json_get_bool(params, "detailed", false);
+  qjs_cdp_make_stops(s->agent);
   if (ctx) JS_SetDebugCoverage(ctx, s->coverage_blocks ? 2 : 1);
   Json *r = json_object();
   set_seconds(r);

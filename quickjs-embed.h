@@ -565,12 +565,18 @@ JS_EXTERN void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q,
 JS_EXTERN int JS_FindObjects(JSContext *ctx,
                              bool (*wanted)(void *opaque, JSValueConst obj),
                              void *opaque, JSValue **out);
-/* For a debugger that comes later than the code: compiles a script again, with a
-   call of the trace handler at each statement, and gives the new code to those
-   of its functions in `ctx` that do not run now. The JSDebugScriptFunc hears of
-   it as of a new script. False: it has none, or no text. Runs a full
+/* For a debugger that comes later than the code: tells of all scripts that have
+   a text, as if they were compiled in `ctx`. */
+JS_EXTERN void JS_TellOfScripts(JSContext *ctx, JSDebugScriptFunc *tell,
+                                void *opaque);
+/* Compiles a script again, with a call of the trace handler at each statement,
+   and gives the new code to those of its functions in `ctx` that do not run now
+   and have none. The JSDebugScriptFunc hears of it once more, by its number.
+   Returns the places as JS_GetDebugStops() does, or -1: there is no such
+   script, it has no text, or no trace handler is there. Runs a full
    collection. */
-JS_EXTERN bool JS_AddScriptStops(JSContext *ctx, int script_id);
+JS_EXTERN int JS_AddScriptStops(JSContext *ctx, int script_id,
+                                JSDebugStop **stops);
 /* Calls func with no arguments, in its own context. */
 JS_EXTERN int JS_EnqueueFunction(JSContext *ctx, QJSJobQueue *q,
                                  JSValueConst func);
