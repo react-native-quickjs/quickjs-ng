@@ -151,6 +151,36 @@ static void held(JSRuntime *rt)
 }
 
 #ifdef QJS_EMBED
+// JS_IsDenseArray: a plain value for each index below the length, and nothing runs to find out
+static void dense(JSRuntime *rt)
+{
+    static const struct { const char *src; bool want; } cases[] = {
+        { "[]", true }, { "[1, 2, 3]", true }, { "[1.5, 2.5]", true }, { "[1, 'a', {}, undefined, null]", true },
+        { "Array.from({ length: 1000 }, (_, i) => i)", true }, { "Object.assign([1, 2], { name: 1 })", true },
+        { "Object.freeze([1, 'a'])", true }, { "[1, 2, 3].slice(1)", true }, { "new (class extends Array {})(1, 2)", true },
+        { "[1, , 3]", false }, { "new Array(5)", false }, { "(() => { const a = [1, 2]; a.length = 5; return a; })()", false },
+        { "(() => { const a = [1, 2, 3]; delete a[1]; return a; })()", false },
+        { "Object.defineProperty([1, 2], 0, { get() { ran = 1; return 1; } })", false },
+        { "new Proxy([1, 2], { get() { ran = 1; }, getOwnPropertyDescriptor() { ran = 1; } })", false },
+        { "({ length: 1, 0: 1 })", false }, { "new Uint8Array(3)", false }, { "(function () { return arguments; })(1, 2)", false },
+        { "'abc'", false }, { "5", false }, { "null", false },
+    };
+    JSContext *ctx = JS_NewContext(rt);
+
+    eval(ctx, "globalThis.ran = 0; 0");
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        JSValue v = eval(ctx, cases[i].src);
+
+        if (JS_IsDenseArray(v) != cases[i].want) {
+            fprintf(stderr, "JS_IsDenseArray(%s) is not %d\n", cases[i].src, cases[i].want);
+            abort();
+        }
+        JS_FreeValue(ctx, v);
+    }
+    assert(JS_VALUE_GET_INT(eval(ctx, "ran")) == 0);
+    JS_FreeContext(ctx);
+}
+
 static JSValue end_job(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JS_EndJob(JS_GetRuntime(ctx));
@@ -267,6 +297,7 @@ int main(void)
     held(rt);
 #ifdef QJS_EMBED
     jobs(rt);
+    dense(rt);
 #endif
 
 #if defined(QJS_JIT) && QJS_JIT

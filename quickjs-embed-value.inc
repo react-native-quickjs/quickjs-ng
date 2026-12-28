@@ -78,6 +78,20 @@ QJSKind JS_GetKind(JSValueConst v)
     return QJS_KIND_OBJECT;
 }
 
+bool JS_IsDenseArray(JSValueConst v)
+{
+    JSObject *p;
+    JSValue len;
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return false;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_ARRAY || (!p->fast_array && !js_array_is_frozen(p)) || (p->fast_array && p->holey))
+        return false;
+    len = p->prop[0].u.value;
+    return JS_VALUE_GET_TAG(len) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(len) == js_array_held(p);
+}
+
 /* The function that `constructor` names in the first object of the chain that has such a property; no user code runs. */
 static JSValueConst js_known_constructor(JSObject *p)
 {
