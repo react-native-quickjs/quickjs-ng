@@ -1248,6 +1248,63 @@ JSValue evalWithin(JSContext *ctx, JSValueConst, int argc, JSValueConst *argv) {
       ctx, level, scope, text.c_str(), text.size(), "<within>");
 }
 
+// A loop that is interrupted is the place, whatever its first instruction is
+// and also when none of them could be asked for otherwise; not the call before
+// it, nor what comes behind it. So it is for code that was written and read,
+// and every form of it can be written.
+TEST_F(DebuggerTest, AnInterruptedLoopIsThePlaceInWrittenCode) {
+  struct Seen {
+    int total, wrong;
+  } seen;
+  const char *loops[] = {
+      "while (true);",
+      "for (;;) x;",
+      "do x; while (true);",
+      "for (;;) { x = null; }",
+      "do { x = null; i = i + 1 | 0; if (i & 1) x = i; g.x = x; } while (true);",
+      "while (true) i = i + 1 | 0;",
+      "for (var k = 0; k >= 0; k = k + 1 & 1023) i = i + k | 0;",
+  };
+  const int forms[] = {-1, 0, JS_WRITE_OBJ_STRIP_SOURCE,
+                       JS_WRITE_OBJ_STRIP_SOURCE | JS_WRITE_OBJ_PACK};
+  JS_SetInterruptHandler(
+      rt_,
+      [](JSContext *ctx, void *opaque) {
+        Seen *s = static_cast<Seen *>(opaque);
+        JSDebugFrameInfo f;
+        if (JS_GetFrameInfoAtLevel(ctx, 0, &f) == 0) s->wrong += f.line != 3;
+        return ++s->total >= 100 ? 1 : 0;
+      },
+      &seen);
+  for (const char *loop : loops) {
+    const std::string code =
+        std::string("function g() { return 0; }\nfunction f() { var i = g(), x = 1;\n") +
+        loop + "\n  g(); return x; }\nf()";
+    for (int form : forms) {
+      seen = {0, 0};
+      JSValue v = JS_Eval(ctx_, code.c_str(), code.size(), "<loop>",
+                          JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+      ASSERT_FALSE(JS_IsException(v)) << loop;
+      if (form >= 0) {
+        size_t size = 0;
+        uint8_t *written =
+            JS_WriteObject(ctx_, &size, v, JS_WRITE_OBJ_BYTECODE | form);
+        JS_FreeValue(ctx_, v);
+        ASSERT_TRUE(written != nullptr) << loop << " " << form;
+        v = JS_ReadObject(ctx_, written, size, JS_READ_OBJ_BYTECODE);
+        js_free(ctx_, written);
+        ASSERT_FALSE(JS_IsException(v)) << loop << " " << form;
+      }
+      v = JS_EvalFunction(ctx_, v);
+      EXPECT_TRUE(JS_IsException(v)) << loop;
+      JS_FreeValue(ctx_, JS_GetException(ctx_));
+      EXPECT_EQ(seen.total, 100) << loop << " " << form;
+      EXPECT_EQ(seen.wrong, 0) << loop << " " << form;
+    }
+  }
+  JS_SetInterruptHandler(rt_, nullptr, nullptr);
+}
+
 // Code that a debugger evaluates belongs to the frame it ran in: neither it nor
 // a function that it made can be saved.
 TEST_F(DebuggerTest, AnEvaluationIsNeverSaved) {
