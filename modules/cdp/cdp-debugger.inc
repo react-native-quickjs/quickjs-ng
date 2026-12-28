@@ -3034,6 +3034,7 @@ static void debugger_wasm_bytes(Session *s, int id, const Json *params) {
   send_result(s, id, r);
 }
 
+#if QJS_CDP_WASM_TEXT
 /* The text of a module. What does not fit into the answer is asked for with the number of the stream. */
 static void debugger_wasm_text(Session *s, int id, const Json *params) {
   const char *name = json_get_string(params, "scriptId");
@@ -3094,3 +3095,4 @@ static void debugger_wasm_more(Session *s, int id, const Json *params) {
   }
   send_error(s, id, "No chunks available for stream");
 }
+#endif

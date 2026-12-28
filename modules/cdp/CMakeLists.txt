@@ -14,6 +14,7 @@ add_library(qjs_cdp STATIC "${CMAKE_CURRENT_LIST_DIR}/quickjs-cdp.c")
 # the name the target had in react-native-quickjs
 add_library(quickjs_cdp ALIAS qjs_cdp)
 target_include_directories(qjs_cdp PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_LIST_DIR}>")
-target_compile_definitions(qjs_cdp PRIVATE _GNU_SOURCE)
+option(QJS_CDP_WASM_TEXT "DevTools can show WebAssembly modules as text (40 to 70 KB)" ON)
+target_compile_definitions(qjs_cdp PRIVATE _GNU_SOURCE PUBLIC QJS_CDP_WASM_TEXT=$<BOOL:${QJS_CDP_WASM_TEXT}>)
 target_link_libraries(qjs_cdp PUBLIC ${QJS_ENGINE_TARGET})
 set_target_properties(qjs_cdp PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)

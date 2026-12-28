@@ -896,6 +896,7 @@ TEST_F(CDPWaitTest, ABreakpointOnTheLineOfALoopStopsOnce) {
   EXPECT_EQ(pauses(), 5);
 }
 
+#if !defined(QJS_CDP_WASM_TEXT) || QJS_CDP_WASM_TEXT
 // The text of a module: names, a label where one is used, numbers, and where each line starts.
 TEST_F(CDPWaitTest, AModuleOfWebAssemblyHasAText) {
   if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
@@ -961,6 +962,7 @@ TEST_F(CDPWaitTest, TheTextOfALargeModuleComesInParts) {
   EXPECT_NE(find(R"J("id":5)J").find(R"J("lines":[])J"), std::string::npos) << find(R"J("id":5)J");
   EXPECT_NE(find(R"J("id":6)J").find("No chunks available"), std::string::npos) << find(R"J("id":6)J");
 }
+#endif
 
 static int hits(const std::string &profile, const std::string &name) {
   const size_t at = profile.find("\"functionName\":\"" + name + "\"");
