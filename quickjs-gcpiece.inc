@@ -350,8 +350,32 @@ static void gcp_keeps_up(JSRuntime *rt, size_t before, size_t now, size_t alive)
     rt->gc_last = true;
 }
 
-/* The chunks that the nursery has taken in all: how much the program has made. */
-static inline uint64_t gcp_made(JSRuntime *rt) { return rt->nursery != NULL ? rt->nursery->cnt[13] : 0; }
+/* Whether the nursery has never given out anything: there is none, or what is young is not made in it here. */
+static inline bool gcp_no_young(const JSRuntime *rt) { return unlikely(rt->nursery == NULL || rt->nursery->cnt[13] == 0); }
+/* How much the program has made: the chunks that the nursery has taken in all, and as long as there are none, by how many the heap has grown since it was smallest. */
+static inline uint64_t gcp_made(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size;
+
+    if (!gcp_no_young(rt))
+        return rt->gcp.grown + rt->nursery->cnt[13];
+    return rt->gcp.grown + (size > rt->gcp.looked ? (size - rt->gcp.looked) / y_chunk_sz : 0);
+}
+/* Before and after things are freed: that is not to hide what was made until then, nor what is made from then on. */
+static inline void gcp_made_note(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size, n;
+
+    if (!gcp_no_young(rt))
+        return;
+    if (size < rt->gcp.looked) {
+        rt->gcp.looked = size;
+    } else {
+        n = (size - rt->gcp.looked) / y_chunk_sz;
+        rt->gcp.grown += n;
+        rt->gcp.looked += n * y_chunk_sz;
+    }
+}
 
 /* Whether the program has waited for the user for half a second, and still does as far as is known. */
 static inline bool gcp_resting(JSRuntime *rt) { return rt->gcp.rests && gcp_made(rt) == rt->gcp.made; }
@@ -990,6 +1014,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
 {
     uint64_t t;
 
+    gcp_made_note(rt);
     if (gcp_busy(rt))
         gcp_dead_free(rt);
     if (rt->gcp.phase == GCP_T0) {
@@ -1026,6 +1051,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
         gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);
+    gcp_made_note(rt);
     gcp_note(rt);
 }
 
@@ -1248,8 +1274,10 @@ static bool gcp_ripe(JSRuntime *rt, uint64_t left)
 /* Whether the program still makes something. */
 static void gcp_look(JSRuntime *rt)
 {
-    uint64_t made = gcp_made(rt), t = js_cycles();
+    uint64_t made, t = js_cycles();
 
+    gcp_made_note(rt);
+    made = gcp_made(rt);
     if (made != rt->gcp.made || rt->gcp.still_t == 0) {
         rt->gcp.made = made;
         rt->gcp.still_t = t;

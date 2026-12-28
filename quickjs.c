@@ -997,6 +997,8 @@ struct JSRuntime {
         size_t clean;                   /* in use when nothing dead was left to be freed (gcp_worth) */
         uint64_t rec_t, young_t;        /* the end of the last reconcile, and how long the nursery took in it */
         uint64_t made, still_t;         /* the chunks that the nursery had taken in all when the host last had time, and since when it has taken none (gcp_look) */
+        uint64_t grown;                 /* before the nursery was used: by so many chunks the heap had grown, all in all, at the last gcp_made_note */
+        size_t looked;                  /* ... and what was in use then, or less since */
         uint64_t made0, made1;          /* the same when the last search of the whole heap began that was made while the program rested; and when the one under way began */
         uint64_t began_t, took;         /* when the last search began, by this thread or by the reader, and how long it took */
         uint64_t still_spent;           /* what the host's time was used for since then */

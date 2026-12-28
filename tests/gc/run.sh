@@ -37,6 +37,16 @@ jobs_of() { # MODE
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
     local w a m
+    # nothing is made in a nursery: what the program makes is noticed in another way then
+    for m in "QJS_NONURSERY=1 QJS_GC_PIECES=1000" "${modes[4]:+QJS_NONURSERY=1 QJS_GC_PIECES=1000 QJS_GC_THREAD=1}"; do [ -z "$m" ] || echo "$m|rests|$RUN rests.js x 0"; done
+    for m in "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1" "${modes[4]:+QJS_NONURSERY=1 QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1}"; do
+        [ -z "$m" ] || for w in maps regs; do echo "$m|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
+    done
+    # with few processors the program gets further between two reads of the thread
+    if [ -n "${modes[4]}" ] && command -v taskset > /dev/null; then
+        for a in 1 2 3 4 5 6 7 8; do echo "QJS_GC_PIECES=1000 QJS_GC_THREAD=1|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done
+        for a in 1 2; do echo "${modes[4]}|readers-end on two processors $a|taskset -c 0,1 $QJS --std -m readers-end.js"; done
+    fi
     for m in "QJS_GC_PIECES=100 QJS_GC_SMALL=1" "${modes[4]:+QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1}"; do
         [ -n "$m" ] || continue
         for w in maps regs; do for a in restore free end; do echo "$m|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done
