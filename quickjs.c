@@ -3194,7 +3194,8 @@ static inline JSAsyncFunctionData *js_job_waiter(const JSJobEntry *e)
 
 /* A reaction of a promise to its settling, for both outcomes, is made as the entry of the job queue it becomes then. Its values: */
 enum {
-    JR_RESOLVE,                 /* the capability: the promise itself when it is an ordinary one, or the two functions */
+    JR_RESOLVE,                 /* the capability: the promise itself when it is an ordinary one, or the two functions. An int is the place of an
+                                   element of Promise.all, and the handler the function for all of them: see js_promise_all */
     JR_REJECT,
     JR_HANDLER,                 /* for a fulfilment; of the outcome once settled */
     JR_VALUE,                   /* the handler for a rejection; the outcome once settled */
@@ -44472,7 +44473,8 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
         if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
             return 0;
         o = JS_VALUE_GET_OBJ(this_obj);
-        if (!js_array_end_in_place(ctx, o) || o->holey || o->u.array.count == 0)
+        if (!js_array_end_in_place(ctx, o) || o->u.array.count == 0 ||
+            (o->holey && js_array_slot_is_hole(JS_ARR_VALS(o)[o->u.array.count - 1])))
             return 0;
         *pret = JS_ARR_VALS(o)[--o->u.array.count];
         o->prop[0].u.value = js_int32(o->u.array.count);
@@ -117244,6 +117246,18 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             p->prop[0].u.value = js_int32(count32);
             return res;
         }
+        /* holes elsewhere are no hindrance: they stay in place, or move along with the others */
+        if (p->class_id == JS_CLASS_ARRAY && p->holey && js_array_end_in_place(ctx, p) && p->u.array.count > 0 &&
+            !js_array_slot_is_hole(JS_ARR_VALS(p)[shift ? 0 : p->u.array.count - 1])) {
+            count32 = p->u.array.count - 1;
+            arrp = JS_ARR_VALS(p);
+            res = arrp[shift ? 0 : count32];
+            if (shift)
+                memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
+            p->u.array.count = count32;
+            p->prop[0].u.value = js_int32(count32);
+            return res;
+        }
     }
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &len, obj))
@@ -135352,6 +135366,8 @@ static int js_create_resolving_functions(JSContext *ctx, JSValue *args,
 
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
 
+static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e);
+
 static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 {
     JSValueConst handler = e->argv[JR_HANDLER], arg = e->argv[JR_VALUE], func;
@@ -135361,6 +135377,8 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 
     promise_trace(ctx, "js_promise_reaction_run: is_reject=%d\n", is_reject);
 
+    if (JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT && !is_reject)
+        return js_promise_all_reaction(ctx, e);
     if (JS_IsUndefined(handler)) {
         if (is_reject) {
             res = JS_Throw(ctx, js_dup(arg));
@@ -135403,7 +135421,7 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
     /* as an extension, we support undefined as value to avoid
        creating a dummy promise in the 'await' implementation of async
        functions */
-    if (!JS_IsUndefined(func)) {
+    if (!JS_IsUndefined(func) && JS_VALUE_GET_TAG(func) != JS_TAG_INT) {
         res2 = JS_Call(ctx, func, JS_UNDEFINED, 1, vc(&res));
     } else {
         res2 = JS_UNDEFINED;
@@ -136126,9 +136144,16 @@ static __exception int remainingElementsCount_add(JSContext *ctx,
                                                   JSValueConst resolve_element_env,
                                                   int addend)
 {
+    JSObject *p = JS_VALUE_GET_OBJ(resolve_element_env);
     JSValue val;
     int32_t remainingElementsCount;
 
+    /* nobody else has the array: it stays as it was made */
+    if (likely(p->fast_array && JS_ARR_GENERIC(p) && p->u.array.count == 1 && JS_VALUE_GET_TAG(JS_ARR_VALS(p)[0]) == JS_TAG_INT)) {
+        remainingElementsCount = JS_VALUE_GET_INT(JS_ARR_VALS(p)[0]) + addend;
+        JS_ARR_VALS(p)[0] = js_int32(remainingElementsCount);
+        return remainingElementsCount == 0;
+    }
     val = JS_GetPropertyUint32(ctx, resolve_element_env, 0);
     if (JS_IsException(val))
         return -1;
@@ -136145,28 +136170,17 @@ static __exception int remainingElementsCount_add(JSContext *ctx,
 #define PROMISE_MAGIC_allSettled 1
 #define PROMISE_MAGIC_any        2
 
-static JSValue js_promise_all_resolve_element(JSContext *ctx,
-                                              JSValueConst this_val,
-                                              int argc, JSValueConst *argv,
-                                              int magic,
-                                              JSValueConst *func_data)
+/* The element at `index` has its outcome, `value`. `func_data` is that of js_promise_all_resolve_element. */
+static JSValue js_promise_all_element(JSContext *ctx, int magic, int32_t index, JSValueConst value, JSValueConst *func_data)
 {
     int resolve_type = magic & 3;
     int is_reject = magic & 4;
-    bool alreadyCalled = JS_ToBool(ctx, func_data[0]);
     JSValueConst values = func_data[2];
     JSValueConst resolve = func_data[3];
     JSValueConst resolve_element_env = func_data[4];
     JSValueConst reject = func_data[5];
     JSValue ret, obj, error;
     int is_zero;
-    int32_t index;
-
-    if (JS_ToInt32(ctx, &index, func_data[1]))
-        return JS_EXCEPTION;
-    if (alreadyCalled)
-        return JS_UNDEFINED;
-    func_data[0] = JS_TRUE;
 
     if (resolve_type == PROMISE_MAGIC_allSettled) {
         JSValue str;
@@ -136183,14 +136197,14 @@ static JSValue js_promise_all_resolve_element(JSContext *ctx,
             goto fail1;
         if (JS_DefinePropertyValue(ctx, obj,
                                    is_reject ? JS_ATOM_reason : JS_ATOM_value,
-                                   js_dup(argv[0]),
+                                   js_dup(value),
                                    JS_PROP_C_W_E) < 0) {
         fail1:
             JS_FreeValue(ctx, obj);
             goto fail;
         }
     } else {
-        obj = js_dup(argv[0]);
+        obj = js_dup(value);
     }
     if (JS_DefinePropertyValueUint32(ctx, values, index,
                                      obj, JS_PROP_C_W_E) < 0)
@@ -136274,15 +136288,36 @@ static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v)
 #endif
 }
 
+static JSValue js_promise_all_resolve_element(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic,
+                                              JSValueConst *func_data)
+{
+    int32_t index;
+
+    if (JS_ToInt32(ctx, &index, func_data[1]))
+        return JS_EXCEPTION;
+    if (JS_ToBool(ctx, func_data[0]))
+        return JS_UNDEFINED;
+    func_data[0] = JS_TRUE;
+    return js_promise_all_element(ctx, magic, index, argv[0], func_data);
+}
+
+/* The same for a reaction that has the place of its element: it runs once, and its function is that of all elements. */
+static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e)
+{
+    return js_promise_all_element(ctx, PROMISE_MAGIC_all, JS_VALUE_GET_INT(e->argv[JR_RESOLVE]), e->argv[JR_VALUE],
+                                  vc(JS_VALUE_GET_OBJ(e->argv[JR_HANDLER])->u.c_function_data_record->data));
+}
+
 static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
     JSValue result_promise, resolving_funcs[2], item, next_promise, ret;
     JSValue next_method = JS_UNDEFINED, values = JS_UNDEFINED;
     JSValue resolve_element_env = JS_UNDEFINED, resolve_element, reject_element;
-    JSValue promise_resolve = JS_UNDEFINED, iter = JS_UNDEFINED;
+    JSValue promise_resolve = JS_UNDEFINED, iter = JS_UNDEFINED, shared = JS_UNDEFINED;
     JSValueConst then_args[2], resolve_element_data[6];
     int done, index, is_zero, is_promise_any = (magic == PROMISE_MAGIC_any);
+    bool own_resolve;
 
     if (!JS_IsObject(this_val))
         return JS_THROW_V8(ctx, TYPE, "not an object", "{m} called on non-object", JS_UNDEFINED, JS_UNDEFINED);
@@ -136319,6 +136354,9 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                                          JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE | JS_PROP_WRITABLE) < 0)
             goto fail_reject;
 
+        /* the engine's Promise.resolve gives an ordinary promise back: it is not called for one */
+        own_resolve = js_same_value(ctx, this_val, ctx->promise_ctor) && JS_IsCFunction(ctx, promise_resolve, (JSCFunction *)js_promise_resolve, 0) &&
+                      JS_VALUE_GET_OBJ(promise_resolve)->u.cfunc.realm == ctx;
         index = 0;
         for(;;) {
             /* XXX: conformance: should close the iterator if error on 'done'
@@ -136328,9 +136366,13 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                 goto fail_reject;
             if (done)
                 break;
-            next_promise = JS_Call(ctx, promise_resolve,
-                                   this_val, 1, vc(&item));
-            JS_FreeValue(ctx, item);
+            if (own_resolve && js_promise_is_itself(ctx, item)) {
+                next_promise = item;
+            } else {
+                next_promise = JS_Call(ctx, promise_resolve,
+                                       this_val, 1, vc(&item));
+                JS_FreeValue(ctx, item);
+            }
             if (JS_IsException(next_promise)) {
             fail_reject1:
                 JS_IteratorClose(ctx, iter, true);
@@ -136347,6 +136389,28 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                 JSValueConst none[2] = { JS_UNDEFINED, JS_UNDEFINED };
                 int e = -1;
 
+                if (magic == PROMISE_MAGIC_all) {
+                    /* one function for all of them, and the reaction has the place */
+                    if (JS_IsUndefined(shared)) {
+                        shared = js_new_c_function_data_bare(ctx, js_promise_all_resolve_element, 1, magic, 6, resolve_element_data);
+                        if (JS_IsException(shared)) {
+                            shared = JS_UNDEFINED;
+                            JS_FreeValue(ctx, next_promise);
+                            goto fail_reject1;
+                        }
+                    }
+                    if (remainingElementsCount_add(ctx, resolve_element_env, 1) >= 0) {
+                        then_args[0] = shared;
+                        then_args[1] = resolving_funcs[1];
+                        none[0] = js_int32(index);
+                        e = perform_promise_then(ctx, next_promise, then_args, none);
+                    }
+                    JS_FreeValue(ctx, next_promise);
+                    if (e)
+                        goto fail_reject1;
+                    index++;
+                    continue;
+                }
                 resolve_element = js_new_c_function_data_bare(ctx, js_promise_all_resolve_element, 1, magic, 6, resolve_element_data);
                 if (!JS_IsException(resolve_element)) {
                     reject_element = magic == PROMISE_MAGIC_allSettled ?
@@ -136431,6 +136495,7 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
         }
     }
  done:
+    JS_FreeValue(ctx, shared);
     JS_FreeValue(ctx, promise_resolve);
     JS_FreeValue(ctx, resolve_element_env);
     JS_FreeValue(ctx, values);

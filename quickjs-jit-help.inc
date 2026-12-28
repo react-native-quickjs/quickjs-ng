@@ -1008,6 +1008,14 @@ static JSValue jh_index_of(JSContext *ctx, JSValue callee, JSValue this_obj, JSV
     return jh_call_native(ctx, callee, this_obj, w, argc);
 }
 
+/* A text of several pieces that was made into one holds that one: it is as good as a string, for as long as `v` is held. */
+static inline JSValue jit_one_piece(JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE && JS_VALUE_GET_STRING_ROPE(v)->depth == 0)
+        return JS_VALUE_GET_STRING_ROPE(v)->left;
+    return v;
+}
+
 /* The characters slice, substring or substr take from a string, with the numbers most calls have: from *pa to before *pb. 0: another kind of call. */
 static int jit_cut(JSValue callee, JSValue this_obj, JSValue *w, uint64_t argc, int *pa, int *pb)
 {
@@ -1054,6 +1062,7 @@ static JSValue jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
 {
     int a, b;
 
+    this_obj = jit_one_piece(this_obj);
     if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
     return jit_out(ctx, js_sub_string(ctx, JS_VALUE_GET_STRING(this_obj), a, b));
@@ -1068,6 +1077,7 @@ static JSValue jh_substr_here(JSContext *ctx, JSValue callee, JSValue this_obj, 
     JSStringSlice *sl;
     int a, b;
 
+    this_obj = jit_one_piece(this_obj);
     if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
     p = JS_VALUE_GET_STRING(this_obj);

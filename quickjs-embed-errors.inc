@@ -280,8 +280,13 @@ static JSObject *js_awaiting(JSObject *promise, JSWaiter *w)
         if (!JS_IsObject(f) || (p = JS_VALUE_GET_OBJ(f))->class_id != JS_CLASS_C_FUNCTION_DATA)
             continue;
         r = p->u.c_function_data_record;
-        if (r->func == js_promise_all_resolve_element && JS_VALUE_GET_TAG(r->data[1]) == JS_TAG_INT) {
-            w->index = JS_VALUE_GET_INT(r->data[1]);
+        if (r->func == js_promise_all_resolve_element) {
+            /* the function is for one element, or for all, and then the reaction has the place */
+            const JSValue at = JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT ? e->argv[JR_RESOLVE] : r->data[1];
+
+            if (JS_VALUE_GET_TAG(at) != JS_TAG_INT)
+                return NULL;
+            w->index = JS_VALUE_GET_INT(at);
             w->method = methods[r->magic & 3];
             return js_settled_by(r->data[3]);
         }
