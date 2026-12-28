@@ -2106,8 +2106,12 @@ static JSValue install_commands(Session *s, JSContext *ctx, bool quiet) {
       JS_FreeAtom(ctx, a);
     }
   }
-  if (s->agent->client.command_line_api)
+  if (s->agent->client.command_line_api) {
+    /* a pause that was asked for is for the program */
+    s->agent->quiet++;
     s->agent->client.command_line_api(s->agent->client.opaque, ctx, api);
+    s->agent->quiet--;
+  }
   if (JS_GetOwnPropertyNames(ctx, &names, &n, api, JS_GPN_STRING_MASK) == 0) {
     for (uint32_t i = 0; i < n; i++) {
       JSPropertyDescriptor d;
