@@ -75126,6 +75126,16 @@ typedef enum JSResolveResultEnum {
     JS_RESOLVE_RES_AMBIGUOUS,
 } JSResolveResultEnum;
 
+/* Two exports that were found stand for the same variable, or for the namespace of the same module. */
+static bool js_same_binding(const JSModuleDef *m1, const JSExportEntry *e1, const JSModuleDef *m2, const JSExportEntry *e2)
+{
+    if (e1->local_name != e2->local_name)
+        return false;
+    if (e1->local_name == JS_ATOM__star_ && e1->export_type == JS_EXPORT_TYPE_INDIRECT)
+        return m1->req_module_entries[e1->u.req_module_idx].module == m2->req_module_entries[e2->u.req_module_idx].module;
+    return m1 == m2;
+}
+
 static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                                               JSModuleDef **pmodule,
                                               JSExportEntry **pme,
@@ -75181,8 +75191,7 @@ static JSResolveResultEnum js_resolve_export1(JSContext *ctx,
                     return ret;
                 } else if (ret == JS_RESOLVE_RES_FOUND) {
                     if (*pme != NULL) {
-                        if (*pmodule != res_m ||
-                            res_me->local_name != (*pme)->local_name) {
+                        if (!js_same_binding(*pmodule, *pme, res_m, res_me)) {
                             *pmodule = NULL;
                             *pme = NULL;
                             return JS_RESOLVE_RES_AMBIGUOUS;
@@ -98581,6 +98590,17 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                 JS_ThrowSyntaxErrorAtom(ctx, "exported variable '%s' does not exist",
                                         me->local_name);
                 return -1;
+            }
+            if (idx < m->import_entries_count && m->import_entries[idx].var_idx == idx) {
+                /* `import { a as b } from "m"; export { b as c }` is `export { a as c } from "m"` (ECMA-262 16.2.1.7.1 ParseModule), so names
+                   that come over several ways are known to be the same binding. The import's variable stays for the code of the module. */
+                const JSImportEntry *mi = &m->import_entries[idx];
+
+                JS_FreeAtom(ctx, me->local_name);
+                me->local_name = JS_DupAtom(ctx, mi->import_name);
+                me->export_type = JS_EXPORT_TYPE_INDIRECT;
+                me->u.req_module_idx = mi->req_module_idx;
+                continue;
             }
             me->u.local.var_idx = idx;
         }
