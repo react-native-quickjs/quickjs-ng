@@ -5115,6 +5115,7 @@ uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, k, jb_node(jb, J_STR_LEN, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0), 0, JX_BOUNDS);
         args[0] = jb_node(jb, J_CHARCODE, R_I32, JT_INT, o, k, JN_NONE, 0);
         jj_at(jb->g, args[0])->flags |= NF_NONNEG;
+        jb->g->feats |= GF_CHAR;
         return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, args);
     }
     if (named_element(jb, k)) {

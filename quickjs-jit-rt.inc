@@ -2095,7 +2095,7 @@ static void jit_state_done(JSRuntime *rt, JitState *x)
     uint32_t i;
 
     for (i = 0; i < x->nv; i++)
-        if (!x->cell[i] && JS_VALUE_GET_TAG(x->vv[i]) == JS_TAG_OBJECT)
+        if (!x->cell[i])
             REG_ADOPT(rt, x->vv[i]);
     x->nv = 0;
 }
@@ -2137,6 +2137,8 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
                 const uint32_t *w = &x->co->words[o->first];
 
                 x->vv[x->nv] = js_regexp_constructor_internal(ctx, JS_UNDEFINED, js_dup(ST_VAL(x, w[0])), js_dup(ST_VAL(x, w[1])));
+            } else if (o->shape == JV_CHAR) {
+                x->vv[x->nv] = js_new_string_char(ctx, (uint16_t)JS_VALUE_GET_INT(ST_VAL(x, x->co->words[o->first])));
             } else if (o->shape == JV_ARRAY) {
                 JSValue u[JJ_MAX_VFIELDS];
 
@@ -2155,10 +2157,11 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
         if (jit_state_func(ctx, x, vo, i) < 0)
             return -1;
     for (i = 0; i < x->nv; i++) {
-        JSObject *p = JS_VALUE_GET_OBJ(x->vv[i]);
+        JSObject *p;
 
-        if (vo[i]->shape == JV_FUNC || vo[i]->shape == JV_REGEXP)
+        if (vo[i]->shape == JV_FUNC || vo[i]->shape == JV_REGEXP || vo[i]->shape == JV_CHAR)
             continue;
+        p = JS_VALUE_GET_OBJ(x->vv[i]);
         if (vo[i]->shape == JV_CELL) {
             ((JSVarRef *)p)->value = js_dup(ST_VAL(x, x->co->words[vo[i]->first]));
             continue;

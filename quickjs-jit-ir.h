@@ -951,7 +951,7 @@ static inline int jj_dominates(JGraph *g, uint32_t a, uint32_t b)
     return a == b;
 }
 
-enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64, GF_SEQ = 128 };
+enum { GF_SUM = 1, GF_BITOP = 2, GF_CALL = 4, GF_MUL = 8, GF_JOIN = 16, GF_WRAP = 32, GF_ROT = 64, GF_SEQ = 128, GF_CHAR = 256 };
 
 /* ---- allocation result ---- */
 #define JJ_NOREG 0xff
@@ -1049,7 +1049,8 @@ typedef struct JSJitSnap {
 #define JV_CELL 0xfffffffeu         /* the cell of a captured variable: its value */
 #define JV_FUNC 0xfffffffdu         /* a closure: the function that makes it, its bytecode, the maker's own cells it captures */
 #define JV_REGEXP 0xfffffffcu       /* the object of a regexp literal: its pattern and its bytecode, both constants */
-#define JV_PLAIN(s) ((s) < JV_REGEXP) /* an object with a shape */
+#define JV_CHAR 0xfffffffbu         /* no object: the text of one character, whose number it is made of */
+#define JV_PLAIN(s) ((s) < JV_CHAR) /* an object with a shape */
 typedef struct JSJitVObj { uint32_t shape, first, n, id; } JSJitVObj;
 
 typedef struct JJOutput {

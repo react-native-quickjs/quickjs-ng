@@ -442,8 +442,10 @@ static uint32_t char_at(JB *jb, int id, uint32_t s, uint32_t i, uint32_t fb)
     jj_at(g, b)->flags |= NF_NONNEG;
     if (id == JI_CHARCODEAT)
         return b;
-    if (id != JI_CODEPOINTAT)
+    if (id != JI_CODEPOINTAT) {
+        g->feats |= GF_CHAR;
         return jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, &b);
+    }
     /* half of a pair, or above them all: a helper looks at the next one */
     dom = jb->cur;
     f = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, b, jb_i32(jb, 0xd800), JN_NONE, JCC_LT), &t);

@@ -3811,6 +3811,100 @@ static void plain_phis(JGraph *g)
         replace_all(g, to, n);
 }
 
+/*
+ * const c = s[i]; if (c === "x") ...: the comparison looks at the number of the character, and the text is only named by the states that leave the code.
+ * It is made there, from the number, if the code is left. Not if the state of a call names it: a debugger can look at the variable meanwhile.
+ * Returns whether there was one; the uses are to be counted again then.
+ */
+static int chars_at_exits(JGraph *g)
+{
+    enum { MANY = 8 };
+    uint32_t cand[MANY], code[MANY], n = 0, m, i, k, c, s, *in;
+    int nin, q;
+
+    for (i = 0; i < g->order.n && n < MANY; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE && n < MANY; c = jj_at(g, c)->next) {
+            JNode *x = jj_at(g, c), *y;
+
+            if (x->op != J_CALL_P || x->aux != JH_FROM_CHAR)
+                continue;
+            y = jj_at(g, code[n] = jj_inputs(g, x)[0]);
+            if (y->op == J_BOX)
+                y = jj_at(g, code[n] = y->in[0]);
+            if (y->rep == R_I32)
+                cand[n++] = c;
+        }
+    for (i = 0; i < g->order.n && n != 0; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE && n != 0; c = jj_at(g, c)->next) {
+            JNode *x = jj_at(g, c);
+            int held = (jj_ops[x->op].flags & OF_SITE) && x->snap != JN_NONE;
+
+            in = jj_inputs(g, x);
+            nin = jj_ninputs(x);
+            for (k = 0; k < n;) {
+                for (q = 0; q < nin && in[q] != cand[k]; q++)
+                    ;
+                if (q == nin && (!held || c == cand[k] || snap_holds(g, x->snap, cand[k]) == 0)) {
+                    k++;
+                    continue;
+                }
+                n--;
+                cand[k] = cand[n];
+                code[k] = code[n];
+            }
+        }
+    if (n == 0)
+        return 0;
+    for (s = 0; s < g->snaps.n; s++) {
+        JSnap sn = g->snaps.v[s];
+        uint32_t add[MANY];
+
+        /* only what this level names: the callers' levels have their own lists */
+        for (k = m = 0; k < n; k++) {
+            int named = sn.callee == cand[k] || sn.thisv == cand[k];
+
+            for (i = 0; i < sn.n && !named; i++)
+                named = g->ents.v[sn.first + i].node == cand[k];
+            for (i = 0; i < sn.nv && !named; i++) {
+                const JSnapV *v = &g->vsnaps.v[sn.vfirst + i];
+
+                for (c = 0; c < v->n; c++)
+                    named |= g->pool.v[v->first + c] == cand[k];
+            }
+            if (named)
+                add[m++] = k;
+        }
+        if (m == 0)
+            continue;
+        sn.vfirst = g->vsnaps.n;
+        for (i = 0; i < sn.nv; i++) {
+            JSnapV v = g->vsnaps.v[g->snaps.v[s].vfirst + i];
+
+            jj_push(g->a, &g->vsnaps, v);
+        }
+        for (i = 0; i < m; i++) {
+            JSnapV v = { .node = cand[add[i]], .shape = JV_CHAR, .first = g->pool.n, .n = 1 };
+
+            jj_push(g->a, &g->pool, code[add[i]]);
+            jj_push(g->a, &g->vsnaps, v);
+        }
+        if (g->a->oom)
+            return 0;
+        g->snaps.v[s].vfirst = sn.vfirst;
+        g->snaps.v[s].nv = sn.nv + m;
+    }
+    for (k = 0; k < n; k++) {
+        JNode *x = jj_at(g, cand[k]);
+
+        x->op = J_VOBJ;
+        x->rep = R_OBJ;
+        x->in[0] = x->in[1] = x->in[2] = JN_NONE;
+        x->aux = JN_NONE;
+        x->snap = JN_NONE;
+    }
+    return 1;
+}
+
 void jj_passes(JGraph *g)
 {
     uint32_t k, checks = 0;
@@ -3873,6 +3967,12 @@ void jj_passes(JGraph *g)
         g->failed = 1;
         g->why = "too much code";
     } else if (more > 0) {
+        mark_all(g);
+        if (g->a->oom)
+            return;
+        sweep(g);
+    }
+    if ((g->feats & GF_CHAR) && !g->failed && chars_at_exits(g)) {
         mark_all(g);
         if (g->a->oom)
             return;

@@ -416,6 +416,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, u, jb_i32(jb, 0xd800), 0, JX_OVERFLOW);
         idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
         jj_at(g, idx)->flags |= NF_NONNEG;
+        g->feats |= GF_CHAR;
         r = jb_call(jb, J_CALL_P, JH_FROM_CHAR, R_TAG, JT_STR, 1, &u);
     } else if (pair) {
         a[0] = jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0);
