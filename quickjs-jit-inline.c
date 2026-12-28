@@ -1030,8 +1030,25 @@ static uint32_t field_load(JB *jb, const JJPicWay *w, uint32_t o)
     return kind == TA_U32 ? jb_node(jb, J_U32_TO_F64, R_F64, JT_NUM, r, JN_NONE, JN_NONE, 0) : r;
 }
 
+static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o);
+
 /* Read a property whose getter, that of `w`, was found on the watched prototype chain of `o`. */
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t o)
+{
+    const JJSite *acc = jb->acc;
+    uint8_t aelem = jb->aelem;
+    uint32_t r;
+
+    /* what is built here has accesses of its own */
+    jb->acc = NULL;
+    jb->aelem = 0;
+    r = getter_value(jb, w, o);
+    jb->acc = acc;
+    jb->aelem = aelem;
+    return r;
+}
+
+static uint32_t getter_value(JB *jb, const JJPicWay *w, uint32_t o)
 {
     JJCallee t;
     const void *bc = w->valbc;

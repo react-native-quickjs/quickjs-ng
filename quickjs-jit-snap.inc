@@ -1212,6 +1212,36 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
     return 1;
 }
 
+/* One more way for the place `t`: what `g` says, of a receiver that is told by its shape. */
+static void take_noted(JSContext *ctx, JSJitJob *job, JJSite *t, const JSJitGet *g)
+{
+    JJPicWay one;
+    uint32_t j;
+
+    if (g->value) {
+        /* it may have come into the cache since */
+        if (!take_get(ctx, job, g, &one))
+            return;
+        for (j = 0; j < t->n && t->w[j].shape != one.shape; j++)
+            ;
+        if (j < t->n)
+            return;
+        if (t->n == countof(t->w))
+            t->mega = 1;
+        else
+            t->w[t->n++] = one;
+    } else if (t->n == countof(t->w)) {
+        for (j = 0; j < t->n && t->w[j].kind == (g->put ? JP_SETTER : JP_GETTER) && !t->w[j].own && t->w[j].val == t->w[0].val; j++)
+            ;
+        if (j == t->n && t->nmore < countof(t->more) && take_get(ctx, job, g, &one) && one.kind == t->w[0].kind && !one.own && one.val == t->w[0].val)
+            t->more[t->nmore++] = one.shape;
+        else
+            t->mega = 1;
+    } else if (take_get(ctx, job, g, &t->w[t->n])) {
+        t->n++;
+    }
+}
+
 static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionBytecode *b)
 {
     uint32_t s, k, n = b->regvm_pic_count;
@@ -1296,6 +1326,8 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
         const JSJitGet *g = &b->jit->gets[k];
         JJSite *t;
 
+        if (g->site >= JIT_KEY_AT(0))
+            continue;                       /* see take_accs */
         if (g->site >= JIT_SUPER_AT(0)) {
             if (!g->many && fn->supers != NULL && take_super(ctx, job, g, &fn->supers[fn->nsupers].w)) {
                 fn->supers[fn->nsupers].w.mid = rt->atom_array[g->atom];
@@ -1323,36 +1355,7 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
             t->mega = 0;                    /* the cache only gave up on what it cannot hold */
         if (t->mega || (t->n != 0 && (g->shape == NULL || t->w[0].kind == JP_STR || t->w[0].kind == JP_NUM || t->w[0].kind == JP_OBJ)))
             continue;
-        if (g->value) {
-            /* it may have come into the cache since */
-            uint32_t j;
-            JJPicWay one;
-
-            if (!take_get(ctx, job, g, &one))
-                continue;
-            for (j = 0; j < t->n && t->w[j].shape != one.shape; j++)
-                ;
-            if (j < t->n)
-                continue;
-            if (t->n == countof(t->w))
-                t->mega = 1;
-            else
-                t->w[t->n++] = one;
-            continue;
-        }
-        if (t->n == countof(t->w)) {
-            JJPicWay one;
-            uint32_t j;
-
-            for (j = 0; j < t->n && t->w[j].kind == (g->put ? JP_SETTER : JP_GETTER) && !t->w[j].own && t->w[j].val == t->w[0].val; j++)
-                ;
-            if (j == t->n && t->nmore < countof(t->more) && take_get(ctx, job, g, &one) && one.kind == t->w[0].kind && !one.own && one.val == t->w[0].val)
-                t->more[t->nmore++] = one.shape;
-            else
-                t->mega = 1;
-        } else if (take_get(ctx, job, g, &t->w[t->n])) {
-            t->n++;
-        }
+        take_noted(ctx, job, t, g);
     }
 }
 
@@ -1467,7 +1470,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
 {
     static const uint8_t way[9] = { [ACC_COPY] = JP_OWN, [ACC_ASSIGN] = JP_OWN, [ACC_INSTOF] = JP_OWN, [ACC_GET] = JP_OWN, [ACC_PUT] = JP_OWN_W, [ACC_DEFINE] = JP_ADD_W, [ACC_BRAND] = JP_OWN, [ACC_MARK] = JP_ADD_W };
     uint32_t i;
-    int k;
+    int k, ok;
 
     uint32_t n = jf != NULL ? jf->naccs : 0, pc, size;
 
@@ -1508,7 +1511,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
 
         if (a->kind == ACC_ASSIGN && a->w[0].epoch != (uint16_t)ctx->rt->ic_put_epoch)
             continue;
-        if (a->kind == ACC_STORE || a->n == 0 || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
+        if (a->kind == ACC_STORE || a->many || (a->n == 0 && a->kind != ACC_GET) || (!JS_IsUndefined(a->key) && !jit_ref(ctx->rt, &job->co->refs, a->key)))
             continue;
         o->pc = a->pc;
         /* AOT code does not learn from an exit */
@@ -1532,7 +1535,15 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (w->shape >= 0 && (a->w[k].to == NULL || w->hshape >= 0))
                 o->s.n++;
         }
-        if (o->s.n == a->n && ((a->kind != ACC_COPY && a->kind != ACC_ASSIGN) || take_copy(job, a, o)))
+        ok = o->s.n == a->n;
+        for (k = 0; ok && a->kind == ACC_GET && (uint32_t)k < jf->ngets; k++)
+            if (jf->gets[k].site == JIT_KEY_AT(a->pc)) {
+                if (jf->gets[k].many)
+                    o->s.open = 1;
+                else
+                    take_noted(ctx, job, &o->s, &jf->gets[k]);
+            }
+        if (ok && o->s.n != 0 && ((a->kind != ACC_COPY && a->kind != ACC_ASSIGN) || take_copy(job, a, o)))
             fn->naccs++;
         else
             memset(o, 0, sizeof(*o));

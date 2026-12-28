@@ -309,7 +309,7 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
     JSObject *p, *q, *getter = NULL;
     JSJitGet *g;
     uint32_t i, k = 0, first = 0;
-    int value = 0;
+    int value = 0, full;
 
     if (site == (int)REG_IC_NONE)
         return 0;
@@ -381,7 +381,9 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         prof_trivial(ctx, getter, recv);
         return 1;
     }
-    if (b->regvm_pic != NULL)
+    /* the interpreter keeps nothing for a key */
+    full = (uint32_t)site >= JIT_KEY_AT(0) || regvm_pic_site_full(b, b->regvm_pic, site);
+    if (b->regvm_pic != NULL && (uint32_t)site < JIT_KEY_AT(0))
         for (i = 0; i < REGVM_PIC_WAYS; i++) {
             const JSRegPIC *e = &b->regvm_pic[i * (uint32_t)b->regvm_pic_count + (uint32_t)site];
 
@@ -411,11 +413,11 @@ static int prof_get2(JSContext *ctx, JSJitFn *jf, JSValue recv, JSAtom atom, int
         prs = find_own_property(&pr, q, atom);
         if (prs != NULL) {
             /* the cache of the interpreter has room for few shapes; when that is used up the others are kept here */
-            if (!(prs->flags & JS_PROP_TMASK) && i == 0 && (own || regvm_pic_site_full(b, b->regvm_pic, site))) {
+            if (!(prs->flags & JS_PROP_TMASK) && i == 0 && (own || full)) {
                 value = 2;
                 break;
             }
-            if (!(prs->flags & JS_PROP_TMASK) && (i > 2 || (i > 0 && regvm_pic_site_full(b, b->regvm_pic, site))) && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
+            if (!(prs->flags & JS_PROP_TMASK) && (i > 2 || (i > 0 && full)) && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
                 (JS_VALUE_GET_OBJ(pr->u.value)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_VALUE_GET_OBJ(pr->u.value)->class_id == JS_CLASS_C_FUNCTION)) {
                 getter = JS_VALUE_GET_OBJ(pr->u.value);
                 value = 1;
@@ -501,6 +503,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     JSJitAcc *a;
     JSObject *p;
     uint32_t i, off = 0;
+    int elsewhere = 0, first = 0;
 
     if (JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || !JS_VALUE_GET_OBJ(o)->shape->is_hashed)
         return 0;
@@ -584,9 +587,10 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
                 off = (uint32_t)sh->prop_count;
             }
         } else {
-            if (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE)))
+            elsewhere = kind == ACC_GET && prs == NULL && !p->is_exotic && JS_VALUE_GET_STRING(key)->atom_type != JS_ATOM_TYPE_PRIVATE;
+            if (!elsewhere && (prs == NULL || (prs->flags & JS_PROP_TMASK) || (kind == ACC_PUT && !(prs->flags & JS_PROP_WRITABLE))))
                 return 0;
-            off = (uint32_t)(q - p->prop);
+            off = elsewhere ? 0 : (uint32_t)(q - p->prop);
         }
     }
     js_fnbc_gc_force_trace(rt, jf->b);
@@ -598,6 +602,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         a->pc = pc;
         a->kind = (uint8_t)kind;
         a->key = JS_IsUndefined(key) ? key : jit_keep(rt, key);
+        first = 1;
     } else if (a->n == countof(a->w) || !js_same_value_bits(a->key, key)) {
         for (i = 0; i < a->n; i++) {
             js_free_shape(rt, a->w[i].sh);
@@ -607,6 +612,8 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         a->many = 1;
         return 1;
     }
+    if (elsewhere)
+        return prof_get2(ctx, jf, o, atom, (int)JIT_KEY_AT(pc), 0) | first;
     a->w[a->n].sh = js_dup_shape(sh);
     a->w[a->n].to = to != NULL ? js_dup_shape(to) : NULL;
     a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
