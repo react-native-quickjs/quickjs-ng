@@ -1054,6 +1054,7 @@ struct JSRuntime {
         JSValue *zero;              /* what is no member and has no reference left but those of members */
         uint32_t zero_n, zero_cap;
         bool failed;
+        bool waited;                /* gco_in_reconcile */
         int now;                    /* the age that is looked at */
         uint64_t st_stops[8], st_young, st_rec, st_young_t;       /* reconciles by their length: up to 1, 2, 4 ... ms; the longest; its nursery's part */
         uint32_t st_young_n, st_young_c;
@@ -7409,6 +7410,7 @@ typedef struct YNursery {
     int gate;                   /* reconciles are paced by allocation pressure alone, see y_gate_init */
     uint32_t pre_n;             /* sites whose cells are made old */
     uint32_t pre_seen, pre_at, pre_wait;
+    uint32_t room_was, room_rest, room_wait;    /* y_room_try */
     /* The copying that appends refused for the nursery have done since the last collection, in bytes; making and freeing the copy counts as
        Y_ACC_CALL more. A collection costs about as much as Y_ACC_MAX of it, so it is asked for only then, and once for each fill (acc_trip). */
     uint32_t acc_cost;
@@ -8068,20 +8070,44 @@ static void y_room_look(JSRuntime *rt, bool more)
     }
 }
 /* The same when garbage is looked for by age. That tells what becomes of the objects that outlive the nursery: when many of them die soon after, more of them die in it
-   with more room. If nearly all live, and live on, a small one is better: it stays in the processor's cache, and to empty it is a short stop. */
-#define Y_ROOM_TIME 5       /* it is not to take longer than so many pieces to empty it */
+   with more room, for next to nothing. What a program needs at a time is about as much however large the nursery is, so with twice the room as many live, and it is
+   emptied half as often. If twice as many live, it was not that, and emptying it only takes longer: then it is made small again, and tried again later.
+   If nearly all live, and live on, a small one is better: it stays in the processor's cache, and to empty it is a short stop. */
+#define Y_ROOM_TIME 4       /* emptying it may take so many pieces if a small one takes less */
 static void y_room_try(JSRuntime *rt, bool full, uint32_t cells, uint32_t ns)
 {
     YNursery *yn = rt->nursery;
     size_t h = js_old_size(rt) / y_chunk_sz * 2;
     uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < Y_NURSERY_LIMIT ? (uint32_t)h : Y_NURSERY_LIMIT;
+    bool longs = rt->gcp.young_t > rt->gcp.slice * Y_ROOM_TIME;
 
-    if (yn->max > lim * 2 || (rt->gcp.young_t > rt->gcp.slice * Y_ROOM_TIME && yn->max > y_nursery_max_init)) {
+    if (js_env("GCO_ROOM")) fprintf(stderr, "room %u lim %u full %d cells %u lived %u was %u rest %u die %d %.2f ms parked %u\n", yn->max, lim, full, cells, ns, yn->room_was, yn->room_rest, rt->gco.die, rt->gcp.young_t / 3e6, rt->zpark_len);
+    if (yn->max > lim * 2) {
         yn->max /= 2;
-    } else if (full && ns >= cells / 8 && yn->max * 2 <= lim && rt->gcp.young_t < rt->gcp.slice * Y_ROOM_TIME / 2 && (rt->gco.die || ns < cells / 4 * 3)) {
+        yn->room_was = 0;
+        return;
+    }
+    if (!full)
+        return;
+    if (yn->room_was != 0) {                /* it has twice the room since the last time */
+        bool twice = ns > yn->room_was / 2 * 3;
+
+        yn->room_was = 0;
+        if (twice && longs) {
+            yn->max /= 2;
+            yn->room_rest = yn->room_wait = yn->room_wait < 8 ? 8 : min_int(yn->room_wait * 2, 256);
+            return;
+        }
+        if (!twice)
+            yn->room_wait = 0;
+    }
+    if (yn->room_rest != 0) {
+        yn->room_rest--;
+    } else if (ns >= cells / 8 && yn->max * 2 <= lim && (rt->gco.die || ns < cells / 4 * 3)) {
+        yn->room_was = ns;
         yn->max *= 2;
         y_pre_none(yn);
-    } else if (full && ns > cells / 8 * 7 && !rt->gco.die && yn->max > y_nursery_max_init) {
+    } else if (ns > cells / 8 * 7 && yn->max > y_nursery_max_init && (!rt->gco.die || longs)) {
         yn->max /= 2;
     }
 }

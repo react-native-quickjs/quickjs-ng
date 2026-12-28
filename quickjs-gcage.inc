@@ -17,20 +17,21 @@
      GCO_IN     it is one; its count goes down by one for each reference that a member holds
      GCO_ALL    all it holds is out of the counts, else only the members are: it is of a kind that gco_edges does not know, or holds something it cannot treat so
      GCO_LIVE   it is held from outside, or by one that is: what it holds is counted again
-     GCO_SLOW   it is garbage that is freed the general way, for a finalizer, a weak reference or a frame belongs to it or to garbage that holds it */
+   A dead one without GCO_ALL is freed the general way, for a finalizer, a weak reference or a frame may belong to it. The members it holds are counted again before that,
+   once for each reference, and it lets go of them. Those with GCO_ALL keep their marks until then, so their counts never come near zero, and their memory goes last. */
 #define GCO_IN      (1 << 30)
 #define GCO_LIVE    (1 << 29)
-#define GCO_SLOW    (1 << 28)
-#define GCO_ALL     (1 << 27)
+#define GCO_ALL     (1 << 28)
 #define GCO_COUNT   (GCO_ALL - 1)
 #define GCO_BIG     4000            /* a container that holds more is no member: it would take too long. It holds what it holds from outside */
-#define GCO_UNIT    ((size_t)256 << 10)     /* a cohort is closed when it is so large */
-#define GCO_AGE_MIN ((size_t)1 << 20)       /* so much has to be made old after it before it is looked at: this, */
+#define GCO_UNIT    ((size_t)(gcp_small ? 1 : 256) << 10)     /* a cohort is closed when it is so large */
+#define GCO_AGE_MIN ((size_t)(gcp_small ? 4 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
 #define GCO_OLDER   4               /* and so many times that for the second time */
 #define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
 #define GCO_MAX_MIN 2000            /* one stop looks at so many objects at least */
-#define GCO_MAX_MAX 200000
+static uint32_t gco_max_max = 200000;
+#define GCO_MAX_MAX gco_max_max
 
 static int gco_dbg;
 struct GCOCohort { struct list_head objs; GCOCohort *next; uint32_t n; uint64_t stamp, born; };
@@ -198,7 +199,7 @@ static no_inline void gco_zero_grow(JSRuntime *rt)
     rt->gco.zero_cap = cap;
 }
 
-enum { GCO_OUT, GCO_UNDO, GCO_LIVES, GCO_SLOWS };       /* out of the counts; back, for it cannot be done for all of them; back, for the holder lives, or is freed the general way */
+enum { GCO_OUT, GCO_UNDO, GCO_LIVES };      /* out of the counts; back, for it cannot be done for all of them; back, for the holder lives */
 
 /* One reference that a member holds; `v` is a counted value, a variable under the tag of an object. */
 static inline __attribute__((always_inline)) bool gco_edge(JSRuntime *rt, JSValue v, const int op)
@@ -222,8 +223,8 @@ static inline __attribute__((always_inline)) bool gco_edge(JSRuntime *rt, JSValu
         }
         return true;
     }
-    if (op != GCO_UNDO && r >= GCO_IN && !(r & (op == GCO_LIVES ? GCO_LIVE : GCO_LIVE | GCO_SLOW))) {
-        r |= op == GCO_LIVES ? GCO_LIVE : GCO_SLOW;
+    if (op == GCO_LIVES && r >= GCO_IN && !(r & GCO_LIVE)) {
+        r |= GCO_LIVE;
         rt->gco.stk[rt->gco.stk_n++] = c;
     }
     JS_REF_COUNT(c) = r + 1;
@@ -319,22 +320,22 @@ static void gco_in(JSRuntime *rt, JSGCObjectHeader *c)
     if (JS_REF_COUNT(c) >= GCO_IN)
         gco_edge(rt, JS_MKPTR(JS_TAG_OBJECT, c), GCO_LIVES);
 }
-static void gco_slow(JSRuntime *rt, JSGCObjectHeader *c)
+static void gco_again(JSRuntime *rt, JSGCObjectHeader *c)
 {
     if (JS_REF_COUNT(c) >= GCO_IN)
-        gco_edge(rt, JS_MKPTR(JS_TAG_OBJECT, c), GCO_SLOWS);
+        JS_REF_COUNT(c)++;
 }
 static no_inline void gco_other(JSRuntime *rt, JSGCObjectHeader *p, JS_MarkFunc *f)
 {
     if (!mark_children_as(rt, p, f, false))
         mark_children(rt, p, f);
 }
-static inline void gco_back(JSRuntime *rt, JSGCObjectHeader *p, const int op)
+static inline void gco_back(JSRuntime *rt, JSGCObjectHeader *p)
 {
     if (likely(JS_REF_COUNT(p) & GCO_ALL))
-        gco_edges(rt, p, op, 0);
+        gco_edges(rt, p, GCO_LIVES, 0);
     else
-        gco_other(rt, p, op == GCO_LIVES ? gco_in : gco_slow);
+        gco_other(rt, p, gco_in);
 }
 
 /* `p` is dead, and all that it held is out of the counts: its memory is given back, and its shape and bytecode let go. */
@@ -413,24 +414,47 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
         if (((r & GCO_COUNT) == 0 && likely(!rt->gco.failed)) || (r & GCO_LIVE))
             continue;
         JS_REF_COUNT(m[i]) = r | GCO_LIVE;
-        gco_back(rt, m[i], GCO_LIVES);
+        gco_back(rt, m[i]);
         while (rt->gco.stk_n != 0)
-            gco_back(rt, rt->gco.stk[--rt->gco.stk_n], GCO_LIVES);
+            gco_back(rt, rt->gco.stk[--rt->gco.stk_n]);
     }
     GCO_PART(1);
-    for (i = 0; other != 0 && i < n; i++) {
-        int r = JS_REF_COUNT(m[i]);
+    /* Of the dead ones without GCO_ALL each reference to a member is counted again: they let go of it themselves. */
+    init_list_head(&rt->tmp_obj_list);
+    for (i = 0; other != 0 && i < n; i++)
+        if (!(JS_REF_COUNT(m[i]) & (GCO_ALL | GCO_LIVE)))
+            gco_other(rt, m[i], gco_again);
+    for (i = k = 0; other != 0 && i < n; i++) {
+        JSGCObjectHeader *p = m[i];
+        int r = JS_REF_COUNT(p);
 
-        if (r & (GCO_ALL | GCO_LIVE | GCO_SLOW))
+        if (r & (GCO_ALL | GCO_LIVE)) {
+            m[k++] = p;
             continue;
-        JS_REF_COUNT(m[i]) = r | GCO_SLOW;
-        gco_back(rt, m[i], GCO_SLOWS);
-        while (rt->gco.stk_n != 0)
-            gco_back(rt, rt->gco.stk[--rt->gco.stk_n], GCO_SLOWS);
+        }
+        slow++;
+        JS_REF_COUNT(p) = r & GCO_COUNT;
+        if ((r & GCO_COUNT) == 0 && JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT) {
+            /* a variable that only those with GCO_ALL held: nobody lets go of it, so it goes with the rest of the list below */
+            assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF);
+            if (unlikely(rt->gco.zero_n == rt->gco.zero_cap))
+                gco_zero_grow(rt);
+            if (likely(!rt->gco.failed))
+                rt->gco.zero[rt->gco.zero_n++] = JS_MKPTR(JS_TAG_OBJECT, p);
+            continue;
+        }
+        JS_GC_MARK(p) = 1;
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+            ((JSObject *)p)->gc_cut = 0;
+        list_del(&p->link);
+        list_add_tail(&p->link, &rt->tmp_obj_list);
+    }
+    if (slow != 0) {
+        n = k;
+        gcl_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
     }
     GCO_PART(2);
     /* The registers are pinned: whatever falls to zero is freed at once, as in the reconcile that this is part of. */
-    init_list_head(&rt->tmp_obj_list);
     rt->drc_in_reconcile = 1;
     rt->gc_phase = JS_GC_PHASE_DECREF;
     for (i = 0; i < n; i++) {
@@ -444,17 +468,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
             continue;
         }
         dead++;
-        if (likely(!(r & GCO_SLOW))) {
-            gco_drop(rt, p, &acc);
-            continue;
-        }
-        slow++;
-        JS_REF_COUNT(p) = r & GCO_COUNT;
-        JS_GC_MARK(p) = 1;
-        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
-            ((JSObject *)p)->gc_cut = 0;
-        list_del(&p->link);
-        list_add_tail(&p->link, &rt->tmp_obj_list);
+        gco_drop(rt, p, &acc);
     }
     GCO_PART(4);
     /* What only the dead held: each once, also if it was noted more often. */
@@ -480,12 +494,10 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     rt->gc_phase = JS_GC_PHASE_NONE;
     rt->drc_in_reconcile = 0;
     GCO_PART(5);
-    if (slow != 0)
-        gcl_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
     if (gcp_busy(rt))
         gcp_dead_free(rt);
     GCO_PART(6);
-    return dead;
+    return dead + slow;
 }
 
 /* So much has to be made old after a cohort of this age before it is looked at. */
@@ -604,6 +616,18 @@ static size_t gco_behind(JSRuntime *rt, int age)
         return 0;
     return by - gco_need(rt, age) + 1;
 }
+/* The first cohort of this age is old, unseen. */
+static void gco_skip(JSRuntime *rt, int age)
+{
+    GCOCohort *c = rt->gco.age[age].first;
+
+    rt->gco.age[age].first = c->next;
+    if (c->next == NULL)
+        rt->gco.age[age].last = NULL;
+    list_splice_tail_init(&c->objs, &rt->gco.old);
+    c->next = rt->gco.spare;
+    rt->gco.spare = c;
+}
 static bool gco_wants(JSRuntime *rt)
 {
     int age;
@@ -630,12 +654,24 @@ static void gco_in_reconcile(JSRuntime *rt)
             age++;
             continue;
         }
-        if (gcp_over(rt) && looked != 0 && (behind < much || looked > rt->gco.fresh * 2))
-            break;
+        if (gcp_over(rt)) {
+            /* the reconcile itself has taken the time: once in a row it can wait */
+            if (looked == 0 && behind < much && !rt->gco.waited) {
+                rt->gco.waited = true;
+                return;
+            }
+            if (looked != 0 && (behind < much || !rt->gco.die || looked > rt->gco.fresh * 2))
+                break;
+        }
         seen = rt->gco.st_seen[age];
         gco_look(rt, age);
         looked += (rt->gco.st_seen[age] - seen + 1) * 64;       /* about so many bytes */
     }
+    rt->gco.waited = false;
+    /* What was made old of late lives: to look at all of it would be long stops for nothing. It counts as old, where the search of the whole heap finds what dies. */
+    if (!rt->gco.die && !rt->gco.fixed)
+        while (gco_behind(rt, 0) >= much)
+            gco_skip(rt, 0);
 }
 
 static void gco_begin(JSRuntime *rt)
@@ -649,9 +685,10 @@ static void gco_begin(JSRuntime *rt)
         rt->gco.age[i].first = rt->gco.age[i].last = NULL;
     gco_dbg = js_env("GCO_DBG") != NULL;
 
-    rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : 4) << 20;
+    rt->gco.wait = (size_t)(js_env("GCO_W") ? atoi(js_env("GCO_W")) : 4) << (gcp_small ? 11 : 20);
     rt->gco.fixed = js_env("GCO_W") != NULL;
     rt->gco.max = 8000;
+    if (js_env("GCO_MAXN")) gco_max_max = atoi(js_env("GCO_MAXN"));
     rt->gco.on = rt->gco.mixed = true;
 }
 
@@ -678,7 +715,7 @@ static void gco_stats(JSRuntime *rt)
     if (!rt->gco.on)
         return;
     {
-        static const char *const what[] = { "find", "live", "special", "-", "free", "let go", "free special" };
+        static const char *const what[] = { "find", "live", "special", "-", "free", "let go", "rest" };
         fprintf(stderr, "gc age parts, G cycles: nursery %.3f, parked %.3f (%" PRIu64 " objects)", rt->gco.st_young_t / 1e9, rt->gco.st_dead_all / 1e9, rt->gco.st_dead_nall);
         for (i = 0; i < 7; i++)
             fprintf(stderr, ", %s %.3f", what[i], rt->gco.st_part[i] / 1e9);
