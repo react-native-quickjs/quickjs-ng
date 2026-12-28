@@ -904,6 +904,7 @@ struct JSRuntime {
     JSDebugRunEndFunc *debug_run_end;
     void *debug_run_end_opaque;
     _Atomic bool debug_interrupt;   /* any thread sets it */
+    bool debug_hurry;               /* the next poll looks at it, also if that is one of the compiler's */
     JSValue *debug_return;          /* what the function returns that the trace handler is called for, and what it returns instead */
     JSValue debug_new_return;
     struct JSQuiet *debug_quiet;    /* an evaluation without side effects goes on, see quickjs-quiet.inc */
@@ -8387,6 +8388,7 @@ void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque
 
 #if QJS_WASM && !QJS_JIT_TPL
 static void js_wasm_give_stops(JSRuntime *rt);
+static void js_wasm_poll_soon(JSRuntime *rt);
 #endif
 
 void JS_SetDebugWasm(JSRuntime *rt, bool on)
@@ -8416,7 +8418,14 @@ void JS_SetDebugRunEndHandler(JSRuntime *rt, JSDebugRunEndFunc *cb, void *opaque
     rt->debug_run_end_opaque = opaque;
 }
 
+static void js_debug_poll_soon(JSRuntime *rt);
 void JS_RequestDebugInterrupt(JSRuntime *rt) { js_atomic_store_relaxed(&rt->debug_interrupt, true); }
+
+void JS_HurryDebugInterrupt(JSRuntime *rt)
+{
+    JS_RequestDebugInterrupt(rt);
+    js_debug_poll_soon(rt);
+}
 
 int JS_GetStackDepth(JSContext *ctx)
 {
@@ -9176,6 +9185,7 @@ JSValue JS_GetDebugReturnValue(JSContext *ctx) { (void)ctx; return JS_UNINITIALI
 bool JS_SetDebugReturnValue(JSContext *ctx, JSValue value) { JS_FreeValue(ctx, value); return false; }
 void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_RequestDebugInterrupt(JSRuntime *rt) { (void)rt; }
+void JS_HurryDebugInterrupt(JSRuntime *rt) { (void)rt; }
 JSDebugKind JS_GetDebugKind(JSValueConst v) { (void)v; return JS_DEBUG_KIND_NONE; }
 JSValue JS_GetDebugClassName(JSContext *ctx, JSValueConst v) { (void)v; return JS_NewString(ctx, "Object"); }
 JSValue JS_GetDebugWasmType(JSContext *ctx, JSValueConst v) { (void)ctx; (void)v; return JS_UNDEFINED; }
@@ -20834,6 +20844,7 @@ static no_inline __exception int js_debug_interrupted(JSContext *ctx)
     JSDebugInterruptFunc *cb = rt->debug_interrupt_func;
 
     js_atomic_store_relaxed(&rt->debug_interrupt, false);
+    rt->debug_hurry = false;
     if (cb == NULL || !cb(ctx, rt->debug_interrupt_opaque))
         return 0;
     JS_ThrowInterrupted(ctx);
@@ -20853,8 +20864,13 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
         return -1;
 #endif
 #if QJS_JIT
-    if (rt->jit != NULL && js_jit_on_poll(ctx))
-        return 0;               /* a poll of the compiler's, more often than the embedder's handler is asked */
+    /* a poll of the compiler's, more often than the embedder's handler is asked */
+    if (rt->jit != NULL && js_jit_on_poll(ctx)
+#if JS_ENABLE_DEBUGGER
+        && likely(!rt->debug_hurry)
+#endif
+        )
+        return 0;
 #endif
 #ifdef QJS_GC_STRESS
     if (js_gc_stress_poll)

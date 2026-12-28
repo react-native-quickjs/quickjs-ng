@@ -702,8 +702,18 @@ static void js_debug_poll_soon(JSRuntime *rt)
 {
     struct list_head *el;
 
-    list_for_each(el, &rt->context_list)
-        list_entry(el, JSContext, link)->interrupt_counter = 1;
+    rt->debug_hurry = js_atomic_load_relaxed(&rt->debug_interrupt);
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+
+        ctx->interrupt_counter = 1;
+#if QJS_JIT
+        ctx->jit_tick = 1;
+#endif
+    }
+#if QJS_WASM && !QJS_JIT_TPL
+    js_wasm_poll_soon(rt);
+#endif
 }
 
 static void prof_set_poll(JSRuntime *rt)

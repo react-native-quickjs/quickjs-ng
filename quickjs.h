@@ -1255,6 +1255,9 @@ JS_EXTERN JSValue JS_GetGlobalLexicalNames(JSContext *ctx);
 typedef bool JSDebugInterruptFunc(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetDebugInterruptHandler(JSRuntime *rt, JSDebugInterruptFunc *cb, void *opaque);
 JS_EXTERN void JS_RequestDebugInterrupt(JSRuntime *rt);
+/* The same from the thread of the program, which looks at its next call or turn of a loop and not only now and then. Compiled loops of
+   WebAssembly still count their turns. */
+JS_EXTERN void JS_HurryDebugInterrupt(JSRuntime *rt);
 
 /* ---- what an inspector shows of a value ----
    These read the engine's state and run no code of the program: no getter, no trap of a proxy. */

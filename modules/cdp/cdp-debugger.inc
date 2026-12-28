@@ -2507,7 +2507,7 @@ static void debugger_pause(Session *s, int id, const Json *params) {
     if (agent->instrumentation_pause) agent->pause_after = true;
   } else if (agent->ncontexts && JS_GetStackDepth(agent->contexts[0]->ctx) > 0) {
     agent->break_now = true;
-    JS_RequestDebugInterrupt(agent->rt);
+    JS_HurryDebugInterrupt(agent->rt);
   } else {
     if (!s->reasons) s->reasons = json_array();
     add_reason(s->reasons, "other", NULL);

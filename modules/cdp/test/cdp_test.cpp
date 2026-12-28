@@ -2048,6 +2048,11 @@ class CDPLateTest : public CDPWaitTest {
     send(R"J({"id":1,"method":"Debugger.enable"})J");
   }
 
+  void askForPause() {
+    if (!agent_) attach();
+    send(R"J({"id":70,"method":"Debugger.pause"})J");
+  }
+
   void detach() {
     qjs_cdp_free(agent_);
     agent_ = nullptr;
@@ -2446,6 +2451,28 @@ TEST_F(CDPLateTest, ATemplateKeepsItsObject) {
     EXPECT_EQ(run("look(false) === first && new Set(first.split(' ')).size === 12 ? 1 : 0", "look.js"), 1) << i;
   }
   EXPECT_EQ(on, true);
+}
+
+// Who asks for a pause while the program runs gets it at once, also if that is in a short loop, and soon in one of WebAssembly without stops.
+TEST_F(CDPLateTest, APauseIsTakenAtTheNextTurn) {
+  static CDPLateTest *self;
+  self = this;
+  JSValue global = JS_GetGlobalObject(ctx_);
+  JS_SetPropertyStr(ctx_, global, "ask", JS_NewCFunction(ctx_, [](JSContext *, JSValueConst, int, JSValueConst *) {
+    self->askForPause();
+    return JS_UNDEFINED;
+  }, "ask", 0));
+  JS_FreeValue(ctx_, global);
+  EXPECT_EQ(run("var at = 0; ask(); for (at = 1; at < 100; at++); at", "loop.js"), 100);
+  EXPECT_EQ(pauses(), 1);
+  if (run("typeof WebAssembly === 'object' ? 1 : 0", "has.js") != 1) return;
+  detach();
+  // calls ask() and makes a million turns
+  run("var m = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,4,1,96,0,0, 2,7,1,1,101,1,102,0,0, 3,2,1,0,"
+      " 7,5,1,1,109,0,1, 10,26,1,24,1,1,127,16,0,65,192,132,61,33,0,3,64,32,0,65,1,107,34,0,13,0,11,11])), {e: {f: () => ask()}}).exports.m; 0", "module.js");
+  sent_.clear();
+  run("m(); 0", "call.js");
+  EXPECT_EQ(pauses(), 1);
 }
 
 TEST_F(CDPLateTest, AScriptFromBytecodeIsListed) {
