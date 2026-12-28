@@ -38,6 +38,9 @@ debugger/scope-context-sync # the variables of a block stay visible at a return
 debugger/evaluate-on-call-frame-private-class-member # `++o.#accessor` has its value, undefined in V8
 debugger/evaluate-on-call-frame-private-class-member-static # `++o.#accessor` has its value, undefined in V8
 debugger/evaluate-on-call-frame-new-target # another place in the text of an error
+debugger/restart-frame/restart-top-frame-local-variables # another place in the text of an error
+debugger/class-private-methods-unused # calls a private method that V8 has dropped
+debugger/pause-at-negative-offset # a script that starts before the first line, which no page has
 
 # V8 allows it, we refuse
 debugger/context-set-unassigned-optimized # a new value for a `const`: compiled code may have the old one built in
@@ -61,6 +64,7 @@ debugger/debug-stepout-scope-part2 # V8 counts more pauses, at statements of an 
 debugger/debug-stepout-scope-part6 # V8 counts more pauses, at statements of an eval that have no code
 
 # Is an exception caught
+debugger/break-on-exception-framework # V8 takes the rejection of `return f()` in an async function for caught when nobody catches it
 debugger/break-on-exception-compiler-errors # V8 takes a syntax error of eval() for caught when nobody catches it
 debugger/break-on-exception-promise-catch-prediction # V8 does not stop at a rejection by a foreign `then`, and is wrong about a promise with two followers
 debugger/es6/debug-promises/reject-with-invalid-reject # expects the constructor of a promise to be called without Symbol.species, which node and the language do not
