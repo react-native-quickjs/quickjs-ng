@@ -7056,8 +7056,6 @@ typedef struct YNursery {
     uint32_t acc_cost;
     uint8_t acc_trip;
     uint64_t cyc[8], cnt[16];
-    uint32_t slow;              /* so many of its collections in a row took longer than a piece (JS_SetGCPieces) */
-    uint32_t much, much_for;    /* the size with which they did, which is not tried again for so many collections; 0: none */
 } YNursery;
 #define Y_ACC_CALL 256
 #define Y_ACC_MAX 32768
@@ -7654,17 +7652,10 @@ static void y_site_eval(YNursery *yn) {
 /* A collection of cycles found much of the heap dead. Places that make old objects had a part in it: such an object keeps what it names alive, which
    makes every place look as if its objects lived long, the more so the more places there are. All start over with nursery objects. When they are
    soon found to live long again, the next time comes after twice as many collections. */
-static void y_pre_again(YNursery *yn)
+static void y_pre_none(YNursery *yn)
 {
     uint32_t i;
 
-    yn->pre_seen++;
-    if (yn->pre_n == 0) {
-        yn->pre_wait = 1;
-        return;
-    }
-    if (yn->pre_seen < yn->pre_at)
-        return;
     for (i = 1; i < yn->site_n; i++) {
         YSite *s = &yn->site[i];
 
@@ -7674,9 +7665,36 @@ static void y_pre_again(YNursery *yn)
     yn->pre_n = 0;
     if (y_gate_want && !y_gate_fixed)
         yn->gate = 1;
+}
+static void y_pre_again(YNursery *yn)
+{
+    yn->pre_seen++;
+    if (yn->pre_n == 0) {
+        yn->pre_wait = 1;
+        return;
+    }
+    if (yn->pre_seen < yn->pre_at)
+        return;
+    y_pre_none(yn);
     yn->pre_at = yn->pre_seen + yn->pre_wait;
     if (yn->pre_wait < 64)
         yn->pre_wait *= 2;
+}
+/* The nursery's room while the collector works in pieces. `more`: it had its time, and an eighth of it was still in use. With twice the room more of the
+   objects die before they are made old, counted and freed one by one; and which places make objects that live long has to be found out anew, for in a
+   small nursery all seem to. It does not grow beyond the rest of the heap: it is memory, too. */
+static void y_room_look(JSRuntime *rt, bool more)
+{
+    YNursery *yn = rt->nursery;
+    size_t h = js_old_size(rt) / y_chunk_sz;
+    uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < Y_NURSERY_LIMIT ? (uint32_t)h : Y_NURSERY_LIMIT;
+
+    if (yn->max > lim * 2)                      /* the heap goes up and down: not every time */
+        yn->max /= 2;
+    else if (more && yn->max * 2 <= lim) {
+        yn->max *= 2;
+        y_pre_none(yn);
+    }
 }
 /* What a nursery function object names besides its properties: its bytecode, its variables and, with a prototype not made yet, the realm. */
 #define Y_FUNC_HOLDS(p, vr_, BODY) do { \
@@ -16980,11 +16998,9 @@ static void y_collect(JSRuntime *rt)
     uint32_t mk_n = 0, nroots;
     YSlotQueue q;
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
-    int full;
-    uint64_t t0 = y_tsc(), t1, t2, tg = rt->gcp.on ? js_cycles() : 0;
+    uint64_t t0 = y_tsc(), t1, t2, used = yn->budget, room = (uint64_t)yn->max * (y_chunk_sz - 64);
     yn->cnt[0]++;
     for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &yn->cls[kb]; if (k->cur) { k->cur->bump = k->bump; yn->abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
-    full = yn->budget >= (uint64_t)yn->max * (y_chunk_sz - 64);
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
        holds on young cells first, so a cell only they held is no root. Each is flagged (mark) while its holds are dropped. */
     yn->dold_n = 0;
@@ -17144,17 +17160,9 @@ static void y_collect(JSRuntime *rt)
     rt->gcp.fresh = 0;
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
-    if (rt->gcp.on)
-        tg = js_cycles() - tg;
-    yn->slow = tg > rt->gcp.slice ? yn->slow + 1 : 0;
-    if (yn->much != 0 && --yn->much_for == 0)
-        yn->much = 0;
-    if (yn->slow >= 2 && !y_nursery_fixed) {    /* a smaller one is done sooner, but more objects outlive it: one slow turn is not enough */
-        yn->much = yn->max;
-        yn->much_for = 200;
-        yn->max = max_uint32(8, yn->max / 2);
-        yn->slow = 0;
-    } else if (full && (ns >= cells / 8 || yn->max < y_nursery_max_init) && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed && (yn->much == 0 || yn->max * 2 < yn->much))
+    if (rt->gcp.on && !y_nursery_fixed)
+        y_room_look(rt, used * 2 >= room && ns >= cells / 8);
+    else if (used >= room && (ns >= cells / 8 || yn->max < y_nursery_max_init) && yn->max < Y_NURSERY_LIMIT && !y_nursery_fixed)
         yn->max *= 2;
     if (yn->livecells > yn->livepeak) yn->livepeak = yn->livecells;
     yn->acc_trip = 0;
@@ -17373,7 +17381,7 @@ static void js_drc_reconcile(JSRuntime *rt)
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
     if (rt->zct_limit < rt->drc_pace.lim)
         rt->zct_limit = rt->drc_pace.lim;
-    if (rt->nursery != NULL ? rt->nursery->gate : y_gate_init) rt->zct_limit = 0x7fffffff;
+    if (rt->nursery != NULL ? rt->nursery->gate : y_gate_init) rt->zct_limit = rt->gcp.on ? JS_DRC_LIM_PIECES : 0x7fffffff;
 #ifdef QJS_DRC_STRESS
     rt->zct_limit = 0;
 #endif
