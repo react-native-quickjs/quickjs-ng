@@ -123,7 +123,6 @@ struct JSGCReader {
     uint8_t read_all; bool check;               /* for tests: everything is a member; each commit is counted anew */
     size_t arm_size; uint64_t arm_t;            /* when the arming ended */
     size_t carry_size;                          /* the heap at the end of the last piece of the freeing */
-    JSGCObjectHeader **hold; size_t hold_n, hold_cap;   /* each has one count more until the next reconcile */
     int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
     uint64_t work[3];                           /* cycles of this thread: copying, checking, freeing */
@@ -1491,7 +1490,7 @@ static void gcw_unref(JSGCReader *w)
     gcw_drop(w);
     sem_destroy(&w->wake);
     {
-        void *t[] = { w->reg, w->huge, w->large, w->special, w->root, w->learned, w->loose, w->hold };
+        void *t[] = { w->reg, w->huge, w->large, w->special, w->root, w->learned, w->loose };
 
         for (i = 0; i < countof(t); i++)
             __builtin_free(t[i]);
@@ -1649,25 +1648,6 @@ static inline uint32_t gcw_number(JSGCReader *w, const void *p)
     return i;
 }
 
-/* `p` may be named by something in the nursery that counts nothing: it keeps a count until the next reconcile. */
-static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p)
-{
-    JSGCReader *w = rt->gcw;
-
-    JS_REF_COUNT(p)++;
-    if (unlikely(w->hold_n == w->hold_cap) && !gcw_grow(&w->hold, &w->hold_cap, w->hold_n + 1, sizeof(*w->hold)))
-        return;                                 /* no memory: it stays */
-    w->hold[w->hold_n++] = p;
-}
-/* In a reconcile, the nursery empty and the registers pinned. */
-static void gcw_late_free(JSRuntime *rt)
-{
-    JSGCReader *w = rt->gcw;
-
-    while (w->hold_n != 0)
-        gcp_unhold(rt, w->hold[--w->hold_n]);
-}
-
 static void gcw_count_back(JSRuntime *rt, JSGCReader *w, uint32_t i)
 {
     JSGCObjectHeader *p = (JSGCObjectHeader *)(w->mem[i] & ~(uintptr_t)7);
@@ -1675,7 +1655,7 @@ static void gcw_count_back(JSRuntime *rt, JSGCReader *w, uint32_t i)
     JS_GC_ENROLLED(p) = 0;
     JS_REF_COUNT(p) += w->rc[i];
     if (unlikely(JS_REF_COUNT(p) <= 0))         /* that was the last reference */
-        gcw_later(rt, p);
+        gcp_later(rt, p);
 }
 static no_inline void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p)
 {
@@ -2017,9 +1997,9 @@ static void gcw_carry(JSRuntime *rt, JSGCReader *w)
         w->plain_at = 0;
     }
     rt->gcp.more = true;                        /* js_free_shape0 asks */
-    rt->gcw_carry = true;
+    rt->gcw_carry = rt->gcp.at_poll = true;
     gcp_free(rt);
-    rt->gcw_carry = false;
+    rt->gcw_carry = rt->gcp.at_poll = false;
     if (had > rt->malloc_state.malloc_size)
         w->freed += had - rt->malloc_state.malloc_size;
     w->work[2] += js_cycles() - t;
@@ -2044,7 +2024,7 @@ void js_gc_let_go(JSRuntime *rt)
     if (s == GCW_CARRY) {
         uint64_t end = rt->gcp.deadline;
 
-        if (rt->gcw_carry)
+        if (rt->gcp.at_poll)
             return;                             /* it is asked for by what is being freed */
         rt->gcp.deadline = UINT64_MAX;
         while (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_CARRY)

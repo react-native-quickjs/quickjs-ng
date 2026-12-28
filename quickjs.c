@@ -939,6 +939,10 @@ struct JSRuntime {
         struct list_head todo, garbage, shapes, shells, dying;
         JSValue *dead;                  /* and dying: nothing refers to them, they wait to be freed */
         uint32_t dead_n, dead_at, dead_cap;
+        struct JSGCObjectHeader **hold; /* each has one count more until the next reconcile (gcp_later) */
+        uint32_t hold_n, hold_cap;
+        bool at_poll;                   /* what is dead is being freed outside of a reconcile: a count of zero is not final (js_drc_waits) */
+        bool fell;                      /* something lost its last reference by that, and waits for the next reconcile */
         struct JSFreeNode *part;        /* arrays whose first elements are freed already */
         uint32_t part_n, part_cap;
         uint32_t big_i, big_k;          /* an array too large for one step: 1 + its place in the table, and how many of its elements were looked at */
@@ -954,7 +958,7 @@ struct JSRuntime {
     } gcp;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */
     bool gcw_set;                   /* it has members: their counts are taken out (gcw_arm) */
-    bool gcw_carry;                 /* what it proved dead is being freed at a poll */
+    bool gcw_carry;                 /* what it proved dead is being freed (gcw_reaped) */
     struct {                        /* quickjs-gclocal.inc */
         bool on, freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
@@ -3678,6 +3682,8 @@ static bool gcp_gone(JSRuntime *rt, const void *p);
 static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
+static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p);
+static void gcp_late_free(JSRuntime *rt);
 /* For tests: with the bit `k` in QJS_GC_NOHOOK one kind of these calls does nothing for the reader's members, and a test has to fail. */
 #ifdef QJS_GC_TRACE
 static int gc_nohook;
@@ -3752,8 +3758,6 @@ static bool gcw_gone(JSRuntime *rt, const void *p);
 static bool gcw_free_plain(JSRuntime *rt);
 static bool gcw_waits(JSRuntime *rt, const void *p);
 static inline bool gcw_reaped(JSRuntime *rt, const void *p);
-static void gcw_later(JSRuntime *rt, JSGCObjectHeader *p);
-static void gcw_late_free(JSRuntime *rt);
 static bool gcw_late(JSRuntime *rt);
 static bool gcw_hurry(JSRuntime *rt);
 static inline bool gcw_wants(JSRuntime *rt);
@@ -3772,7 +3776,6 @@ static void gcw_tell(JSRuntime *rt, bool after);
 #define gcw_free_plain(rt) true
 #define gcw_waits(rt, p) ((void)(p), false)
 #define gcw_reaped(rt, p) ((void)(p), false)
-#define gcw_later(rt, p) ((void)(p))
 #define gcw_hurry(rt) false
 #define gcw_wants(rt) false
 #define gcw_stop(rt) ((void)0)
@@ -6885,7 +6888,7 @@ static inline void js_drc_zero(JSRuntime *rt, JSValue v) { if (Y_NEGCHK(v)) retu
 /* Whether a count of zero is not final now: a register or an object in the nursery may still name the value, for they count nothing. */
 static inline bool js_drc_waits(const JSRuntime *rt)
 {
-    return !rt->drc_in_reconcile && (rt->gc_phase == JS_GC_PHASE_NONE || unlikely(rt->gcw_carry));
+    return !rt->drc_in_reconcile && (rt->gc_phase == JS_GC_PHASE_NONE || unlikely(rt->gcp.at_poll));
 }
 
 /* same as JS_FreeValueRT() but faster */
@@ -8137,6 +8140,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     __builtin_free(rt->ss_vec);
     __builtin_free(rt->gcp.dead);
     __builtin_free(rt->gcp.part);
+    __builtin_free(rt->gcp.hold);
     gcp_table_free(rt);
     __builtin_free(rt->ss_sw);
     if (rt->zct)
@@ -15670,8 +15674,8 @@ static void free_var_ref(JSRuntime *rt, JSVarRef *var_ref)
         }
         assert(JS_REF_COUNT(var_ref) > 0);
         if (--JS_REF_COUNT(var_ref) == 0) {
-            if (unlikely(rt->gcw_carry) && !JS_GC_MARK(var_ref)) {
-                gcw_later(rt, &var_ref->header);        /* a closure in the nursery may have it */
+            if (unlikely(rt->gcp.at_poll) && !JS_GC_MARK(var_ref)) {
+                gcp_later(rt, &var_ref->header);        /* a closure in the nursery may have it */
                 return;
             }
             if (var_ref->is_detached) {
@@ -16062,7 +16066,7 @@ static inline __attribute__((always_inline)) void free_tree_ahead(const JSObject
 
 /* A reference is gone. A string of its own characters is one block and goes at once; a plain object or an array joins the stack, so a tree of them is
    released without a link and an unlink of every node; anything else takes the ordinary route. */
-static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, JSValue v, JSFreeNode *stk, int sp, JSFreeAcc *acc, const bool notes)
+static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, JSValue v, JSFreeNode *stk, int sp, JSFreeAcc *acc, const bool notes, const bool final)
 {
     uint32_t tag;
     int rc;
@@ -16072,6 +16076,10 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
     if ((rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0) {
         if (notes)
             gcl_note(rt, v, GCL_BY_FREE);
+        return sp;
+    }
+    if (!final && rc == 0) {
+        js_free_value_rt_slow(rt, v);
         return sp;
     }
     tag = JS_VALUE_GET_TAG(v);
@@ -16111,7 +16119,7 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
 
 /* free_object for plain objects and arrays without weak references, and for those only they hold (gc_phase DECREF): the properties, the elements, the
    blocks. The accounting of the blocks is left to the caller's accumulator. */
-static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc, const bool pieces, const bool notes)
+static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc, const bool pieces, const bool notes, const bool final)
 {
     JSFreeNode stk[JS_TREE_STACK];
     int sp = 0, left = 64;
@@ -16138,7 +16146,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
             }
             for (; i < n; i++, pr++) {
                 if (likely(!(pr->flags & JS_PROP_TMASK)))
-                    sp = free_tree_child(rt, p->prop[i].u.value, stk, sp, acc, notes);
+                    sp = free_tree_child(rt, p->prop[i].u.value, stk, sp, acc, notes, final);
                 else
                     free_property(rt, &p->prop[i], pr->flags);
             }
@@ -16167,7 +16175,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
                         return;
                     if (k + 6 < m && JS_VALUE_HAS_REF_COUNT(e[k + 6]))
                         __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(e[k + 6])), 1, 3);
-                    sp = free_tree_child(rt, e[k], stk, sp, acc, notes);
+                    sp = free_tree_child(rt, e[k], stk, sp, acc, notes, final);
                     k++;
                 }
                 if (unlikely(k < m)) {
@@ -16199,13 +16207,17 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
         k = stk[sp].k;
     }
 }
-static no_inline void free_tree_whole(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, false, false); }
-static no_inline void free_tree_pieces(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, true, false); }
-static no_inline void free_tree_noting(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, rt->drc_in_reconcile, true); }
+static no_inline void free_tree_whole(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, false, false, true); }
+static no_inline void free_tree_pieces(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, true, false, true); }
+static no_inline void free_tree_noting(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, rt->drc_in_reconcile, true, true); }
+/* At a poll only the object itself is known to be dead: what loses its last reference with it waits for the next reconcile. */
+static no_inline void free_tree_at_poll(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc) { free_tree_as(rt, p, k, acc, true, rt->gcl.notes, false); }
 /* The tests that only a collection in pieces needs are in versions of their own. Outside a reconcile it is all freed now: nobody would come back for the rest. */
 static inline void free_tree_at(JSRuntime *rt, JSObject *p, uint32_t k, JSFreeAcc *acc)
 {
-    if (unlikely(rt->gcl.notes))
+    if (unlikely(rt->gcp.at_poll))
+        free_tree_at_poll(rt, p, k, acc);
+    else if (unlikely(rt->gcl.notes))
         free_tree_noting(rt, p, k, acc);
     else if (rt->gcp.on && rt->drc_in_reconcile)
         free_tree_pieces(rt, p, k, acc);
@@ -17223,10 +17235,9 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     /* What waited for the nursery to be empty, and the cells of compiled code: its function objects that live count theirs now. What is given back here may be
        parked already: a count of zero is not final yet. */
     rt->drc_in_reconcile = 0;
-#if JS_GC_READER
-    if (rt->gcw != NULL)
-        gcw_late_free(rt);
-#endif
+    rt->gcp.fell = false;
+    if (rt->gcp.hold_n != 0)
+        gcp_late_free(rt);
 #if QJS_JIT
     js_jit_cells_sweep(rt);
 #endif
@@ -17548,9 +17559,11 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
         js_drc_zero(rt, v);
         return;
     }
-    if (unlikely(rt->gcw_carry)) {              /* garbage is freed on its own; a register or the nursery may name anything else */
-        if ((tag != JS_TAG_OBJECT && tag != JS_TAG_FUNCTION_BYTECODE) || !JS_GC_MARK(JS_VALUE_GET_PTR(v)))
+    if (unlikely(rt->gcp.at_poll)) {            /* what is dead is freed on its own; a register or the nursery may name anything else */
+        if ((tag != JS_TAG_OBJECT && tag != JS_TAG_FUNCTION_BYTECODE) || !JS_GC_MARK(JS_VALUE_GET_PTR(v))) {
             js_drc_zero(rt, v);
+            rt->gcp.fell = true;
+        }
         return;
     }
     if (rt->drc_in_reconcile && JS_GC_IN_ZCT(JS_VALUE_GET_PTR(v)))

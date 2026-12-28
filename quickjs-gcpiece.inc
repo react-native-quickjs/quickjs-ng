@@ -153,6 +153,28 @@ static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
     }
 }
 
+/* `p` may be named by something in the nursery that counts nothing: it keeps a count until the next reconcile. */
+static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p)
+{
+    JS_REF_COUNT(p)++;
+    if (unlikely(rt->gcp.hold_n == rt->gcp.hold_cap)) {
+        uint32_t cap = rt->gcp.hold_cap ? rt->gcp.hold_cap * 2 : 1024;
+        JSGCObjectHeader **t = __builtin_realloc(rt->gcp.hold, cap * sizeof(*t));
+
+        if (t == NULL)
+            return;                 /* no memory: it stays */
+        rt->gcp.hold = t;
+        rt->gcp.hold_cap = cap;
+    }
+    rt->gcp.hold[rt->gcp.hold_n++] = p;
+}
+/* In a reconcile, the nursery empty and the registers pinned. */
+static void gcp_late_free(JSRuntime *rt)
+{
+    while (rt->gcp.hold_n != 0)
+        gcp_unhold(rt, rt->gcp.hold[--rt->gcp.hold_n]);
+}
+
 /* `p`, which waited, is on the list of objects again. */
 static void gcp_back(JSRuntime *rt, JSGCObjectHeader *p)
 {
@@ -800,7 +822,32 @@ static void gcp_free_dead_object(JSRuntime *rt, JSGCObjectHeader *p, JSFreeAcc *
         free_gc_object(rt, p);
 }
 
-/* Frees what is on the two lists of the dead until the time is over. In a reconcile's state: registers pinned, drc_in_reconcile set. */
+/* The same for a value of any other kind. */
+static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_STRING:
+    case JS_TAG_SYMBOL:
+        js_free_string0(rt, JS_VALUE_GET_PTR(v));
+        break;
+    case JS_TAG_STRING_ROPE: {
+        JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
+
+        JS_FreeValueRT(rt, p->left);
+        JS_FreeValueRT(rt, p->right);
+        js_free_rt(rt, p);
+        break;
+    }
+    case JS_TAG_BIG_INT:
+        js_free_rt(rt, JS_VALUE_GET_PTR(v));
+        break;
+    default:
+        free_gc_object(rt, JS_VALUE_GET_PTR(v));
+        break;
+    }
+}
+
+/* Frees what is on the two lists of the dead until the time is over: in a reconcile, or at a poll (gcp_rest). */
 static void gcp_dead_free(JSRuntime *rt)
 {
     JSFreeAcc acc = { 0 };
@@ -822,7 +869,7 @@ static void gcp_dead_free(JSRuntime *rt)
             if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
                 gcp_free_dead_object(rt, JS_VALUE_GET_PTR(v), &acc);
             else
-                js_free_value_rt(rt, v);
+                gcp_free_dead_value(rt, v);
         } else {
             rt->gcp.dead_at = rt->gcp.dead_n = 0;
             break;
@@ -884,6 +931,22 @@ static bool gcp_quiet(JSRuntime *rt)
     return !rt->drc_in_reconcile && rt->gc_phase == JS_GC_PHASE_NONE && !rt->aot_gc_hold && !rt->in_free;
 }
 
+/* Whether something is known to be dead and waits only to be freed. */
+static inline bool gcp_has_rest(JSRuntime *rt) { return gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt)); }
+
+/* What a reconcile or a search has proven dead is freed at a poll. A reconcile only for that would empty the nursery early, and what had no time to die there would
+   be made old, counted, and freed one by one later. */
+static void gcp_rest(JSRuntime *rt)
+{
+    gcp_set_goal(rt);
+    rt->gcp.at_poll = true;
+    gcp_dead_free(rt);
+    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_freed(rt, 0))
+        gcp_step(rt);
+    rt->gcp.at_poll = false;
+    rt->gcp.size_last = js_old_size(rt);
+}
+
 /* One piece of at most about `cycles`. */
 static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 {
@@ -891,6 +954,12 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     uint64_t t;
 
     rt->gcp.deadline = js_cycles() + cycles;
+    if (gcp_has_rest(rt) && (!gcw_polls(rt) || (rt->gcp.turn = !rt->gcp.turn))) {
+        gcp_rest(rt);
+        gcp_note(rt);
+        rt->gcp.last = js_cycles();
+        return;
+    }
 #if JS_GC_READER
     if (gcw_polls(rt)) {                        /* no reconcile for any of that */
         gcw_step(rt);
@@ -900,7 +969,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     }
 #endif
     rt->gcp.turn = !rt->gcp.turn;
-    if (gcp_busy(rt) || rt->gcp.phase == GCP_T0 || rt->gcp.phase >= GCP_FREE || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
+    if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
         js_drc_reconcile_for(rt, cycles);       /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         t = js_cycles();
@@ -1050,7 +1119,8 @@ bool JS_RunGCPieces(JSRuntime *rt, int us)
             break;
         if (gcp_ripe(rt, end - t))
             js_drc_reconcile_for(rt, min_int64(end - t, rt->gcp.slice));
-        else if ((rt->gcp.more || gcw_wants(rt)) && (rt->gcp.phase != GCP_IDLE || gcw_open(rt) || gcp_worth(rt)))
+        else if ((rt->gcp.more || rt->gcp.fell || gcw_wants(rt)) &&
+                 (gcp_has_rest(rt) || gcw_open(rt) || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt)))
             gcp_piece(rt, min_int64(end - t, rt->gcp.slice));
         else
             return false;
