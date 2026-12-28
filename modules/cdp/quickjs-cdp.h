@@ -213,7 +213,7 @@ typedef struct QJSCDPClient {
   bool run_jobs;
   /* The time of messages, in milliseconds since 1970. */
   double (*now_ms)(void *opaque);
-  /* console.memory. It only reports: an evaluation without side effects may ask too. */
+  /* console.memory */
   JSValue (*memory_info)(void *opaque, JSContext *ctx);
   /* Each console call, also without a frontend. */
   void (*console_message)(void *opaque, JSContext *ctx, const char *type, const char *text,

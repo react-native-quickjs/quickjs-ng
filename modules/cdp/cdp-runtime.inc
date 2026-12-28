@@ -1864,18 +1864,16 @@ enum {
 
 static const struct {
   const char *name;
-  const char *params; /* of the function, or NULL: the name stands for a value */
+  bool getter; /* the name stands for a value, not for a function */
 } kCommands[] = {
-    [CMD_KEYS] = {"keys", "object"},      [CMD_VALUES] = {"values", "object"},
-    [CMD_DEBUG] = {"debug", "function, condition"},
-    [CMD_UNDEBUG] = {"undebug", "function"},
-    [CMD_MONITOR] = {"monitor", "function"},
-    [CMD_UNMONITOR] = {"unmonitor", "function"},
-    [CMD_INSPECT] = {"inspect", "object"}, [CMD_COPY] = {"copy", "value"},
-    [CMD_QUERY] = {"queryObjects", "constructor"},
-    [CMD_LAST] = {"$_", NULL},            [CMD_NODE0] = {"$0", NULL},
-    [CMD_NODE1] = {"$1", NULL},           [CMD_NODE2] = {"$2", NULL},
-    [CMD_NODE3] = {"$3", NULL},           [CMD_NODE4] = {"$4", NULL},
+    [CMD_KEYS] = {"keys", false},       [CMD_VALUES] = {"values", false},
+    [CMD_DEBUG] = {"debug", false},     [CMD_UNDEBUG] = {"undebug", false},
+    [CMD_MONITOR] = {"monitor", false}, [CMD_UNMONITOR] = {"unmonitor", false},
+    [CMD_INSPECT] = {"inspect", false}, [CMD_COPY] = {"copy", false},
+    [CMD_QUERY] = {"queryObjects", false},
+    [CMD_LAST] = {"$_", true},          [CMD_NODE0] = {"$0", true},
+    [CMD_NODE1] = {"$1", true},         [CMD_NODE2] = {"$2", true},
+    [CMD_NODE3] = {"$3", true},         [CMD_NODE4] = {"$4", true},
 };
 
 static JSValue run_command(
@@ -2000,7 +1998,7 @@ static JSValue command_call(
   return r;
 }
 
-/* Hands out a function of the command line, or the text that one has as a string. data: [it] */
+/* Hands out a function of the command line. If that one does something (magic 0) this counts as doing it already. */
 static JSValue command_get(
     JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
     int magic, JSValueConst *data) {
@@ -2022,11 +2020,11 @@ static JSValue command_set(
   return r < 0 ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
-/* What only shows something. A function of the command line that does more may be looked at, and is refused when it is called. */
+/* The functions of the command line that only show something. */
 static bool command_is_quiet(JSContext *ctx, JSValueConst func, void *native,
                              int magic, void *opaque) {
   (void)ctx, (void)func, (void)opaque;
-  return native == (void *)command_get || native == (void *)memory_get ||
+  return (native == (void *)command_get && magic) ||
          (native == (void *)command_call &&
           (magic == CMD_KEYS || magic == CMD_VALUES || magic >= CMD_LAST));
 }
@@ -2054,21 +2052,22 @@ static JSValue end_quiet(QJSCDPAgent *agent, JSContext *ctx, JSValue v) {
   return JS_EXCEPTION;
 }
 
-/* Its toString() names the parameters. */
-static void command_text(JSContext *ctx, JSValueConst f, const char *name, const char *params) {
-  char text[96];
-  snprintf(text, sizeof(text), "function %s(%s) { [Command Line API] }", name, params);
-  JSValue shown = JS_NewString(ctx, text);
-  JS_DefinePropertyValueStr(
-      ctx, f, "toString", JS_NewCFunctionData(ctx, command_get, 0, 0, 1, vc(&shown)), JS_PROP_C_W_E);
-  JS_FreeValue(ctx, shown);
+static bool command_acts(JSContext *ctx, JSAtom name) {
+  static const char *const quiet[] = {
+      "dir", "dirxml", "profile", "profileEnd", "clear", "table", "keys", "values"};
+  const char *text = JS_AtomToCString(ctx, name);
+  bool acts = true;
+  for (size_t i = 0; text && i < countof(quiet); i++) acts &= strcmp(quiet[i], text) != 0;
+  JS_FreeCString(ctx, text);
+  return acts;
 }
 
 #define NO_COMMANDS "Failed to install command line API"
 
 /* Puts the functions on the global object, where the program has nothing of that name. Returns what was put there: the getters by name.
-   An exception, which is not pending: a function in strict mode is at work, and the global object takes nothing. */
-static JSValue install_commands(Session *s, JSContext *ctx) {
+   `quiet`: for an evaluation that may change nothing. An exception, which is not pending: a function in strict mode is at work, and the
+   global object takes nothing. */
+static JSValue install_commands(Session *s, JSContext *ctx, bool quiet) {
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue added, api;
   JSPropertyEnum *names;
@@ -2095,11 +2094,10 @@ static JSValue install_commands(Session *s, JSContext *ctx) {
   JSValue number = JS_NewInt32(ctx, s->number);
   for (size_t i = 0; i < countof(kCommands); i++) {
     JSValue f = JS_NewCFunctionData(ctx, command_call, 1, (int)i, 1, vc(&number));
-    if (kCommands[i].params) {
+    if (!kCommands[i].getter) {
       JS_DefinePropertyValueStr(
           ctx, f, "name", JS_NewString(ctx, kCommands[i].name),
           JS_PROP_CONFIGURABLE);
-      command_text(ctx, f, kCommands[i].name, kCommands[i].params);
       JS_DefinePropertyValueStr(ctx, api, kCommands[i].name, f, JS_PROP_C_W_E);
     } else {
       JSAtom a = JS_NewAtom(ctx, kCommands[i].name);
@@ -2123,7 +2121,7 @@ static JSValue install_commands(Session *s, JSContext *ctx) {
       if (JS_GetOwnProperty(ctx, &d, api, a) <= 0) continue;
       if (!(d.flags & JS_PROP_GETSET))
         d.getter = JS_NewCFunctionData(
-            ctx, command_get, 0, 0, 1, vc(&d.value));
+            ctx, command_get, 0, !quiet || !command_acts(ctx, a), 1, vc(&d.value));
       if (!JS_IsFunction(ctx, d.setter)) {
         JSValue name = JS_AtomToString(ctx, a);
         JS_FreeValue(ctx, d.setter);
@@ -2231,7 +2229,7 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted) {
     /* the client may run code of its own for that: a pause that was asked for is for the expression */
     agent->quiet++;
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, no_effect);
     agent->quiet--;
   }
   if (JS_IsException(commands)) {
@@ -2639,7 +2637,7 @@ static void runtime_run_script(Session *s, int id, const Json *params) {
   const bool silent = json_is_true(params, "silent");
   JSValue commands = JS_UNDEFINED;
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, false);
   agent->muted += silent;
   agent->silent += silent;
   JSValue v = JS_EvalFunction(ctx, k.func);

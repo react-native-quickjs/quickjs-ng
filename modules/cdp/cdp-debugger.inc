@@ -2726,7 +2726,7 @@ static void debugger_evaluate(Session *s, int id, const Json *params) {
   JSValue commands = JS_UNDEFINED;
   JS_DupContext(ctx);
   if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
-    commands = install_commands(s, ctx);
+    commands = install_commands(s, ctx, no_effect);
   if (JS_IsException(commands)) {
     JS_FreeContext(ctx);
     send_error(s, id, NO_COMMANDS);
