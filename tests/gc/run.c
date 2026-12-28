@@ -304,5 +304,10 @@ int main(int argc, char **argv)
         r = js_std_loop(ctx);
     // the process ends: taking the heap apart is no stop that anybody waits for
     fflush(stdout);
+    if (getenv("QJS_GC_STATS")) {      // they are printed when the runtime ends
+        js_std_free_handlers(rt);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
     exit(r != 0);
 }

@@ -998,6 +998,7 @@ static void js_wasm_gc_pin(JSRuntime *rt)
 
     if (st == NULL || st->depth == 0 || !st->has_objs || !jw_seen(rt, &w))
         return;
+    gco_whole(rt);
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
 

@@ -1036,6 +1036,23 @@ struct JSRuntime {
         uint32_t in_one;            /* so often that ended with a collection in one stop */
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
+    struct {                        /* quickjs-gcage.inc */
+        bool on;
+        bool fixed;
+        bool die;                   /* much of what was made old lately has died: no object is made old where it is made (y_site_eval) */
+        bool mixed;                 /* gc_obj_list has old objects, too */
+        struct list_head old;       /* what is looked at by the search of the whole heap alone */
+#define GCO_AGES 2
+        struct { struct GCOCohort *first, *last; } age[GCO_AGES];
+        struct GCOCohort *spare;
+        uint64_t made, closed;      /* bytes that were made old in all, and when the last cohort was closed */
+        size_t wait;                /* a cohort is looked at when so many more were (gco_need) */
+        uint32_t max;               /* objects for one stop */
+        struct JSGCObjectHeader **m, **stk;
+        uint32_t cap, stk_n, n, most;
+        int now;                    /* the age that is looked at */
+        uint64_t st_n[GCO_AGES], st_seen[GCO_AGES], st_dead[GCO_AGES], st_t, st_most;
+    } gco;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */
     bool gcw_wanted;                /* JS_SetGCThread: there is to be one whenever memory work is done in pieces */
     bool gcw_set;                   /* it has members: their counts are taken out (gcw_arm) */
@@ -1814,6 +1831,7 @@ typedef struct JSVarRef {
        js_frame_set_coro. Cleared when the var_ref is detached; the ref is
        released on detach/free. */
     uint8_t is_coro;
+    uint8_t gc_age;     /* as JSObject.gc_live and gc_old: gco_age */
     JSValue *pvalue; /* pointer to the value, either on the stack or
                         to 'value' */
     union {
@@ -3086,6 +3104,7 @@ typedef struct JSAsyncFunctionData {
     JSGCObjectHeader header; /* must come first */
     JSValue resolving_funcs[2];
     bool is_active; /* true if the async function state is valid */
+    uint8_t gc_age; /* gco_age */
     struct JSJobEntry **job; /* while the function goes on after an `await`: the entry that waited, for the next one */
     JSAsyncFunctionState func_state;
 } JSAsyncFunctionData;
@@ -3408,7 +3427,7 @@ struct JSObject {
     uint8_t has_weak_ref : 1; /* the runtime's weak table holds this object's weak references */
     uint8_t gc_old : 1; /* survived a collection: the young cycle collector does not look at it */
     uint8_t gc_young : 1; /* a member of the set a young collection is processing; with JS_SetGCPieces: on the list of suspects */
-    uint8_t gc_live : 1;  /* ... found reachable from outside the set */
+    uint8_t gc_live : 1;  /* ... found reachable from outside the set; with JS_SetGCPieces: gco_age */
     /* A full collection's trial deletion found this plain object or fast Array to hold no reference it follows but its shape and objects
        (no accessor, variable-reference, autoinit or bytecode property); set for every such object it visits, read only after. */
     uint8_t gc_pure : 1;
@@ -3805,6 +3824,12 @@ static bool gcp_gone(JSRuntime *rt, const void *p);
 static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);
+typedef struct GCOCohort GCOCohort;
+static void gco_whole(JSRuntime *rt);
+static void gco_begin(JSRuntime *rt);
+static void gco_end(JSRuntime *rt);
+static void gco_stats(JSRuntime *rt);
+static inline struct list_head *gco_old_list(JSRuntime *rt) { return rt->gco.on ? &rt->gco.old : &rt->gc_obj_list; }
 static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p);
 static void gcp_late_free(JSRuntime *rt);
 /* For tests: with the bit `k` in QJS_GC_NOHOOK one kind of these calls does nothing for the reader's members, and a test has to fail. */
@@ -3998,6 +4023,7 @@ static void gcp_set_goal(JSRuntime *rt)
 {
     size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0;
 
+    rt->gco.made += more;
     rt->gcp.goal = now > 2 * more ? now - 2 * more : 0;
     rt->gcp.free_end = rt->gcp.deadline + 6000000;
 }
@@ -7966,9 +7992,10 @@ static void y_site_eval(YNursery *yn) {
         continue;
 #endif
         s->am += s->made; s->as += s->surv; s->made = s->surv = 0;
-        if (s->am < 256) continue;
+        if (s->am < 256 && !(s->pre && yn->rt->gco.die)) continue;
         was = s->pre;
-        if ((uint64_t)s->as * 100 >= (uint64_t)s->am * y_pre_on) s->pre = 1;
+        if (yn->rt->gco.die) s->pre = 0;
+        else if ((uint64_t)s->as * 100 >= (uint64_t)s->am * y_pre_on) s->pre = 1;
         else if ((uint64_t)s->as * 100 < (uint64_t)s->am * y_pre_off) s->pre = 0;
         s->am >>= 1; s->as >>= 1;
         if (s->pre != was) {
@@ -8050,6 +8077,7 @@ static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
     y_site_promoted(yn, *(uint32_t *)p);
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
+    c->gc_age = 0;
     Y_NOTED(p) = 0;
     Y_CHUNK_OF(p)->ymode = 2;
     Y_KIND(p) = 0x40;
@@ -8264,6 +8292,7 @@ static void js_debug_drop_starts(JSRuntime *rt)
     struct JSDebugStart *t;
     int i, n = 0;
 
+    gco_whole(rt);
     for (i = 0; i < (int)countof(lists); i++) {
         list_for_each(el, lists[i]) {
             JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
@@ -8488,7 +8517,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     /* Nothing is live on the machine stack any more: a stale word in a frame slot must not pin an object (and its cycle) through the collection below. */
     rt->ss_final = true;
     if (js_env("QJS_GC_STATS") && rt->gcp.on)
-        gcl_stats(rt);
+        gcl_stats(rt), gco_stats(rt);
 #if JS_GC_READER
     if (js_env("QJS_GC_STATS") && rt->gcw != NULL)
         gcw_stats(rt);
@@ -8499,6 +8528,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     gcp_finish(rt);
     gcl_forget(rt);         /* after it: an object it had yet to free may be a suspect */
     rt->gcp.on = false;
+    gco_end(rt);
     __builtin_free(rt->gcl.sus);
     __builtin_free(rt->gcl.where);
     __builtin_free(rt->gcl.seed);
@@ -10084,6 +10114,7 @@ static void js_release_context(JSContext *ctx)
         JSGCObjectHeader *p;
         printf("JSObjects: {\n");
         JS_DumpObjectHeader(ctx->rt);
+        gco_whole(rt);
         list_for_each(el, &rt->gc_obj_list) {
             p = list_entry(el, JSGCObjectHeader, link);
             JS_DumpGCObject(rt, p);
@@ -14886,6 +14917,7 @@ static __maybe_unused void JS_DumpShapes(JSRuntime *rt)
         }
     }
     /* dump non-hashed shapes */
+    gco_whole(rt);
     list_for_each(el, &rt->gc_obj_list) {
         gp = list_entry(el, JSGCObjectHeader, link);
         if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
@@ -17949,6 +17981,8 @@ static void y_collect(JSRuntime *rt)
         y_site_promoted(yn, *(uint32_t *)p);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
             JS_REF_COUNT(p->shape)++;
+        else
+            ((JSVarRef *)p)->gc_age = 0;
         JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
         js_rc(p)->mark = 0;
         Y_NOTED(p) = 0;
@@ -19240,8 +19274,10 @@ static void gc_free_cycles(JSRuntime *rt)
     init_list_head(&rt->gc_zero_ref_count_list);
 }
 
+static void gco_in_reconcile(JSRuntime *rt);
 #include "quickjs-gcpiece.inc"
 #include "quickjs-gclocal.inc"
+#include "quickjs-gcage.inc"
 #if JS_GC_READER
 #include "quickjs-gcthread.inc"
 #else
@@ -19286,6 +19322,7 @@ static void js_gc_settle(JSRuntime *rt)
         gcp_finish(rt);                         /* what the search near the suspects has just found; what that alone held goes in the next turn */
     }
 #endif
+    gco_whole(rt);
 }
 #endif
 
@@ -19685,7 +19722,7 @@ static void js_run_gc1(JSRuntime *rt, bool young)
         js_eval_forget(rt);
         if (rt->gcp.on && js_env("QJS_GC_STATS")) {
             gcp_stats(rt);
-            gcl_stats(rt);
+            gcl_stats(rt), gco_stats(rt);
         }
 #if JS_GC_READER
         if (rt->gcw != NULL && js_env("QJS_GC_STATS"))
@@ -19753,6 +19790,7 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
     size_t s_in = rt->malloc_state.malloc_size;
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on)))
         t1 = c_in;
+    gco_whole(rt);
 #if JS_WASM_OBJS
     if (!young)
         js_wasm_gc_pin(rt);
@@ -35889,6 +35927,7 @@ static JSVarRef *js_create_var_ref(JSContext *ctx, bool is_gc_object)
     var_ref->is_lexical = false;
     var_ref->is_const = false;
     var_ref->is_coro = false;
+    var_ref->gc_age = 0;
     var_ref->value = JS_UNDEFINED;
     var_ref->pvalue = &var_ref->value;
     if (is_gc_object)
@@ -35950,6 +35989,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
            generator whose parameters are being set) the running function is a
            GC root and no extra bookkeeping is needed yet. */
         var_ref->is_coro = (sf->cur_gc_obj != NULL);
+        var_ref->gc_age = 0;
         if (sf->cur_gc_obj) {
             JS_REF_COUNT(sf->cur_gc_obj)++;
             add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
@@ -35974,6 +36014,7 @@ static JSVarRef *get_var_ref(JSContext *ctx, JSStackFrame *sf, int var_idx,
         var_ref->is_lexical = false;
         var_ref->is_const = false;
         var_ref->is_coro = false;
+        var_ref->gc_age = 0;
         var_ref->value = js_dup(*pvalue);
         var_ref->pvalue = &var_ref->value;
         add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
@@ -36433,6 +36474,7 @@ static void close_var_ref(JSRuntime *rt, JSVarRef *var_ref)
     /* the reference is no longer to a local variable */
     var_ref->is_detached = true;
     var_ref->is_coro = false;
+    var_ref->gc_age = 0;
     /* an open coroutine var_ref is already a GC object and holds a
        reference to its coroutine; drop it now that it is detached. */
     if (coro)
@@ -76184,6 +76226,7 @@ static JSVarRef *js_create_module_var(JSContext *ctx, bool is_lexical)
     var_ref->is_lexical = false;
     var_ref->is_const = false;
     var_ref->is_coro = false;
+    var_ref->gc_age = 0;
     add_gc_object(ctx->rt, &var_ref->header, JS_GC_OBJ_TYPE_VAR_REF);
     return var_ref;
 }
@@ -144440,6 +144483,7 @@ const void *JS_GetDebugAwaiter(JSContext *ctx, int level)
 
     if (JS_GetFrameInfoAtLevel(ctx, level, &f) < 0 || f.activation == NULL)
         return NULL;
+    gco_whole(ctx->rt);
     list_for_each(el, &ctx->rt->gc_obj_list) {
         const JSGCObjectHeader *h = list_entry(el, JSGCObjectHeader, link);
         const JSAsyncFunctionData *d = (const JSAsyncFunctionData *)h;

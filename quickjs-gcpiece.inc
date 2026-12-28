@@ -193,7 +193,7 @@ static void gcp_back(JSRuntime *rt, JSGCObjectHeader *p)
     if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
         ((JSObject *)p)->gc_old = 1;
     /* at the head: the tail is where gc_young looks for new objects */
-    list_add(&p->link, &rt->gc_obj_list);
+    list_add(&p->link, gco_old_list(rt));
     gcp_unhold(rt, p);
 }
 
@@ -419,6 +419,7 @@ static void gcp_start(JSRuntime *rt)
     gcp_began(rt);
     js_look_release(rt);
     rt->gcl.st_full++;
+    gco_whole(rt);
     list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
@@ -443,13 +444,13 @@ static void gcp_cancel(JSRuntime *rt)
         if (JS_GC_ENROLLED(m->p)) {
             JS_REF_COUNT(m->p) += m->rc;
             JS_GC_ENROLLED(m->p) = 0;
-            list_add(&m->p->link, &rt->gc_obj_list);
+            list_add(&m->p->link, gco_old_list(rt));
         } else {
             gcp_back(rt, m->p);
         }
     }
     rt->gcp.pending = rt->gcp.big_i = 0;
-    list_splice_tail_init(&rt->gcp.todo, &rt->gc_obj_list);
+    list_splice_tail_init(&rt->gcp.todo, gco_old_list(rt));
     rt->gcp.n = 0;
     rt->gcl.later_n = 0;
     rt->gcp.phase = GCP_IDLE;
@@ -462,6 +463,7 @@ static void gcp_give_up(JSRuntime *rt)
         gcp_cancel(rt);
         gcp_note(rt);
     }
+    gco_whole(rt);
 }
 
 /* When a search of the whole heap is due (gcp_due), and how much of the time it gets. Each search looks at every object, so the heap has to grow by a part of what
@@ -737,7 +739,7 @@ static void gcp_step1(JSRuntime *rt)
             __builtin_prefetch((char *)el->next - 16, 1);
             if (JS_GC_IN_ZCT(p) || JS_REF_COUNT(p) <= 0 || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_CONTEXT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
                 list_del(el);
-                list_add(el, &rt->gc_obj_list);
+                list_add(el, gco_old_list(rt));
             } else if (!gcp_enrol(rt, p)) {
                 gcp_cancel(rt);             /* no memory for the table */
             }
@@ -1050,6 +1052,8 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcl.base = rt->malloc_state.malloc_size;
     js_gc_limit_alive(rt, rt->gcl.base);
     gcl_rest(rt);
+    if (rt->gco.on)
+        gco_in_reconcile(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_freed(rt, 0))
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
@@ -1205,6 +1209,11 @@ static bool gcp_due(JSRuntime *rt)
     /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
     grow = after / 100 * GCP_GROW << rt->gcp.idle;
     bound = after / 100 * GCP_BOUND;
+    if (rt->gco.on) {           /* garbage that does not get old is found without it */
+        grow = bound + 2 * rt->gco.wait;
+        bound = 2 * bound + 2 * rt->gco.wait;
+        size = js_old_size(rt);
+    }
     if (size < after + (grow < bound ? grow : bound) + GCP_FLOOR)
         return false;
     return size >= after + bound + GCP_FLOOR || gcp_has_time(rt);
@@ -1250,6 +1259,11 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
         rt->gcl.limit = 4000;
         rt->gcl.notes = gcp_check_on > 0;
         rt->gcp.on = true;
+        if (js_env("QJS_GC_AGES")) {
+            rt->gcl.notes = false;
+            rt->gcl.fixed = true;
+            gco_begin(rt);
+        }
     }
     rt->gcp.leaving = false;
     rt->gcp.slice = (uint64_t)us * 3000;
@@ -1271,6 +1285,7 @@ static bool gcp_leave_now(JSRuntime *rt)
     if (likely(!rt->gcp.leaving) || rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || rt->gcp.hold_n != 0 || rt->gcp.fell)
         return false;
     rt->gcp.on = rt->gcp.leaving = rt->gcp.more = false;
+    gco_end(rt);
     /* The pace was that of the searches in pieces. The next collection looks at everything, for what they had not come to is not among the new objects any more,
        and it is due when the heap has grown by an eighth. */
     size_t size = rt->malloc_state.malloc_size;

@@ -2199,6 +2199,7 @@ static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarR
     remove_gc_object(&c->header);
     c->is_detached = false;
     c->is_coro = false;
+    c->gc_age = 0;
     c->pvalue = home;
     c->var_ref_idx = (uint16_t)k;
     c->stack_frame = f->sf;
