@@ -1267,6 +1267,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         FB_OR(pc, k);
         if (!(k & JF_SHAPE))
             news += prof_kind(jf, pc, cls);
+        if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING || JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
+            news += prof_acc(ctx, jf, pc, ACC_GET, o, key, JS_ATOM_NULL);       /* what a read would find says whether there is something */
         break;
     }
     case ROP_add_imm_s: FB_OR(pc, prof_step(REG_BIN_ADD, PREG(v[1]), v[2])); break;

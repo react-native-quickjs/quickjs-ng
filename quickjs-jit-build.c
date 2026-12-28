@@ -4062,6 +4062,8 @@ static uint32_t instance_of(JB *jb, uint32_t a, uint32_t b)
     return jb_check(jb, J_INSTOF, R_BOOL, JT_BOOL, jb_tag(jb, a), q, 0, JX_SHAPE);
 }
 
+static uint32_t named_in(JB *jb, uint32_t key, uint32_t o);
+
 static int ta_kind(JB *jb, int cls);
 static uint32_t elem_index(JB *jb, uint32_t k, int fb);
 
@@ -4078,6 +4080,8 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
 
         if (sub == REG_BIN_INSTANCEOF && (r = instance_of(jb, a, b)) != JN_NONE)
             return r;
+        if (sub == REG_BIN_IN && ((r = named_in(jb, a, b)) != JN_NONE || jb->dead))
+            return r != JN_NONE ? r : a;
         /* an index into an array: there when the element is, and the read that follows needs the same tests */
         if (sub == REG_BIN_IN && !jb->effect && !(jj_at(jb->g, a)->type & ~JT_NUM) && may_be(jb, b, JT_OBJ) && jb->inst->fn->fb[jb->pc] == 0 &&
             jb->inst->fn->fb[jb->pc + 1] == 0 && jb_virt(jb, b) == NULL) {
@@ -4967,6 +4971,57 @@ static int named_element(JB *jb, uint32_t key)
     jb->aelem = 1;
     jb->acc = &fn->accs[i].s;
     return 1;
+}
+
+/* `key in o` where the key was always the same string or symbol, for the shapes a read of it was noted for: whether there is something follows from the
+   shape. JN_NONE: the engine is asked. */
+static uint32_t named_in(JB *jb, uint32_t key, uint32_t o)
+{
+    const JJFn *fn = jb->inst->fn;
+    const JJSite *s;
+    uint32_t i, r = JN_NONE;
+    int k, there = 0, one = -1, none = -1;
+
+    if (jb->effect || (fn->fb[jb->pc] & JF_TYPE) || jb_virt(jb, o) != NULL || !may_be(jb, o, JT_OBJ))
+        return JN_NONE;
+    for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
+        ;
+    if (i == fn->naccs)
+        return JN_NONE;
+    s = &fn->accs[i].s;
+    if (s->n == 0 || s->mega || s->open)
+        return JN_NONE;
+    for (k = 0; k < s->n; k++) {
+        if (s->w[k].shape < 0)
+            return JN_NONE;
+        if (s->w[k].kind == JP_ABSENT)
+            none = k;
+        else
+            there++, one = k;
+    }
+    if ((none >= 0 && there > 1 && s->n - there > 1) || !named_element(jb, key))
+        return JN_NONE;
+    o = jb_obj(jb, o);
+    if (!jb->dead) {
+        for (k = 0; k < s->n; k++)
+            JJ_USE(&s->w[k], JU_ANY);
+        JJ_USE(s, JU_LIST);
+        if (s->n == 1)
+            check_shape(jb, o, s->w[0].shape);
+        else if (known_shape(jb, o) < 0 || way_of(s, known_shape(jb, o)) == NULL)
+            check_shapes(jb, o, s);
+    }
+    if (jb->dead)
+        r = JN_NONE;
+    else if (there == 0 || none < 0)
+        r = jb_bool(jb, there != 0);
+    else if (there == 1)
+        r = jb_node(jb, J_SHAPE_IS, R_BOOL, JT_BOOL, o, JN_NONE, JN_NONE, (uint32_t)s->w[one].shape);
+    else
+        r = jb_not(jb, jb_node(jb, J_SHAPE_IS, R_BOOL, JT_BOOL, o, JN_NONE, JN_NONE, (uint32_t)s->w[none].shape));
+    jb->acc = NULL;
+    jb->aelem = 0;
+    return r;
 }
 
 /* The class of the receiver at an element site: 0 an array, 255 several kinds, else a typed array's number. */
