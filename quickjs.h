@@ -885,9 +885,12 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
    collection that is deferred (JS_SetGCDeferred) is not started by this. */
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 /* Memory work in pieces of about `us` microseconds between pieces of the
-   program, instead of long stops; 0, the default: off. Register VM only: -1
-   otherwise, and for 0 when there is a reader (JS_SetGCReader), which needs
-   them. The memory in use is a little larger. */
+   program, instead of long stops; 0, the default: off. Garbage in cycles is
+   then looked for near the objects that lost a reference, and in the whole heap
+   when it grows all the same. The memory in use is a little larger. Register VM
+   only: -1 otherwise.
+   This and JS_SetGCThread can be called at any time and in any order, and
+   return at once: what is under way is ended by the next pieces. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
 /* The host has time, `us` microseconds of it: do what is open now, and what
    would otherwise be a stop in the middle of what the program does next. To
@@ -897,12 +900,11 @@ JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
    again after that time. Then the garbage of a program that has stopped is gone
    within a second, and its spare memory is given back. */
 JS_EXTERN int JS_RunGCPieces(JSRuntime *rt, int us);
-/* With JS_SetGCPieces: garbage in cycles is looked for near the objects that lost a reference, and in the whole heap only when it grows all the same.
-   Returns -1 without JS_SetGCPieces. */
-JS_EXTERN int JS_SetGCLocal(JSRuntime *rt, bool on);
-/* With JS_SetGCPieces: a second thread, which only reads, looks for garbage in cycles whenever the heap has grown by `grow` percent. For as long as the
-   runtime lives. Returns -1 where that is not possible: then garbage is looked for on this thread. */
-JS_EXTERN int JS_SetGCReader(JSRuntime *rt, int grow);
+/* With JS_SetGCPieces: a second thread, which only reads, looks for garbage in
+   cycles. It is there whenever memory work is done in pieces, until this is
+   called with false. Best called before the program makes anything. Returns -1
+   where there can be no such thread: then garbage is looked for on this one. */
+JS_EXTERN int JS_SetGCThread(JSRuntime *rt, bool on);
 /* Inside the engine: every object has its count again. Whoever looks at counts calls it first. */
 void js_gc_let_go(JSRuntime *rt);
 /* A collection of cycles stops the program, the longer the more objects there

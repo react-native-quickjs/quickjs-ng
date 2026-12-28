@@ -1,5 +1,5 @@
 // A full collection begins while old objects that lost their last reference are held until the next reconcile, and nothing else waits.
-// QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1 QJS_GC_READ_STALL=30 QJS_GC_LOCAL=0
+// QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1 QJS_GC_READ_STALL=30
 const N = 100000, live = [];
 const make = i => ({ i, b: { i, c: [i, i + 1] } });
 for (let i = 0; i < N; i++) live.push(make(i));

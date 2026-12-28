@@ -1,8 +1,8 @@
 // Something that lives goes while garbage that a search has found still waits to be freed, a piece at a time:
 //   maps   weak maps, whose values are dead with their keys: each map gives up a value that is garbage already
 //   regs   the targets of registries that are garbage: no job may get the value that such a registry holds
-// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_LOCAL=1 QJS_GC_FLOOR=1 QJS_GC_GROW=5, and with
-// QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_READ_MB=0. Needs a build with QJS_GC_TRACE; one with assertions or a sanitizer finds more.
+// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_SMALL=1, and with
+// QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1. Needs a build with QJS_GC_TRACE; one with assertions or a sanitizer finds more.
 const { reader } = dom, [what, when] = scriptArgs.slice(1);
 const thread = reader(6, null, 0) >= 0, PROVEN = 13, CARRY = 14, IDLE = 0, RESTORE = 5, FREE = 6, SHAPES = 7;
 const spin = n => { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; };

@@ -1,5 +1,5 @@
 // The value of an entry of a weak map belongs to its key. Keys and values are garbage and wait to be freed, a piece at a time, when the maps go: each gives up
-// a value that is dead already. gc-run tests/gc/weak-map-goes.js x 0, with QJS_GC_PIECES=1 QJS_GC_THREAD=1 QJS_GC_READ_MB=0. That a map
+// a value that is dead already. gc-run tests/gc/weak-map-goes.js x 0, with QJS_GC_PIECES=1 QJS_GC_THREAD=1 QJS_GC_SMALL=1. That a map
 // goes at the right time is chance: run it some twenty times.
 const { reader } = dom, CARRY = 14;
 const spin = n => { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; };

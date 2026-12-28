@@ -110,7 +110,7 @@ for name in "$@"; do
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
         collector*)
             run "collector" env JOBS="$jobs" bash tests/gc/run.sh "$b/gc-run$exe" "$b/qjs$exe"
-            for gc in "QJS_GC_PIECES=1000 QJS_GC_LOCAL=1" "QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1"; do
+            for gc in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1"; do
                 run "engine tests, $gc" env $gc "$b/run-test262$exe" -c tests.conf -x tests/embed-excluded.txt
                 run "API, $gc" env $gc "$b/api-test$exe"
                 run "interface for hosts, $gc" env $gc "$b/embed-host-test$exe"

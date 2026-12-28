@@ -1,5 +1,5 @@
 // The thread that reads the heap ends with its runtime, whatever it is doing then: also in the middle of a walk, waiting for what the other thread is to copy.
-// qjs --std -m tests/gc/readers-end.js, with QJS_GC_THREAD=1 QJS_GC_READ_MB=0. Counts the threads of the process, as Linux shows them.
+// qjs --std -m tests/gc/readers-end.js, with QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1. Counts the threads of the process, as Linux shows them.
 import * as os from "qjs:os";
 
 const N = 60, threads = () => os.readdir("/proc/self/task")[0].length;

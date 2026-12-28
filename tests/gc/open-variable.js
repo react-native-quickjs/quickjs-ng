@@ -1,5 +1,5 @@
 // The frame of a generator or an async function knows its captured variables without counting them. Closures over them die in cycles, with the
-// variable, while the frame lives, makes another closure over the same variable and ends. Run it with QJS_GC_PIECES=300 QJS_GC_LOCAL=0, and without.
+// variable, while the frame lives, makes another closure over the same variable and ends. Run it with QJS_GC_PIECES=300, and without.
 function* gen(id) {
     let x = { id };
     (function () { const f = () => x; f.me = f; })();

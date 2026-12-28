@@ -104,16 +104,18 @@ static JSValue heap_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return JS_NewInt64(ctx, JS_GetMallocSize(JS_GetRuntime(ctx)));
 }
 
-// mode(us, local): collections in pieces of so many microseconds, 0 for none, and the search near suspects on or off, or as it is without `local`
+// mode(us, thread): collections in pieces of so many microseconds, 0 for none, as they are if negative; and the thread that reads the heap, as it is without `thread`
 static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     JSRuntime *rt = JS_GetRuntime(ctx);
     int32_t us;
+    int r = 0;
 
     if (JS_ToInt32(ctx, &us, argv[0]))
         return JS_EXCEPTION;
-    JS_SetGCPieces(rt, us);
-    return JS_NewInt32(ctx, JS_IsUndefined(argv[1]) ? 0 : JS_SetGCLocal(rt, JS_ToBool(ctx, argv[1])));
+    if (us >= 0)
+        r = JS_SetGCPieces(rt, us);
+    return JS_NewInt32(ctx, r != 0 || JS_IsUndefined(argv[1]) ? r : JS_SetGCThread(rt, JS_ToBool(ctx, argv[1])));
 }
 
 // idle(ms): the program has nothing to do for so long, and the collector may use it; as an embedder does between two frames. In how many ms to call it again

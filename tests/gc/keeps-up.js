@@ -1,6 +1,6 @@
 // A program that makes garbage in cycles faster than it is found in pieces, or by the reader, does not use more and more memory; and one whose live part grows is
 // not stopped for a collection of everything; and a few large blocks that live beside small garbage do not make the whole heap be searched all the time.
-// gc-run tests/gc/keeps-up.js cycles|grows|leaps|loads|typed|arrays|strings 0, with QJS_GC_PIECES=1000 and QJS_GC_LOCAL=1, or QJS_GC_THREAD=25 QJS_GC_READ_MB=1. Needs a build with QJS_GC_TRACE.
+// gc-run tests/gc/keeps-up.js cycles|grows|leaps|loads|typed|arrays|strings 0, with QJS_GC_PIECES=1000, with and without QJS_GC_THREAD=1. Needs a build with QJS_GC_TRACE.
 // loads: with QJS_GC_READ_STALL=60 the heap can grow to five times and more between two rounds of the reader.
 const what = scriptArgs[1], stops = () => dom.reader(8, null, 0);
 function pair() { const a = { x: 1, y: null }, b = { x: 2, y: a }; a.y = b; return a; }

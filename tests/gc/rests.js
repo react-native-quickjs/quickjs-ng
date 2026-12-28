@@ -1,6 +1,6 @@
 // A program that has stopped gives back what it does not use, when its host calls JS_RunGCPieces again after the time that it is told: garbage in cycles and other
 // garbage is gone within about a second, then there is nothing more to do, and the memory of the process has come down. Then the program goes on, and stops again.
-// gc-run tests/gc/rests.js x 0 with QJS_GC_PIECES=1000, with QJS_GC_LOCAL=0 or 1, with and without QJS_GC_THREAD=25 QJS_GC_READ_MB=1
+// gc-run tests/gc/rests.js x 0 with QJS_GC_PIECES=1000, with and without QJS_GC_THREAD=1
 const { idle, heap } = dom, now = () => os.now() / 1000;
 const rss = () => { const f = std.open("/proc/self/statm", "r"), v = f.readAsString().split(" ")[1] * 4096; f.close(); return v; };
 const MB = 1048576, bad = [];

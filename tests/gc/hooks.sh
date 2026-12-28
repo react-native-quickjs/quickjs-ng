@@ -7,7 +7,8 @@
 # 6: what leaves an object without a count goes to a register; it is counted when it is stored again. That is reasoning, not a proof.
 cd "$(dirname "$0")" || exit 2
 ulimit -c 0
-export QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1 QJS_GC_LOCAL=0
+# compiled code holds in registers what the cases change in objects: there they pass without the calls
+export QJS_JIT_MODE=off QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1
 bad=0
 for c in reorder:1 storage:2 record:8 weak:16 reorder:128 storage:128 record:128; do
     n=0

@@ -1,7 +1,7 @@
 // A collection that is asked for empties the list of the dead first, and with that finds garbage in cycles near them. It looks at so many objects around each
 // suspect and at no more: the others lose their last reference when that garbage is freed. They have to be freed too, and once: a proxy, a plain object and an
 // array, which wait for it in different ways.
-// qjs --std -m tests/gc/last-holder.js, with QJS_GC_LOCAL=1 QJS_GC_NOTES=1.
+// qjs --std -m tests/gc/last-holder.js, with QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1: suspects are noticed from the start then.
 import * as std from "qjs:std";
 import * as os from "qjs:os";
 

@@ -1029,19 +1029,21 @@ struct JSRuntime {
         bool edges;                 /* they are of EDGES, else of what is live */
         uint8_t idle;               /* how many searches in a row found less than a sixteenth of the heap, up to 2 */
         bool ending;                /* gcp_finish: no search begins */
+        bool leaving;               /* JS_SetGCPieces(rt, 0): no search begins, and when nothing is open `on` becomes false (gcp_leave_now) */
         uint8_t behind;             /* so many rounds in a row ended with more in use than they began with (gcp_keeps_up) */
         uint32_t in_one;            /* so often that ended with a collection in one stop */
         bool turn;                  /* whose the last piece was, when both searches have work */
     } gcp;
     struct JSGCReader *gcw;         /* quickjs-gcthread.inc */
+    bool gcw_wanted;                /* JS_SetGCThread: there is to be one whenever memory work is done in pieces */
     bool gcw_set;                   /* it has members: their counts are taken out (gcw_arm) */
     bool gcw_carry;                 /* what it proved dead is being freed (gcw_reaped) */
     struct {                        /* quickjs-gclocal.inc */
-        bool on, freeing;
+        bool freeing;
         uintptr_t *sus;             /* the suspects, each with the way it was noticed; JSObject.gc_young is set in each */
         struct { uint32_t seeds, dead, tick, skip; } way[2]; /* of those noticed so: how much was looked at and was garbage; one in skip + 1 is a suspect */
         bool notes;                 /* suspects are noticed and searched: only while that finds enough. Else the search of the whole heap is alone */
-        bool fixed;                 /* ... and that is not to change */
+        bool fixed;                 /* ... and that is not to change: the reader finds what is garbage */
         uint32_t seen, found;       /* since that began or was last judged: objects looked at, and how many of them were garbage */
         size_t slept;               /* in use when that ended */
         size_t base;                /* in use when the suspects were last all looked at */
@@ -3403,7 +3405,7 @@ struct JSObject {
     uint8_t values_inline : 1; /* ... of a function: u.func.var_refs is in the object's own block */
     uint8_t has_weak_ref : 1; /* the runtime's weak table holds this object's weak references */
     uint8_t gc_old : 1; /* survived a collection: the young cycle collector does not look at it */
-    uint8_t gc_young : 1; /* a member of the set a young collection is processing; with JS_SetGCLocal: on the list of suspects */
+    uint8_t gc_young : 1; /* a member of the set a young collection is processing; with JS_SetGCPieces: on the list of suspects */
     uint8_t gc_live : 1;  /* ... found reachable from outside the set */
     /* A full collection's trial deletion found this plain object or fast Array to hold no reference it follows but its shape and objects
        (no accessor, variable-reference, autoinit or bytecode property); set for every such object it visits, read only after. */
@@ -3861,9 +3863,8 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
 static bool gcp_tree_wait(JSRuntime *rt, const struct JSFreeNode *stk, int n, JSObject *p, uint32_t k);
 static int gcp_check_on;
-static int gcr_grow;
-static void gcr_env(void);
-static void gcr_round(JSRuntime *rt);
+static bool gcp_small;           /* QJS_GC_SMALL, for tests: heaps of a few MB are searched as well, and often */
+static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
 #if JS_GC_READER
 struct JSGCReader;
 static void gcw_in_reconcile(JSRuntime *rt);
@@ -3872,7 +3873,6 @@ static bool gcw_polls(JSRuntime *rt);
 static void gcw_step(JSRuntime *rt);
 static void gcw_copy_some(JSRuntime *rt);
 static bool gcw_frees(JSRuntime *rt);
-static void js_async_function_terminate(JSRuntime *rt, JSAsyncFunctionData *s);
 static void gcw_touch(JSRuntime *rt, JSGCObjectHeader *p);
 static bool gcw_gone(JSRuntime *rt, const void *p);
 static bool gcw_free_plain(JSRuntime *rt);
@@ -3887,12 +3887,10 @@ static size_t gcw_base(JSRuntime *rt);
 static void gcw_stop(JSRuntime *rt);
 static void gcw_unref(struct JSGCReader *w);
 static void gcw_stats(JSRuntime *rt);
-#ifdef QJS_GC_TRACE
-static void gcw_settle(JSRuntime *rt);
-static void gcw_tell(JSRuntime *rt, bool after);
-#endif
+static bool gcw_leave(JSRuntime *rt);
 #else
 #define gcw_open(rt) false
+#define gcw_polls(rt) false
 #define gcw_frees(rt) false
 #define gcw_touch(rt, p) ((void)(p))
 #define gcw_gone(rt, p) ((void)(p), false)
@@ -3905,6 +3903,7 @@ static void gcw_tell(JSRuntime *rt, bool after);
 #define gcw_when(rt, t) ((uint64_t)INT64_MAX)
 #define gcw_base(rt) ((rt)->gc_full_after)
 #define gcw_stop(rt) ((void)0)
+#define gcw_leave(rt) false
 #endif
 static void gcl_suspect(JSRuntime *rt, JSObject *p, int way);
 static void gcl_drop_var(JSRuntime *rt, struct JSVarRef *vr);
@@ -6557,13 +6556,12 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     if (js_env("QJS_GC_NOHOOK"))
         gc_nohook = atoi(js_env("QJS_GC_NOHOOK"));
 #endif
-    gcr_env();
+    if (js_env("QJS_GC_SMALL"))
+        gcp_small = true;
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
-    if (js_env("QJS_GC_LOCAL"))
-        JS_SetGCLocal(rt, atoi(js_env("QJS_GC_LOCAL")) != 0);
     if (js_env("QJS_GC_THREAD"))
-        JS_SetGCReader(rt, atoi(js_env("QJS_GC_THREAD")));
+        JS_SetGCThread(rt, atoi(js_env("QJS_GC_THREAD")) != 0);
 #if QJS_AOT
 #endif
 #if QJS_REGVM
@@ -8429,14 +8427,15 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     /* Nothing is live on the machine stack any more: a stale word in a frame slot must not pin an object (and its cycle) through the collection below. */
     rt->ss_final = true;
-    if (js_env("QJS_GC_STATS") && rt->gcl.on)
+    if (js_env("QJS_GC_STATS") && rt->gcp.on)
         gcl_stats(rt);
 #if JS_GC_READER
     if (js_env("QJS_GC_STATS") && rt->gcw != NULL)
         gcw_stats(rt);
 #endif
     gcw_stop(rt);
-    rt->gcl.on = rt->gcl.notes = false;
+    rt->gcp.leaving = true;             /* no search begins any more, and no suspects are noticed */
+    rt->gcl.notes = false;
     gcp_finish(rt);
     gcl_forget(rt);         /* after it: an object it had yet to free may be a suspect */
     rt->gcp.on = false;
@@ -19181,13 +19180,24 @@ static void gc_free_cycles(JSRuntime *rt)
 
 #include "quickjs-gcpiece.inc"
 #include "quickjs-gclocal.inc"
-#include "quickjs-gcread.inc"
 #if JS_GC_READER
 #include "quickjs-gcthread.inc"
 #else
-int JS_SetGCReader(JSRuntime *rt, int grow) { return -1; }
+static int gcw_follow(JSRuntime *rt) { return rt->gcw_wanted ? -1 : 0; }
 void js_gc_let_go(JSRuntime *rt) { }
+#ifdef QJS_GC_TRACE
+int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at) { return op == 7 ? rt->gcp.phase : op == 8 ? rt->gcp.in_one : op == 9 ? rt->gcl.st_full : -1; }
 #endif
+#endif
+
+int JS_SetGCThread(JSRuntime *rt, bool on)
+{
+    rt->gcw_wanted = on;
+    if (gcw_follow(rt) == 0)
+        return 0;
+    rt->gcw_wanted = false;
+    return -1;
+}
 
 #if JS_ENABLE_DEBUGGER
 /* For who looks at the whole heap: every object is on its list then and has its count, nothing that is dead waits to be freed, and the nursery is empty. */
@@ -19610,17 +19620,13 @@ static void js_run_gc1(JSRuntime *rt, bool young)
     js_gc_let_go(rt);
     if (!young) {
         js_eval_forget(rt);
-        if (rt->gcp.on && js_env("QJS_GC_STATS"))
+        if (rt->gcp.on && js_env("QJS_GC_STATS")) {
             gcp_stats(rt);
-        if (rt->gcl.on && js_env("QJS_GC_STATS"))
             gcl_stats(rt);
+        }
 #if JS_GC_READER
         if (rt->gcw != NULL && js_env("QJS_GC_STATS"))
             gcw_stats(rt);
-#ifdef QJS_GC_TRACE
-        if (rt->gcw != NULL && js_env("QJS_GC_READ_SETTLE"))
-            gcw_settle(rt);
-#endif
 #endif
         gcp_finish(rt);
     }
@@ -19655,10 +19661,6 @@ static void js_run_gc1(JSRuntime *rt, bool young)
 #endif
     if (!young || !(gcp_busy(rt) || js_drc_parked(rt)))
         js_gc_passes(rt, young, t0, sz0);
-#if JS_GC_READER && defined(QJS_GC_TRACE)
-    if (!young && rt->gcw != NULL && js_env("QJS_GC_READ_SETTLE"))
-        gcw_tell(rt, true);
-#endif
 #if QJS_DRC
     js_drc_unpin(rt);
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
@@ -19893,7 +19895,7 @@ static void js_gc_auto_pinned(JSRuntime *rt)
         rt->gc_last = true;                 /* js_drc_reconcile does it when the registers are free again */
         return;
     }
-    if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
+    if (gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
         rt->gc_pending = false;
@@ -19902,10 +19904,6 @@ static void js_gc_auto_pinned(JSRuntime *rt)
         return;
     }
     gc_stat_init();
-    if (!young && gcp_able(rt)) {
-        gcp_full(rt);
-        return;
-    }
     if (young)
         rt->gc_young_streak++;
     else
@@ -19924,7 +19922,7 @@ static void js_gc_auto(JSRuntime *rt)
         js_gc_in_one(rt);
         return;
     }
-    if (rt->gcl.on && gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
+    if (gcp_able(rt)) {       /* what is new is looked at in every reconcile, and gcp_due says when it is time for the whole heap */
         size_t size = rt->malloc_state.malloc_size;
 
         rt->gc_pending = false;
@@ -19933,10 +19931,6 @@ static void js_gc_auto(JSRuntime *rt)
         return;
     }
     young = js_gc_pick_young(rt);
-    if (!young && gcp_able(rt)) {
-        gcp_full(rt);
-        return;
-    }
     if (!young) {
         js_run_gc(rt, false);
         return;
@@ -21704,7 +21698,7 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     js_drc_safepoint(rt);
     if (unlikely(rt->gcp.more || gcw_wants(rt))) {
         gcp_poll(rt);
-        if (rt->gcl.on)
+        if (rt->gcp.on)
             ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT / 10;    /* so that a search that falls behind can have more of the time */
     }
 #if JS_ENABLE_DEBUGGER

@@ -1,4 +1,4 @@
-/* A second thread finds the garbage in cycles and proves that it is garbage, and the JS thread frees it (JS_SetGCReader).
+/* A second thread finds the garbage in cycles and proves that it is garbage, and the JS thread frees it (JS_SetGCThread).
 
    The reader only reads the heap, while the program goes on and changes it. What it reads can be out of date, half written or no object any more.
 
@@ -135,7 +135,8 @@ struct JSGCReader {
     uint8_t read_all; bool check;               /* for tests: everything is a member; each commit is counted anew */
     size_t arm_size; uint64_t arm_t;            /* when the arming ended */
     size_t carry_size;                          /* the heap at the end of the last piece of the freeing */
-    int grow, floor;                            /* a walk begins when the heap has grown by so many percent and MB */
+    bool ending;                                /* JS_SetGCThread(rt, false): no walk begins, and it goes when nothing is left (gcw_leave) */
+    bool timed; int perf_fd;                    /* QJS_GC_STATS: gcw_clock */
     uint64_t t_done, t_seen, took[6];           /* when a part ended and the next began, and what each part of all walks took: see gcw_stats */
     uint64_t work[3];                           /* cycles of this thread: copying, checking, freeing */
     uint32_t by_class[256];                     /* so many were copied, by class; the last: no objects */
@@ -1634,6 +1635,23 @@ static void gcw_unref(JSGCReader *w)
     __builtin_free(w);
 }
 
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+/* Cycles of this thread in user mode, as perf stat counts them; only for QJS_GC_STATS. */
+static uint64_t gcw_clock(JSGCReader *w)
+{
+    uint64_t v = 0;
+
+    if (likely(!w->timed))
+        return 0;
+    if (w->perf_fd == 0) {
+        struct perf_event_attr a = { .type = PERF_TYPE_HARDWARE, .size = sizeof(a), .config = PERF_COUNT_HW_CPU_CYCLES, .exclude_kernel = 1, .exclude_hv = 1 };
+
+        w->perf_fd = (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+    }
+    return w->perf_fd > 0 && read(w->perf_fd, &v, sizeof(v)) == sizeof(v) ? v : js_cycles();
+}
+
 static void gcw_thread(void *opaque)
 {
     JSGCReader *w = opaque;
@@ -1649,7 +1667,7 @@ static void gcw_thread(void *opaque)
         s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
         if (s != GCW_WALK && s != GCW_DROP && s != GCW_NOTE && s != GCW_READ && s != GCW_PROVE)
             continue;
-        t = gcr_clock();
+        t = gcw_clock(w);
         if (unlikely(w->stall != 0) && s != GCW_DROP)
             usleep((useconds_t)w->stall * 1000);
         switch (s) {
@@ -1673,11 +1691,13 @@ static void gcw_thread(void *opaque)
             gcw_drop(w);
             s = GCW_IDLE;
         }
-        __atomic_fetch_add(&w->cycles, gcr_clock() - t, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&w->cycles, gcw_clock(w) - t, __ATOMIC_RELAXED);
         w->tell.learned = w->learned_n;
         w->t_done = js_cycles();
         __atomic_store_n(&w->state, s, __ATOMIC_RELEASE);
     }
+    if (w->perf_fd > 0)
+        close(w->perf_fd);
     gcw_unref(w);
 }
 
@@ -2451,10 +2471,14 @@ static uint64_t gcw_when(JSRuntime *rt, uint64_t t)
 /* What is in use when nothing has been made since the last search. */
 static size_t gcw_base(JSRuntime *rt) { return rt->gcw != NULL && !rt->gcw->late ? rt->gcw->base : rt->gc_full_after; }
 
+/* How much the heap grows before the next walk. A walk costs the other thread a look at every object, and this one about a hundredth of its work: with 10 percent
+   a program at full speed that has 55 MB in use at the end of each walk needs 100 MB at the most, with 25 percent 111. */
+#define GCW_GROW (gcp_small ? 1 : 10)   /* in percent */
+#define GCW_FLOOR ((size_t)(gcp_small ? 0 : 1) << 20)
 /* The size of the heap at which the next walk begins. */
 static inline size_t gcw_next(const JSGCReader *w)
 {
-    return w->again ? 0 : w->base + w->base / 100 * (size_t)w->grow + ((size_t)w->floor << 20);
+    return w->again ? 0 : w->base + w->base / 100 * GCW_GROW + GCW_FLOOR;
 }
 
 /* The heap has doubled and the reader is not done. If it has done nothing for a tenth of a second it gets no time of a processor: it is told to stop, which
@@ -2467,7 +2491,7 @@ static bool gcw_overdue(JSRuntime *rt, JSGCReader *w)
     uint32_t beat;
     uint64_t t;
 
-    if (w->late || w->carrying || size <= w->size0 * 2 + ((size_t)w->floor << 21))
+    if (w->late || w->carrying || size <= w->size0 * 2 + 2 * GCW_FLOOR)
         return false;
     beat = __atomic_load_n(&w->beat, __ATOMIC_RELAXED);
     t = js_cycles();
@@ -2489,6 +2513,8 @@ static inline bool gcw_wants(JSRuntime *rt)
     if (likely(w == NULL))
         return false;
     s = __atomic_load_n(&w->state, __ATOMIC_ACQUIRE);
+    if (unlikely(w->ending) && s == GCW_IDLE)
+        return true;
     if (s != GCW_IDLE)
         return gcw_open(rt) || (s != GCW_DROP && gcw_overdue(rt, w));
     return !w->late && (gcw_size(rt) > gcw_next(w) || (!w->carrying && gcp_rest_due(rt, w->base))) && (rt->gcp.phase == GCP_IDLE || w->carrying) &&
@@ -2571,6 +2597,8 @@ static void gcw_in_reconcile(JSRuntime *rt)
             gcp_give_up(rt);
         if ((rt->gcp.phase != GCP_IDLE && !w->carrying) || !gcw_free_enough(w))
             break;
+        if (w->ending)
+            break;
         w->late = !w->started && w->late;       /* the search on this thread has ended */
         if (size < w->base)
             w->base = size;
@@ -2630,17 +2658,18 @@ static void gcw_at_exit(void)
 }
 #endif
 
-/* To be called before there are objects that it should know: those in large blocks and in memory of the backing allocator are listed from here on. */
-int JS_SetGCReader(JSRuntime *rt, int grow)
+/* There is a reader from now on. Large blocks and memory of the backing allocator are listed from here on, as far as they are not objects: garbage that hangs on
+   an older one of a quarter of a megabyte to one is only found by a full collection. */
+static int gcw_new(JSRuntime *rt)
 {
 #if QJS_PACKED_ARRAYS
     return -1;                                  /* elements that are packed or unpacked are replaced without telling the reader */
-#endif
+#else
     JSGCReader *w;
     struct list_head *el;
     int i;
 
-    if (rt->gcw != NULL || grow <= 0 || !rt->gcp.on || !rt->arena_state.regions_on)
+    if (!rt->arena_state.regions_on)
         return -1;
     w = __builtin_calloc(1, sizeof(*w));
     if (w == NULL)
@@ -2650,11 +2679,10 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
         __builtin_free(w);
         return -1;
     }
-    w->grow = grow;
-    w->floor = js_env("QJS_GC_READ_MB") ? atoi(js_env("QJS_GC_READ_MB")) : 8;
     w->stall = js_env("QJS_GC_READ_STALL") ? atoi(js_env("QJS_GC_READ_STALL")) : 0;
     w->read_all = js_env("QJS_GC_READ_ALL") ? (uint8_t)atoi(js_env("QJS_GC_READ_ALL")) : 0;
     w->check = js_env("QJS_GC_READ_CHECK") != NULL;
+    w->timed = js_env("QJS_GC_STATS") != NULL;
     w->refs = 1;
     if (sem_init(&w->wake, 0, 0) != 0) {
         __builtin_free(w->cr);
@@ -2662,28 +2690,71 @@ int JS_SetGCReader(JSRuntime *rt, int grow)
         return -1;
     }
 #ifdef QJS_GC_TRACE
-    if (js_env("QJS_GC_STATS")) {
+    if (w->timed) {
+        static int told;
+
         gc_stat_init();
         gcw_last = rt;
-        atexit(gcw_at_exit);
+        if (__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED) == 0)
+            atexit(gcw_at_exit);
     }
 #endif
     rt->gcw = w;
-    rt->arena_state.listed = true;
-    for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
-        list_for_each(el, &rt->arena_state.arena_list[i]) {
-            JSArena *ar = list_entry(el, JSArena, link);
+    if (!rt->arena_state.listed) {              /* the lists stay when a reader goes, and are kept up to date */
+        rt->arena_state.listed = true;
+        for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
+            list_for_each(el, &rt->arena_state.arena_list[i]) {
+                JSArena *ar = list_entry(el, JSArena, link);
 
-            if (!ar->in_region)
-                js_huge_add(&rt->arena_state, (uint8_t *)ar + 1, JS_ARENA_SIZE);
-        }
-    list_for_each(el, &rt->gc_obj_list)
-        js_large_note(rt, list_entry(el, JSGCObjectHeader, link));
-    rt->gcl.on = true;                          /* whatever is due by the size of the heap is up to the reader */
+                if (!ar->in_region)
+                    js_huge_add(&rt->arena_state, (uint8_t *)ar + 1, JS_ARENA_SIZE);
+            }
+        list_for_each(el, &rt->gc_obj_list)
+            js_large_note(rt, list_entry(el, JSGCObjectHeader, link));
+    }
+    if (rt->gcl.notes)
+        gcl_sleep(rt);                          /* whatever is due by the size of the heap is up to the reader */
     rt->gcl.fixed = true;
-    rt->gcl.notes = false;
-    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
     return 0;
+#endif
+}
+
+/* Makes it so that there is a reader if one is wanted (JS_SetGCThread) and memory work is done in pieces. One that is there and is not wanted any more is asked to
+   end its walk, and nobody waits for that: the next pieces put its members back or free what is dead already, and when it has nothing left it goes (gcw_leave).
+   When it is wanted again before that, it stays. */
+static int gcw_follow(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+
+    if (rt->gcw_wanted && rt->gcp.on && !rt->gcp.leaving) {
+        if (w == NULL)
+            return gcw_new(rt);
+        w->ending = false;
+        return 0;
+    }
+    if (w != NULL && !w->ending) {
+        w->ending = true;
+        __atomic_store_n(&w->cancel, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_COPY)
+            sem_post(&w->wake);                 /* it waits for copies that nobody makes now */
+    }
+    return 0;
+}
+
+/* A reader that is to end and has nothing left goes: whether it did. */
+static bool gcw_leave(JSRuntime *rt)
+{
+    JSGCReader *w = rt->gcw;
+
+    if (likely(w == NULL || !w->ending) || w->carrying || __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE)
+        return false;
+    gcw_stop(rt);
+    rt->gcw = NULL;
+    rt->gc_full_after = w->base;
+    gcw_unref(w);
+    rt->gcl.fixed = false;
+    rt->gcl.slept = rt->malloc_state.malloc_size;
+    return true;
 }
 
 /* The runtime goes. It does not wait: whoever is last takes the shared part away. */
@@ -2701,50 +2772,3 @@ static void gcw_stop(JSRuntime *rt)
     __atomic_store_n(&w->quit, 1, __ATOMIC_RELEASE);
     sem_post(&w->wake);
 }
-
-#ifdef QJS_GC_TRACE
-/* For tests (QJS_GC_READ_SETTLE), before a full collection: walks until three in a row find nothing. The collection then has to find nothing either: what it
-   does find is out of the reader's sight, and would never be freed. */
-static uint32_t gcw_left[16];
-static void gcw_tell(JSRuntime *rt, bool after)
-{
-    uint32_t n[16] = { 0 }, i;
-    struct list_head *el;
-
-    list_for_each(el, &rt->gc_obj_list)
-        n[JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link))]++;
-    if (after) {
-        fprintf(stderr, "gc settle: the collection still found");
-        for (i = 0; i < 7; i++)
-            fprintf(stderr, " %s %d", (const char *[]){ "objects", "code", "shapes", "variables", "async", "contexts", "wasm" }[i], (int)(gcw_left[i] - n[i]));
-        fprintf(stderr, "\n");
-    }
-    memcpy(gcw_left, n, sizeof(n));
-}
-static void gcw_settle(JSRuntime *rt)
-{
-    JSGCReader *w = rt->gcw;
-    int none = 0, i, k;
-
-    for (i = 0; i < 100 && none < 3; i++) {
-        uint64_t walks = w->walks, found = w->found;
-
-        for (k = 0; k < 20000 && (w->walks == walks || w->carrying || __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) != GCW_IDLE); k++) {
-            if (w->walks == walks && __atomic_load_n(&w->state, __ATOMIC_ACQUIRE) == GCW_IDLE)
-                w->again = true;
-            if (JS_RunGCPieces(rt, 1000) != 0)
-                usleep(100);
-        }
-        for (k = 0; k < 100000 && JS_RunGCPieces(rt, 1000) == 0; k++);
-        if (js_drc_pin(rt)) {                   /* what only the registers and the parked list still have */
-            js_drc_reconcile_locked(rt);
-            js_drc_unpin(rt);
-        }
-        fprintf(stderr, "gc settle: walk %d looked at %zu, reached %zu, learned %zu, suggested in all %u, freed %d\n", i, (size_t)w->walk_all, w->seen, w->learned_n, (uint32_t)w->suggested, (int)(w->found - found));
-        none = w->found == found ? none + 1 : 0;
-    }
-    if (none < 3)
-        fprintf(stderr, "gc settle: no end\n");
-    gcw_tell(rt, false);
-}
-#endif

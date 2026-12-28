@@ -1,5 +1,5 @@
 // A search for garbage in pieces ends also when the program takes dead objects through weak references all the time, each of which is live again then:
-// a large dead cycle has to be freed long before all of them were taken. Run it with qjs --std and QJS_GC_PIECES=300 QJS_GC_LOCAL=0; without pieces a full
+// a large dead cycle has to be freed long before all of them were taken. Run it with qjs --std and QJS_GC_PIECES=300; without pieces a full
 // collection may not be due before it ends.
 const N = 300000, refs = [], wait = new Array(50000), say = globalThis.print ?? console.log;
 let freed = false, at = 0, n = 0, taken = 0, keep = [];

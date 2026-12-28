@@ -1,6 +1,6 @@
 // Objects go from one table to another one that names them twice, while a collection in pieces is open. If that happens after the look at the object, and the table
 // that it leaves is found to be live only later, the object has got two references and lost one: its count never fell to zero, so nothing told the collection,
-// which has seen it without a count. Run it with QJS_GC_PIECES=300 QJS_GC_LOCAL=0, also with QJS_GC_PIECES_CHECK=1, and without.
+// which has seen it without a count. Run it with QJS_GC_PIECES=300, also with QJS_GC_PIECES_CHECK=1, and without.
 const N = 60000;
 function table(things) {
     const rows = [];

@@ -2,7 +2,7 @@
 // reader (gcp_reorder, gcp_changes, gcp_gone): with it switched off (QJS_GC_NOHOOK, the bit is beside the case) the reader counts a reference twice, and
 // something that lives is taken for dead. For that the object must live only by a holder that is no member (`far`), in a cycle with what is changed, no register
 // may name it while it is armed, and the code that changes it must have run before: only then does it take the ways that count nothing.
-// gc-run tests/gc/hooks.js CASE 0, with QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_READ_MB=0 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1 QJS_GC_LOCAL=0
+// gc-run tests/gc/hooks.js CASE 0, with QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1
 const { reader } = dom, name = scriptArgs[1], ARMED = 7, CARRY = 14;
 const spin = n => { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; };
 const grow = [];

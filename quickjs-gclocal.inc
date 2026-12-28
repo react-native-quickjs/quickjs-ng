@@ -1,8 +1,8 @@
-/* Garbage in cycles is looked for where it can be, not in the whole heap (JS_SetGCLocal, with JS_SetGCPieces).
+/* Garbage in cycles is looked for where it can be, not in the whole heap (JS_SetGCPieces).
 
    An object becomes garbage when the last reference from outside its cycle goes. One that the heap or native code gives up is seen (gcl_drop), and what it
    named is a suspect. One that a register gives up is not: no count tells it, and looking at all of them found next to nothing. That garbage is
-   left to the search of the whole heap. Nothing is noticed while little memory is in use (gcl_wake_mb).
+   left to the search of the whole heap. Nothing is noticed while little memory is in use (GCL_WAKE_FLOOR).
    One search takes some suspects and what is near them, up to a limit that fits into a piece, and does a trial deletion among these members alone: the
    references members hold on one another are taken out of the counts, and what still has one is held from outside and lives, with all it reaches.
    This is right for any set of members, for what is no member counts as a holder. It is one stop, so the program changes nothing meanwhile.
@@ -11,8 +11,8 @@
    During a search the count of a member is in a table, and a high bit in its place says that it is one. The search of the whole heap may be open meanwhile: what is in its table is no
    member here, and holds from outside. */
 #define GCL_MEMBER (1 << 30)
-static int gcl_near_max = 24;   /* how far a search goes from one suspect, in objects (QJS_GC_NEAR) */
-static int gcl_hub = 8;         /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere (QJS_GC_HUB) */
+#define GCL_NEAR 24             /* how far a search goes from one suspect, in objects: garbage that hangs together is mostly smaller, and a suspect that lives costs no more */
+#define GCL_HUB 8               /* what has more references than this is hardly part of a small piece of garbage, and leads everywhere */
 #define GCL_WHERE_BITS 15
 
 #define GCL_HELD (1 << 29)      /* more references than members can hold: it lives, whatever they hold */
@@ -190,7 +190,7 @@ static void gcl_edge(JSRuntime *rt, uint32_t i, JSGCObjectHeader *p)
         if (!gcl_can_join(p))
             return;
         seed = rt->gcl.m[i].seed;
-        if (JS_REF_COUNT(p) <= gcl_hub && rt->gcl.seed[seed].near < (uint32_t)gcl_near_max && rt->gcl.n < rt->gcl.cap)
+        if (JS_REF_COUNT(p) <= GCL_HUB && rt->gcl.seed[seed].near < GCL_NEAR && rt->gcl.n < rt->gcl.cap)
             gcl_join(rt, p, seed);
     }
     if (unlikely(rt->gcl.to_n == rt->gcl.to_cap)) {
@@ -339,7 +339,7 @@ static void gcl_wake(JSRuntime *rt)
 /* A search of the whole heap is over, and found much garbage or not. If much, some of it can be found sooner and for less, near suspects. */
 static void gcl_consider(JSRuntime *rt, bool much)
 {
-    if (!rt->gcl.on || rt->gcl.notes || rt->gcl.fixed || !much)
+    if (rt->gcl.notes || rt->gcl.fixed || rt->gcp.leaving || !much)
         return;
     if (rt->gcl.rest != 0) {
         rt->gcl.rest--;
@@ -505,7 +505,7 @@ static no_inline void gcl_search(JSRuntime *rt)
     }
     for (i = 0; i < rt->gcl.seed_n; i++) {
         rt->gcl.st_seeds++;
-        rt->gcl.st_cut += rt->gcl.seed[i].near >= (uint32_t)gcl_near_max;
+        rt->gcl.st_cut += rt->gcl.seed[i].near >= GCL_NEAR;
     }
     rt->gcl.st_n++;
     rt->gcl.st_members += rt->gcl.n;
@@ -533,50 +533,4 @@ static void gcl_stats(JSRuntime *rt)
     fprintf(stderr, "gc local: suspects %" PRIu64 " searches %" PRIu64 " seeds %" PRIu64 " members %" PRIu64 " garbage %" PRIu64 " whole-heap searches %" PRIu64
             " cut %" PRIu64 " shells %" PRIu64 " most in use %zu; now noticing %d suspects %u later %u limit %u phase %d busy %d\n", rt->gcl.st_sus, rt->gcl.st_n, rt->gcl.st_seeds, rt->gcl.st_members, rt->gcl.st_dead, rt->gcl.st_full, rt->gcl.st_cut, rt->gcl.st_shells, rt->gcl.st_peak,
             rt->gcl.notes, rt->gcl.sus_n, rt->gcl.later_n, rt->gcl.limit, rt->gcp.phase, gcp_busy(rt));
-}
-
-int JS_SetGCLocal(JSRuntime *rt, bool on)
-{
-    if (on && !rt->gcp.on)
-        return -1;
-    if (on && !rt->gcl.on) {
-        rt->gcl.limit = 4000;
-        if (js_env("QJS_GC_NEAR"))
-            gcl_near_max = atoi(js_env("QJS_GC_NEAR"));
-        if (js_env("QJS_GC_HUB"))
-            gcl_hub = atoi(js_env("QJS_GC_HUB"));
-    }
-    rt->gcl.on = on;
-    js_gc_near_limit(rt, rt->malloc_state.malloc_size);
-    rt->gcl.fixed = js_env("QJS_GC_NOTES") != NULL;
-    rt->gcl.notes = on && (!rt->gcl.fixed || atoi(js_env("QJS_GC_NOTES")) != 0);
-    if (js_env("QJS_GC_GROW"))
-        gcp_grow = atoi(js_env("QJS_GC_GROW"));
-    if (js_env("QJS_GC_FLOOR"))
-        gcp_floor = atoi(js_env("QJS_GC_FLOOR"));
-    if (js_env("QJS_GC_BOUND"))
-        gcp_bound = atoi(js_env("QJS_GC_BOUND"));
-    if (js_env("QJS_GC_SHARE") && atoi(js_env("QJS_GC_SHARE")) > 0)
-        gcp_share = atoi(js_env("QJS_GC_SHARE"));
-    if (js_env("QJS_GC_LGROW"))
-        gcl_lgrow = atoi(js_env("QJS_GC_LGROW"));
-    if (js_env("QJS_GC_LFLOOR"))
-        gcl_lfloor = atoi(js_env("QJS_GC_LFLOOR"));
-    if (js_env("QJS_GC_WPCT"))
-        gcl_wake_pct = atoi(js_env("QJS_GC_WPCT"));
-    if (js_env("QJS_GC_WMB"))
-        gcl_wake_mb = atoi(js_env("QJS_GC_WMB"));
-    if (js_env("QJS_GC_START"))
-        gcl_start = atoi(js_env("QJS_GC_START"));
-    if (!rt->gcl.fixed && gcl_start == 0 && gcp_check_on <= 0)
-        rt->gcl.notes = false;
-    if (js_env("QJS_GC_IDLE"))
-        gcp_idle_max = atoi(js_env("QJS_GC_IDLE"));
-    if (js_env("QJS_GC_RUSH"))
-        gcp_rush = atoi(js_env("QJS_GC_RUSH"));
-    if (!on) {
-        gcp_finish(rt);
-        gcl_forget(rt);
-    }
-    return 0;
 }
