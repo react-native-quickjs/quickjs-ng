@@ -959,6 +959,40 @@ TEST_F(CDPTest, AnEvaluationWithoutSideEffectsMayUseIntl) {
 }
 #endif
 
+// A client may run a script for the commands of the console. A pause that was asked for before is for the expression.
+TEST_F(CDPTest, APauseIsNotSpentOnTheCommandsOfTheConsole) {
+  qjs_cdp_free(agent_);
+  static QJSCDPSession *session;
+  const auto dispatch = [](const std::string &m) { qjs_cdp_dispatch(session, m.c_str(), m.size()); };
+  QJSCDPClient client = {};
+  client.opaque = this;
+  client.send = &CDPTest::collect;
+  client.command_line_api = [](void *, JSContext *ctx, JSValueConst) {
+    const char code[] = "globalThis.commands = 1;";
+    JS_FreeValue(ctx, JS_Eval(ctx, code, sizeof(code) - 1, "commands.js", JS_EVAL_TYPE_GLOBAL));
+  };
+  agent_ = qjs_cdp_new_agent(rt_, &client);
+  QJSCDPContextInfo info = {};
+  info.group = 1;
+  qjs_cdp_context_created(agent_, ctx_, &info);
+  qjs_cdp_set_wait_hook(agent_, [](void *, bool paused) {
+    const char go[] = R"J({"id":99,"method":"Debugger.resume"})J";
+    if (paused) qjs_cdp_dispatch(session, go, sizeof(go) - 1);
+  }, nullptr);
+  session = qjs_cdp_connect(agent_, 1, this, nullptr, true);
+  dispatch(R"J({"id":48,"method":"Debugger.enable"})J");
+  dispatch(R"J({"id":49,"method":"Debugger.pause"})J");
+  dispatch(R"J({"id":50,"method":"Runtime.evaluate","params":{"includeCommandLineAPI":true,"expression":"commands + 1\n//# sourceURL=typed.js"}})J");
+  int pauses = 0;
+  for (const auto &m : sent_) pauses += m.find("Debugger.paused") != std::string::npos;
+  EXPECT_EQ(pauses, 1);
+  // the commands are script 1
+  EXPECT_NE(find("typed.js").find(R"J("scriptId":"2")J"), std::string::npos) << find("typed.js");
+  EXPECT_NE(find("Debugger.paused").find(R"J("location":{"scriptId":"2")J"), std::string::npos) << find("Debugger.paused");
+  EXPECT_NE(find(R"J("id":50)J").find("\"value\":2"), std::string::npos) << find(R"J("id":50)J");
+  qjs_cdp_disconnect(session);
+}
+
 #if QJS_EMBED
 // A page may forbid eval(); who types into the console is not the page, unless the frontend says so.
 TEST_F(CDPTest, AnEvaluationMayUseEvalWhereTheHostRefusesIt) {

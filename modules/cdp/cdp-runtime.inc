@@ -2210,8 +2210,12 @@ static void runtime_evaluate(Session *s, int id, const Json *params) {
   const double timeout = json_get_double(params, "timeout", -1);
   JSValue commands = JS_UNDEFINED, v;
 
-  if (json_is_true(params, "includeCommandLineAPI") && s->trusted)
+  if (json_is_true(params, "includeCommandLineAPI") && s->trusted) {
+    /* the client may run code of its own for that: a pause that was asked for is for the expression */
+    agent->quiet++;
     commands = install_commands(s, ctx, no_effect);
+    agent->quiet--;
+  }
   if (JS_IsException(commands)) {
     JS_FreeContext(ctx);
     send_error(s, id, NO_COMMANDS);
