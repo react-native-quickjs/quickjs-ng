@@ -330,7 +330,10 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
                 GCO_EDGE(v);
         } else if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && gco_plain_init(&p->prop[i]) &&
                    (op != GCO_OUT || JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) > 1)) {
+            if (op == GCO_UNDO && done == end)
+                return true;
             JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) += op == GCO_OUT ? -1 : 1;         /* the realm of its prototype, which more than this holds */
+            done++;
         } else {
             goto refused;
         }
