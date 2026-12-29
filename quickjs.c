@@ -3888,21 +3888,30 @@ static inline size_t js_old_size(JSRuntime *rt)
 {
     return rt->malloc_state.malloc_size > rt->gcp.fresh ? rt->malloc_state.malloc_size - rt->gcp.fresh : 0;
 }
-/* When all that outlives the nursery is counted. The end is there because one large block that the program made and keeps is no reason for a long stop. */
-#define GCP_DEAD_FEW 20000      /* trees that wait to be freed */
+static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
+/* How many bytes the heap is above what it was when nothing dead waited to be freed: all that waits, and what the program has made since and keeps. */
+static inline size_t gcp_debt(JSRuntime *rt)
+{
+    size_t old = js_old_size(rt);
+
+    return gcp_busy(rt) && old > rt->gcp.clean ? old - rt->gcp.clean : 0;
+}
+/* The same in eighths of the heap. The higher, the sooner the next piece comes (gcp_poll), and the longer it may be: so the program is held up the more the less the
+   freeing keeps up with it, whatever the reason, and what waits has an end on a slow machine as well. */
+static inline size_t gcp_behind(JSRuntime *rt) { return gcp_debt(rt) / (rt->gcp.clean / 8 + ((size_t)2 << 20)); }
+/* When all that outlives the nursery is counted. A part of the debt is asked for each time, as what one stop had no time for is not to be forgotten by the next.
+   The end is there because one large block that the program made and keeps is no reason for a long stop. */
+#define GCP_FREE_MORE 6000000   /* cycles, up to four times */
 static void gcp_set_goal(JSRuntime *rt)
 {
-    size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0;
+    size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0, work;
 
     rt->gco.made += more;
     rt->gco.fresh = more;
-    rt->gcp.goal = now > 2 * more ? now - 2 * more : 0;
-    /* While little waits, the polls until the next reconcile free it in stops of their own. */
-    if (rt->gco.on && rt->gcp.dead_n - rt->gcp.dead_at + rt->gcp.part_n < GCP_DEAD_FEW)
-        rt->gcp.goal = now;
-    rt->gcp.free_end = rt->gcp.deadline + 6000000;
+    work = 2 * more + gcp_debt(rt) / 4;
+    rt->gcp.goal = now > work ? now - work : 0;
+    rt->gcp.free_end = rt->gcp.deadline + (uint64_t)GCP_FREE_MORE * min_int64(1 + gcp_behind(rt) / 4, 4);
 }
-static inline bool gcp_busy(JSRuntime *rt) { return rt->gcp.dead_at < rt->gcp.dead_n || rt->gcp.part_n != 0 || !list_empty(&rt->gcp.dying); }
 /* Whether an object or a function's code with a count of zero waits for the next reconcile. While the registers are pinned: else one that only they hold does. */
 static inline bool js_drc_parked(JSRuntime *rt)
 {
@@ -17977,11 +17986,13 @@ static void js_drc_reconcile(JSRuntime *rt) { js_drc_reconcile_for(rt, rt->gcp.s
 
 /* Arm the allocation mark that forces the next safepoint to reconcile: a
    fresh baseline plus at least 4 MB (or 25%) of slack. Called after every
-   reconcile. */
+   reconcile. While something dead waits to be freed the slack is a part of
+   what was in use without it: the more waited, the later the next reconcile
+   would come otherwise, and still more would wait by then. */
 static void js_drc_rearm_malloc_mark(JSRuntime *rt)
 {
     size_t m = rt->malloc_state.malloc_size;
-    size_t slack = m >> 2;
+    size_t slack = (gcp_busy(rt) && rt->gcp.clean < m ? rt->gcp.clean : m) >> 2;
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;

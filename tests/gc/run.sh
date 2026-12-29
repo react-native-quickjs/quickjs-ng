@@ -37,8 +37,8 @@ often() {
     echo "QJS_NONURSERY=1 QJS_GC_PIECES=1000|rests|$RUN rests.js x 0"
     for w in maps regs; do echo "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
     for a in pieces busy; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
-    # `free`, without a limit, is not run: garbage of more objects than one stop looks at is left until the heap has grown by some hundred MB
-    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|replaced-all-the-time limit|$RUN replaced-all-the-time.js limit $((FEW ? 8 : 1))"; done
+    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit arrays; do
+        echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done

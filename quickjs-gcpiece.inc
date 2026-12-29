@@ -1072,6 +1072,8 @@ static inline bool gcp_has_rest(JSRuntime *rt) { return gcp_busy(rt) || (rt->gcp
    be made old, counted, and freed one by one later. */
 static void gcp_rest(JSRuntime *rt)
 {
+    size_t before = rt->malloc_state.malloc_size, freed;
+
     gcp_set_goal(rt);
     rt->gcp.at_poll = true;
     gcp_dead_free(rt);
@@ -1079,6 +1081,13 @@ static void gcp_rest(JSRuntime *rt)
         gcp_step(rt);
     rt->gcp.at_poll = false;
     rt->gcp.size_last = js_old_size(rt);
+    if (!gcp_busy(rt))
+        rt->gcp.clean = rt->gcp.size_last;
+    /* The next reconcile is due when so much was made, whatever is freed meanwhile: only that finds out what of the parked is dead, and where as much is freed here
+       as the program makes, the heap would not grow, and ever more would be parked. */
+    freed = before > rt->malloc_state.malloc_size ? before - rt->malloc_state.malloc_size : 0;
+    if (rt->drc_malloc_mark < (SIZE_MAX >> 4) && rt->drc_malloc_mark > freed)
+        rt->drc_malloc_mark -= freed;
 }
 
 /* One piece of at most about `cycles`. */
@@ -1110,7 +1119,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 static no_inline void gcp_poll(JSRuntime *rt)
 {
     uint64_t t = js_cycles(), slice = rt->gcp.slice, gap = slice * 3;
-    size_t size = js_old_size(rt);
+    size_t size = js_old_size(rt), behind;
 
     if (gcp_past_bound(rt)) {
         gap = 0;
@@ -1118,8 +1127,9 @@ static no_inline void gcp_poll(JSRuntime *rt)
             slice = 3000000;                    /* shorter ones may not keep up with the program */
     } else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + GCP_RUSH)))
         gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> GCP_RUSH) ? slice / 4 : slice;
-    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000)
-        gap = slice;
+    behind = gcp_behind(rt);
+    if (behind != 0 && gap > 0)
+        gap = min_int64(gap, behind < 2 ? slice : behind < 4 ? slice / 2 : 0);
     if (!gcp_quiet(rt))
         return;
     if (unlikely(gcp_leave_now(rt)) || t - rt->gcp.last < gap)
