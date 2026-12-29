@@ -698,7 +698,7 @@ typedef struct JSArenaState {
     struct list_head region_list; /* regions with room for an arena */
     uint32_t n_plain;             /* arenas from the backing allocator */
     struct list_head big_list;    /* JSBigRegion.link: the regions of large blocks */
-    struct JSBigRegion *big_spare; /* one of them without a used block, or NULL */
+    uint32_t big_n, big_spares;   /* how many there are, and how many of them have no used block */
     size_t big_plain;             /* what large blocks took from the backing allocator so far, up to JS_BIG_AFTER */
     uint64_t big_map[2];          /* the classes with a free block */
     struct JSBigFree *big_free[128];
@@ -4955,7 +4955,7 @@ static void js_arena_init(JSRuntime *rt)
     init_list_head(&s->region_list);
     s->n_plain = 0;
     init_list_head(&s->big_list);
-    s->big_spare = NULL;
+    s->big_n = s->big_spares = 0;
     s->big_plain = 0;
     s->big_map[0] = s->big_map[1] = 0;
     memset(s->big_free, 0, sizeof(s->big_free));
@@ -5117,6 +5117,9 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 #define JS_BIG_AFTER ((size_t)128 << 10)
 #define JS_BIG_MAX   (JS_REGION_SIZE - 1024)
 #define JS_HUGE_MAX  ((size_t)16 << 20) /* a block up to this size that is too large for a region has whole huge pages of its own */
+/* Regions without a used block that are kept: a program that replaces large blocks needs one again at once, and a new one is all page faults. A quarter of all regions, within these limits: */
+#define JS_BIG_SPARES     1
+#define JS_BIG_SPARES_MAX 4
 #define JS_BIG_MIN   64           /* a smaller rest stays with its block */
 #ifndef JS_BIG_IDX
 #define JS_BIG_IDX   0xfe         /* JSMallocBlockHeader.block_size_idx of a block of a region */
@@ -5235,8 +5238,8 @@ static JSMallocBlockHeader *big_malloc(JSRuntime *rt, size_t size)
     }
     if (b) {
         big_take(s, b);
-        if (s->big_spare && b == (JSBigBlock *)s->big_spare->blocks)
-            s->big_spare = NULL;
+        if (b->size == JS_BIG_ROOM)
+            s->big_spares--;
         big_use(s, b, b->size, need);
     } else {
         JSBigRegion *rg;
@@ -5248,6 +5251,7 @@ static JSMallocBlockHeader *big_malloc(JSRuntime *rt, size_t size)
         js_heap_note(p, JS_REGION_SIZE);
         rg = p;
         list_add(&rg->link, &s->big_list);
+        s->big_n++;
         b = (JSBigBlock *)rg->blocks;
         b->prev_size = 0;
         big_at(b, JS_BIG_ROOM)->size = JS_BIG_USED;
@@ -5283,12 +5287,13 @@ static void big_free(JSRuntime *rt, JSMallocBlockHeader *h)
     if (size == JS_BIG_ROOM) {
         JSBigRegion *rg = container_of(b, JSBigRegion, blocks);
 
-        if (s->big_spare) {
+        if (s->big_spares >= JS_BIG_SPARES && s->big_spares >= min_uint32(s->big_n / 4, JS_BIG_SPARES_MAX)) {
             list_del(&rg->link);
+            s->big_n--;
             free(rg);
             return;
         }
-        s->big_spare = rg;
+        s->big_spares++;
     }
     big_put(s, b, size);
 }
@@ -5579,11 +5584,20 @@ static void js_arena_rest(JSRuntime *rt)
             s->n_empty--;
         }
 #if JS_ARENA_REGIONS
-    if (s->big_spare != NULL) {
-        big_take(s, (JSBigBlock *)s->big_spare->blocks);
-        list_del(&s->big_spare->link);
-        free(s->big_spare);
-        s->big_spare = NULL;
+    if (s->big_spares != 0) {
+        struct list_head *el, *el1;
+
+        list_for_each_safe(el, el1, &s->big_list) {
+            JSBigRegion *rg = list_entry(el, JSBigRegion, link);
+
+            if (((JSBigBlock *)rg->blocks)->size != JS_BIG_ROOM)
+                continue;
+            big_take(s, (JSBigBlock *)rg->blocks);
+            list_del(&rg->link);
+            free(rg);
+            s->big_n--;
+        }
+        s->big_spares = 0;
     }
 #endif
 }
@@ -5739,7 +5753,7 @@ static void js_arena_free_all(JSRuntime *rt)
     list_for_each_safe(el, el1, &s->big_list)
         free(list_entry(el, JSBigRegion, link));
     init_list_head(&s->big_list);
-    s->big_spare = NULL;
+    s->big_n = s->big_spares = 0;
     s->big_map[0] = s->big_map[1] = 0;
     memset(s->big_free, 0, sizeof(s->big_free));
 #endif
