@@ -20,7 +20,7 @@ if (typeof WebAssembly === "object" && WebAssembly.validate(code)) {
     for (let round = 0; round < 4; round++) {
         const w = garbage(400000);
         ring.length = 0;
-        live.push(m(), m());                            // from the first round on; the second one begins with suspects that were noticed
+        live.push(m(), m());                            // from the first round on; the second one begins with old garbage
         garbage(1);
         ring.length = 0;
         await 0;                                        // a WeakRef keeps its target until the end of the job

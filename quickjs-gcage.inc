@@ -25,6 +25,7 @@
 #define GCO_HOST    (1 << 27)       /* with GCO_ALL: an object of a class of the host; of what its class marks only the members are out */
 #define GCO_COUNT   (GCO_HOST - 1)
 #define GCO_BIG     4000            /* a container that holds more is no member: it would take too long. It holds what it holds from outside */
+#define GCO_BIG_SLOW 200            /* and one of another kind than plain objects and arrays, that holds more than this */
 #define GCO_UNIT    ((size_t)(gcp_small ? 0 : 256) << 10)     /* a cohort is closed when it is so large */
 #define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
@@ -128,6 +129,47 @@ static void gco_close(JSRuntime *rt)
     gco_append(rt, 0, c);
 }
 
+/* The kinds that can be members. Reads the first line of the object only. */
+static inline bool gco_kind(const JSGCObjectHeader *gp)
+{
+    const JSObject *p = (const JSObject *)gp;
+
+    switch (JS_GC_TYPE(gp)) {
+    case JS_GC_OBJ_TYPE_VAR_REF:
+    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+        return true;
+    case JS_GC_OBJ_TYPE_JS_OBJECT:
+        return p->shape != NULL && p->class_id != JS_CLASS_C_FUNCTION && p->class_id != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
+    default:
+        return false;
+    }
+}
+
+/* Whether what it holds is few enough to be looked at, and freed, in one go. */
+static bool gco_is_small(const JSGCObjectHeader *gp)
+{
+    const JSObject *p = (const JSObject *)gp;
+
+    if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
+        return true;
+    if (p->shape->prop_count > GCO_BIG_SLOW)
+        return false;
+    switch (p->class_id) {
+    case JS_CLASS_ARRAY:
+        return !JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG_SLOW;
+    case JS_CLASS_ARGUMENTS:
+    case JS_CLASS_MAPPED_ARGUMENTS:
+        return p->u.array.count <= GCO_BIG_SLOW;
+    case JS_CLASS_MAP:
+    case JS_CLASS_SET:
+    case JS_CLASS_WEAKMAP:
+    case JS_CLASS_WEAKSET:
+        return p->u.map_state == NULL || p->u.map_state->record_count <= GCO_BIG_SLOW;
+    default:
+        return true;
+    }
+}
+
 /* Whether it can be a member. One that has a mark is in the table of the search of the whole heap and on no list (gcp_touch), or is garbage that this has found. */
 static inline bool gco_fits(JSGCObjectHeader *gp)
 {
@@ -143,7 +185,7 @@ static inline bool gco_fits(JSGCObjectHeader *gp)
         case JS_CLASS_ARRAY:
             return !p->free_mark && p->shape->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
         default:
-            return !p->free_mark && gcl_fits(gp) && gcl_is_small(gp);
+            return !p->free_mark && gco_kind(gp) && gco_is_small(gp);
         }
     }
     if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF)
@@ -425,7 +467,7 @@ static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
             gco_marks(rt, m[i], gco_again);
         }
     rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;       /* JS_IsLiveObject, and what is no member and loses its last reference is parked */
-    rt->gcl.freeing = true;
+    rt->gcp.freeing = true;
     for (i = 0; i < n; i++)
         if ((JS_REF_COUNT(m[i]) & (GCO_HOST | GCO_LIVE)) == GCO_HOST) {
             JSObject *p = (JSObject *)m[i];
@@ -437,7 +479,46 @@ static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
             p->u.opaque = NULL;
         }
     rt->gc_phase = JS_GC_PHASE_NONE;
-    rt->gcl.freeing = false;
+    rt->gcp.freeing = false;
+}
+
+/* Frees the garbage on tmp_obj_list, as gc_free_cycles does. What it held that is no garbage of this search and has no reference left is parked or put
+   aside for a later piece (js_free_value_rt_slow). */
+static no_inline void gco_free(JSRuntime *rt)
+{
+    struct list_head parked, shells, *el, *el1;
+
+    init_list_head(&parked);
+    init_list_head(&shells);
+    list_splice_tail_init(&rt->gc_zero_ref_count_list, &parked);
+    rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
+    rt->gcp.freeing = true;
+    while (!list_empty(&rt->tmp_obj_list)) {
+        JSGCObjectHeader *p = list_entry(rt->tmp_obj_list.next, JSGCObjectHeader, link);
+
+        __builtin_prefetch(p->link.next);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            free_gc_object(rt, p);
+        } else {                                /* goes with the last object that holds it */
+            list_del(&p->link);
+            list_add_tail(&p->link, &shells);
+        }
+    }
+    rt->gc_phase = JS_GC_PHASE_NONE;
+    rt->gcp.freeing = false;
+    list_for_each_safe(el, el1, &rt->gc_zero_ref_count_list) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+        list_del(el);
+        list_add_tail(el, JS_GC_IN_ZCT(p) ? &parked : &shells);
+    }
+    list_splice_tail_init(&parked, &rt->gc_zero_ref_count_list);
+    list_for_each_safe(el, el1, &shells) {
+        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
+
+        assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+        js_free_rt(rt, p);
+    }
 }
 
 /* The members gco.m[0 .. n), whose counts are without the references of members, are looked at. What lives goes to `next`, and what is garbage is freed. Returns how
@@ -499,7 +580,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, struct list_head 
     if (slow != 0)
         n = k;
     if (slow != 0 || !list_empty(&rt->tmp_obj_list)) {
-        gcl_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
+        gco_free(rt);                   /* what else loses its last reference by that is parked until the next reconcile */
     }
     GCO_PART(2);
     /* The registers are pinned: whatever falls to zero is freed at once, as in the reconcile that this is part of. */

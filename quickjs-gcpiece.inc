@@ -2,7 +2,8 @@
 
    Counted garbage: a reconcile that has used its time leaves the rest of what it proved dead on a list, and pieces at polls free it (gcp_dead_free).
 
-   Garbage in cycles is looked for by the trial deletion of gc_decref, cut into pieces while the program runs:
+   Garbage in cycles is mostly found by age, among what became old together (quickjs-gcage.inc). What is left is found by a search of the whole heap, the trial
+   deletion of gc_decref cut into pieces while the program runs:
    1. ENROL: object by object the heap is entered in a table, with the object's count, and the count in the object becomes 0. The object's list links are
       free then and say where in the table it is.
    2. EDGES: for each member of the table, what it holds is taken out of the table's counts of the members it names.
@@ -414,12 +415,12 @@ static size_t gcp_outside(JSRuntime *rt)
 }
 /* How much of the chunks lives, when the table has been gone through. A chunk is given back only when all in it is dead, so what is freed there does not show in
    what is in use: the share of the members that live says it. Outside of the chunks a few large blocks can have most of the memory, and there it is what was
-   freed that counts. Members that died by their count, and what the suspects' search frees before the table is full, are taken to live. */
+   freed that counts. Members that died by their count are taken to live. */
 static size_t gcp_alive(JSRuntime *rt)
 {
-    uint32_t n = rt->gcp.n, lived = rt->gcp.lived - min_uint32(rt->gcp.lived, rt->gcp.gone);
+    uint32_t n = rt->gcp.n;
 
-    return n != 0 ? (size_t)((double)(rt->gcp.heap0 - min_int64(rt->gcp.heap0, rt->gcp.out0)) * min_uint32(lived, n) / n) : 0;
+    return n != 0 ? (size_t)((double)(rt->gcp.heap0 - min_int64(rt->gcp.heap0, rt->gcp.out0)) * min_uint32(rt->gcp.lived, n) / n) : 0;
 }
 
 #define GCP_FLOOR ((size_t)(gcp_small ? 1 : 8) << 20)     /* the heap has to be so many bytes larger, at least, for a search */
@@ -429,7 +430,7 @@ static size_t gcp_alive(JSRuntime *rt)
    well when many times its size was made since the last time, wherever that died. */
 static bool gcp_seldom(JSRuntime *rt)
 {
-    return rt->gco.on && rt->gco.made + rt->gco.taken - rt->gco.whole >= (uint64_t)rt->gco.rare * (js_old_size(rt) + GCP_FLOOR);
+    return rt->gco.made + rt->gco.taken - rt->gco.whole >= (uint64_t)rt->gco.rare * (js_old_size(rt) + GCP_FLOOR);
 }
 
 /* Whether looking at the cohorts finds garbage. */
@@ -441,25 +442,21 @@ static void gcp_start(JSRuntime *rt)
         return;
     gcp_began(rt);
     js_look_release(rt);
-    rt->gcl.st_full++;
+    rt->gcp.searches++;
     rt->gco.seldom = gcp_seldom(rt);
     rt->gco.whole = rt->gco.made + rt->gco.taken;
-    if (rt->gco.on) {
-        /* Only what is old: the cohorts go on being looked at meanwhile. What they hold is held from outside for this search. All of it when the program rests:
-           nothing is made old then that a cohort could wait for; and when the cohorts have no garbage, or seem so: older garbage may hold it, as in a queue,
-           where each that was taken out names the next. */
-        if (gcp_resting(rt) || !gco_trusted(rt))
-            gco_whole(rt);
-        if (rt->gco.mixed)
-            gco_close(rt);
-        list_splice_tail_init(&rt->gco.old, &rt->gcp.todo);
-    } else {
-        list_splice_tail_init(&rt->gc_obj_list, &rt->gcp.todo);
-    }
+    /* Only what is old: the cohorts go on being looked at meanwhile. What they hold is held from outside for this search. All of it when the program rests:
+       nothing is made old then that a cohort could wait for; and when the cohorts have no garbage, or seem so: older garbage may hold it, as in a queue,
+       where each that was taken out names the next. */
+    if (gcp_resting(rt) || !gco_trusted(rt))
+        gco_whole(rt);
+    if (rt->gco.mixed)
+        gco_close(rt);
+    list_splice_tail_init(&rt->gco.old, &rt->gcp.todo);
     rt->gcp.n = rt->gcp.at = 0;
     rt->gcp.heap0 = rt->malloc_state.malloc_size;
     rt->gcp.freed = 0;
-    rt->gcp.lived = rt->gcp.gone = 0;
+    rt->gcp.lived = 0;
     rt->gcp.out0 = gcp_outside(rt);
     rt->gcp.out_freed = 0;
     rt->gcp.phase = GCP_ENROL;
@@ -487,7 +484,6 @@ static void gcp_cancel(JSRuntime *rt)
     rt->gcp.pending = rt->gcp.big_i = 0;
     list_splice_tail_init(&rt->gcp.todo, gco_old_list(rt));
     rt->gcp.n = 0;
-    rt->gcl.later_n = 0;
     rt->gcp.phase = GCP_IDLE;
 }
 
@@ -501,28 +497,18 @@ static void gcp_give_up(JSRuntime *rt)
     gco_whole(rt);
 }
 
-/* When a search of the whole heap is due (gcp_due), and how much of the time it gets. Each search looks at every object, so the heap has to grow by a part of what
-   lives, and by some MB because a small heap grows by that all the time. Most garbage in cycles is found near suspects, for less. */
-#define GCP_GROW (gcp_small ? 5 : 25)   /* in percent: the heap is so much larger than what the last search left, and there is time */
-#define GCO_FLOOR ((size_t)(gcp_small ? 0 : 24) << 20)   /* so much more when garbage is looked for by age (quickjs-gcage.inc) */
+/* When a search of the whole heap is due (gcp_due), and how much of the time it gets. Each search looks at every object, so the heap has to grow by as much as
+   lives, and by some MB because a small heap grows by that all the time. Most garbage in cycles is found by age, for less. */
+#define GCO_FLOOR ((size_t)(gcp_small ? 0 : 24) << 20)   /* so many more: what is found by age waits for a while */
 #define GCP_BOUND 100           /* in percent: then it is searched whatever time that takes */
 #define GCP_SHARE 16            /* else the searches have one part in so many of the time */
-#define GCP_IDLE_MAX 2          /* GCP_GROW is doubled up to so many times while searches find little */
+#define GCP_IDLE_MAX 2          /* what the heap may grow by is doubled up to so many times while searches find little */
 /* A search has ended that began with `size` in use and found about `dead` bytes of garbage. */
 static void gcp_found(JSRuntime *rt, size_t dead, size_t size)
 {
     rt->gcp.idle = dead >= size >> 4 ? 0 : rt->gcp.idle < GCP_IDLE_MAX ? rt->gcp.idle + 1 : GCP_IDLE_MAX;
 }
 #define GCP_RUSH 2              /* a search has three quarters of the time or more once the heap has grown by 1/2^this since it began */
-/* When suspects are looked at without waiting for the next reconcile, for one of their own costs the nursery its time: the heap is larger by so much than
-   after they were last looked at. */
-#define GCL_GROW 12             /* in percent */
-#define GCL_FLOOR ((size_t)4 << 20)
-/* When suspects are noticed, which makes every store that gives up a reference dearer: not in a program that stays small, and not where it has found little,
-   until the heap is so much larger than when that ended. */
-#define GCL_WAKE 25             /* in percent */
-#define GCL_WAKE_FLOOR ((size_t)32 << 20)
-
 /* How the search gets on, for whoever tunes it (QJS_GC_PHASES). */
 static void gcp_tell(JSRuntime *rt, const char *what)
 {
@@ -694,8 +680,7 @@ static void gcp_free(JSRuntime *rt)
         p = list_entry(rt->gcp.shells.next, JSGCObjectHeader, link);
         assert(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
         list_del(&p->link);
-        if (JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !((JSObject *)p)->gc_young || gcl_shell(rt, (JSObject *)p))
-            js_free_rt(rt, p);
+        js_free_rt(rt, p);
     }
 }
 
@@ -709,9 +694,6 @@ static void gcp_table_free(JSRuntime *rt)
 }
 
 /* The search and the freeing go on until the time is over. */
-static void gcl_consider(JSRuntime *rt, bool much);
-static void gcl_wake(JSRuntime *rt);
-static void gcl_sleep(JSRuntime *rt);
 static bool gcp_leave_now(JSRuntime *rt);
 static void gcp_step1(JSRuntime *rt)
 {
@@ -866,7 +848,6 @@ static void gcp_step1(JSRuntime *rt)
                 size_t freed;
 
                 gcp_tell(rt, "end");
-                rt->gcl.later_n = 0;
                 gcp_ended(rt);
 
                 js_arena_trim(rt);
@@ -892,7 +873,6 @@ static void gcp_step1(JSRuntime *rt)
                     rt->gco.rare = GCO_RARE;
                 else if (rt->gco.seldom)
                     rt->gco.rare = min_int(rt->gco.rare * 2, GCO_RARE * 16);
-                gcl_consider(rt, rt->gcp.freed >= rt->gcp.heap0 >> 3);
                 rt->gc_full_after = rt->gcp.alive;
             }
             return;
@@ -910,7 +890,6 @@ static void gcp_step(JSRuntime *rt)
     rt->gcp.edges = false;
 }
 
-static void gcl_rest(JSRuntime *rt);
 static bool gcp_due(JSRuntime *rt);
 
 /* ---- counted garbage in pieces ---- */
@@ -1059,29 +1038,12 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcp.at = 0;
     }
     rt->drc_in_reconcile = 0;
-    if (rt->malloc_state.malloc_size > rt->gcl.st_peak)
-        rt->gcl.st_peak = rt->malloc_state.malloc_size;
     t = js_cycles();
-    if (unlikely(rt->gcl.notes) && !gcp_able(rt))
-        gcl_sleep(rt);                          /* nobody would look at the suspects */
-    /* by turns: neither search waits for the other to end */
-    if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
-        gcp_step(rt);
-    while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
-        gcl_search(rt);
-    if (rt->gcl.sus_n - rt->gcl.later_n < 500 || rt->malloc_state.malloc_size < rt->gcl.base)
-        rt->gcl.base = rt->malloc_state.malloc_size;
-    js_gc_limit_alive(rt, rt->gcl.base);
-    gcl_rest(rt);
-    if (rt->gco.on)
-        gco_in_reconcile(rt);
+    js_gc_limit_alive(rt, rt->malloc_state.malloc_size);
+    gco_in_reconcile(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_freed(rt, 0))
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
-    /* the heap grows although little was found: it is tried again, for the garbage may have come since */
-    if (!rt->gcl.notes && !rt->gcl.fixed && !rt->gcp.leaving &&
-        rt->malloc_state.malloc_size > rt->gcl.slept + rt->gcl.slept / 100 * GCL_WAKE + GCL_WAKE_FLOOR && gcp_able(rt))
-        gcl_wake(rt);
     if (gcp_due(rt))
         gcp_start(rt);
     gcp_made_note(rt);
@@ -1124,8 +1086,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
         rt->gcp.last = js_cycles();
         return;
     }
-    rt->gcp.turn = !rt->gcp.turn;
-    if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
+    if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE) {
         js_drc_reconcile_for(rt, cycles);       /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         t = js_cycles();
@@ -1149,8 +1110,8 @@ static no_inline void gcp_poll(JSRuntime *rt)
             slice = 3000000;                    /* shorter ones may not keep up with the program */
     } else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + GCP_RUSH)))
         gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> GCP_RUSH) ? slice / 4 : slice;
-    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
-        gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;
+    else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000)
+        gap = slice;
     if (!gcp_quiet(rt))
         return;
     if (unlikely(gcp_leave_now(rt)) || t - rt->gcp.last < gap)
@@ -1160,23 +1121,6 @@ static no_inline void gcp_poll(JSRuntime *rt)
 
 /* Whether the searches have had less than their share of the time. */
 static inline bool gcp_has_time(JSRuntime *rt) { return rt->gcp.spent < (js_cycles() - rt->gc_t0) / GCP_SHARE; }
-
-/* Whether there is time to look at suspects: the searches have not had their share, or the heap is far above what was in use after the last search of it,
-   or on its way to the bound: the search of the whole heap takes all of the share then, and suspects that are dead keep their memory until they are looked at. */
-static no_inline bool gcl_allowed(JSRuntime *rt)
-{
-    size_t after = rt->gc_full_after;
-
-    return gcp_check_on > 0 || rt->gcp.ending || gcp_has_time(rt) || gcp_past_bound(rt) ||
-        rt->malloc_state.malloc_size >= after + after / 100 * GCP_BOUND + GCP_FLOOR;
-}
-
-/* Whether so much more is in use than when the suspects were last all looked at that they are not to wait for the next reconcile. */
-static no_inline bool gcl_grown(JSRuntime *rt)
-{
-    return gcp_check_on > 0 || rt->gcp.ending ||
-        js_old_size(rt) > rt->gcl.base + rt->gcl.base / 100 * GCL_GROW + GCL_FLOOR;
-}
 
 /* When the program waits for the user, the whole heap is searched once more if it has made anything since that was last done: a search that began earlier has not
    found what died since, and nothing makes the heap grow now. At once if a sixteenth of the heap and at least a megabyte was made; otherwise when the last search
@@ -1207,23 +1151,20 @@ static bool gcp_due(JSRuntime *rt)
         return true;            /* a test wants one open at all times */
     if (gcp_rest_due(rt, after) || gcp_past_bound(rt))
         return true;
-    /* the small garbage is found without it, so what grows is alive or a large piece of garbage */
-    grow = after / 100 * GCP_GROW << rt->gcp.idle;
+    /* Garbage that does not get old is found without it, so what grows is alive or a large piece of garbage. */
     bound = after / 100 * GCP_BOUND;
-    if (rt->gco.on) {
-        if (gco_trusted(rt)) {  /* garbage that does not get old is found without it */
-            grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
-            bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
-        } else {
-            /* A heap in which they find no garbage may just as well be growing. How much of that is allowed depends on what the last search has found. */
-            if (!rt->gc_bounded)
-                bound += rt->gco.hidden ? GCO_FLOOR : (GCO_FLOOR * 2 + GCP_FLOOR) << rt->gcp.idle;
-            grow = bound;
-        }
-        size = js_old_size(rt);
-        if (gcp_seldom(rt))
-            return true;
+    if (gco_trusted(rt)) {
+        grow = bound + 2 * rt->gco.wait + GCO_FLOOR;
+        bound = 2 * bound + 2 * rt->gco.wait + GCO_FLOOR;
+    } else {
+        /* A heap in which they find no garbage may just as well be growing. How much of that is allowed depends on what the last search has found. */
+        if (!rt->gc_bounded)
+            bound += rt->gco.hidden ? GCO_FLOOR : (GCO_FLOOR * 2 + GCP_FLOOR) << rt->gcp.idle;
+        grow = bound;
     }
+    size = js_old_size(rt);
+    if (gcp_seldom(rt))
+        return true;
     if (size < after + (grow < bound ? grow : bound) + GCP_FLOOR)
         return false;
     return size >= after + bound + GCP_FLOOR || gcp_has_time(rt);
@@ -1257,7 +1198,6 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
     if (us == 0) {
         if (rt->gcp.on && !rt->gcp.leaving) {
             rt->gcp.leaving = true;             /* what is open is ended by the next pieces */
-            gcl_sleep(rt);
             if (gcp_quiet(rt))
                 gcp_leave_now(rt);
             rt->gcp.more = rt->gcp.on;          /* the next poll goes on with it, whether or not there is a reason for one otherwise */
@@ -1265,14 +1205,8 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
         return 0;
     }
     if (!rt->gcp.on) {
-        rt->gcl.limit = 4000;
-        rt->gcl.notes = gcp_check_on > 0;
         rt->gcp.on = true;
-        if (js_env("QJS_GC_AGES")) {
-            rt->gcl.notes = false;
-            rt->gcl.fixed = true;
-            gco_begin(rt);
-        }
+        gco_begin(rt);
     }
     rt->gcp.leaving = false;
     rt->gcp.slice = (uint64_t)us * 3000;
@@ -1380,11 +1314,6 @@ static void gcp_lists_rest(JSRuntime *rt)
         rt->gcp.part = NULL;
         rt->gcp.part_cap = 0;
     }
-    if (rt->gcl.sus_n == 0) {
-        __builtin_free(rt->gcl.sus);
-        rt->gcl.sus = NULL;
-        rt->gcl.sus_cap = 0;
-    }
     if (rt->zct_len == 0 && rt->zct_cap > 4096) {
         JSValue *t = rt->mf.js_realloc(rt->malloc_state.opaque, rt->zct, 256 * sizeof(*t));
 
@@ -1410,7 +1339,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
 
         if (gcp_leave_now(rt))
             return -1;
-        empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (rt->gco.on && gco_wants(rt) && gcp_worth(rt));
+        empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (gco_wants(rt) && gcp_worth(rt));
 
         if (!empty && !((rt->gcp.more || rt->gcp.fell || gcp_due(rt)) &&
                         (gcp_has_rest(rt) || rt->gcp.leaving || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))

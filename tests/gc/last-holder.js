@@ -1,13 +1,13 @@
-// A collection that is asked for empties the list of the dead first, and with that finds garbage in cycles near them. It looks at so many objects around each
-// suspect and at no more: the others lose their last reference when that garbage is freed. They have to be freed too, and once: a proxy, a plain object and an
+// A collection that is asked for empties the list of the dead first, and with that finds garbage in cycles among what became old together. It looks at so many
+// objects and at no more: the others lose their last reference when that garbage is freed. They have to be freed too, and once: a proxy, a plain object and an
 // array, which wait for it in different ways.
-// qjs --std -m tests/gc/last-holder.js, with QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1: suspects are noticed from the start then.
+// qjs --std -m tests/gc/last-holder.js, with QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1
 import * as std from "qjs:std";
 import * as os from "qjs:os";
 
 const gc = std.gc;
 let freed = 0;
-const registry = new FinalizationRegistry(() => freed++), N = 1000, TURNS = 10;     // it takes 500 suspects for that search
+const registry = new FinalizationRegistry(() => freed++), N = 1000, TURNS = 10;
 
 function group(i) {
     const target = { i }, plain = { deep: { i } }, array = [{ i }];

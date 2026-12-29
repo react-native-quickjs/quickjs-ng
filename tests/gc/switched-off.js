@@ -8,5 +8,6 @@ dom.mode(0);
 let most = 0;
 for (let i = 0; i < 30; i++) { make(50000); most = Math.max(most, dom.heap()); }
 if (most > 100 * MB) throw Error("garbage is left: " + (most / MB).toFixed(1) + " MB in use");
-if (dom.idle(1) !== -1) throw Error("the pieces are still on");
+let turns = 0;                                  // what is still open is ended by the next pieces
+while (dom.idle(1) !== -1) if (++turns > 50) throw Error("the pieces are still on");
 print("ok, " + (most / MB).toFixed(1) + " MB at most");

@@ -891,9 +891,8 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
 /* Memory work in pieces of about `us` microseconds between pieces of the
    program, instead of long stops; 0, the default: off. Garbage in cycles is
-   then looked for near the objects that lost a reference, and in the whole heap
-   when it grows all the same. The memory in use is a little larger. Register VM
-   only: -1 otherwise.
+   then looked for among the objects that became old together, and in the whole
+   heap when it grows all the same. Register VM only: -1 otherwise.
    In a runtime with a bound (JS_SetGCBound) the pieces follow each other
    without a pause when the memory in use comes near it, and PAST IT EACH TAKES
    AT LEAST A MILLISECOND, also if `us` is less: a host that has only so much

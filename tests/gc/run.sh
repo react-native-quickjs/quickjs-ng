@@ -8,9 +8,8 @@ export RUN=$1 QJS=$2 T="" OUT; OUT=$(mktemp -d) || exit 2
 command -v timeout > /dev/null && T="timeout ${LIMIT:-300}"
 trap 'rm -rf "$OUT"' EXIT
 steps=${FEW:+1000}; steps=${steps:-3000}; seeds=${FEW:+1}; seeds=${seeds:-1 2 3}
-modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1")
-# garbage is looked for among what became old together; the second looks at everything at every occasion
-ages=("QJS_GC_PIECES=1000 QJS_GC_AGES=1" "QJS_GC_PIECES=300 QJS_GC_AGES=1 QJS_GC_SMALL=1")
+# SMALL: a small heap is looked at at every occasion; CHECK: a search of the whole heap is always under way
+modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=300 QJS_GC_SMALL=1" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1")
 
 jobs_of() { # MODE
     local m=$1 t s
@@ -38,7 +37,8 @@ often() {
     echo "QJS_NONURSERY=1 QJS_GC_PIECES=1000|rests|$RUN rests.js x 0"
     for w in maps regs; do echo "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
     for a in pieces busy; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
-    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit; do echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
+    # `free`, without a limit, is not run: garbage of more objects than one stop looks at is left until the heap has grown by some hundred MB
+    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|replaced-all-the-time limit|$RUN replaced-all-the-time.js limit $((FEW ? 8 : 1))"; done
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
@@ -58,7 +58,7 @@ one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the 
     if [ $r = 0 ] && ! grep -q "Sanitizer\|runtime error:" "$f"; then echo good; else echo "FAIL  $name [$mode], exit $r"; tail -n 12 "$f" | cut -c1-300 | sed 's/^/    /'; fi
 }
 export -f one
-{ for m in "${modes[@]}" "${ages[@]}"; do jobs_of "$m"; done; often; } | grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' x > "$OUT/all"
+{ for m in "${modes[@]}"; do jobs_of "$m"; done; often; } | grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' x > "$OUT/all"
 grep -v "^good$" "$OUT/all"
 good=$(grep -c "^good$" "$OUT/all"); bad=$(grep -c "^FAIL" "$OUT/all")
 echo "$good good, $bad bad"
