@@ -579,19 +579,28 @@ static void gcp_check_edge(JSRuntime *rt, JSGCObjectHeader *c)
                 JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)c)->class_id : -1, (void *)gcp_from, JS_GC_TYPE(gcp_from),
                 JS_GC_TYPE(gcp_from) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)gcp_from)->class_id : -1);
 }
+static void gcp_check_list(JSRuntime *rt, struct list_head *list)
+{
+    struct list_head *el;
+
+    list_for_each(el, list) {
+        gcp_from = list_entry(el, JSGCObjectHeader, link);
+        if (JS_REF_COUNT(gcp_from) == 0)
+            continue;                       /* dead, and may be freed in part */
+        mark_children(rt, gcp_from, gcp_check_edge);
+    }
+}
 static void gcp_check(JSRuntime *rt)
 {
-    struct list_head *lists[] = { &rt->gc_obj_list, &rt->gc_notrace_list, &rt->gc_zero_ref_count_list, &rt->gcp.dying }, *el;
+    struct list_head *lists[] = { &rt->gc_obj_list, &rt->gc_notrace_list, &rt->gc_zero_ref_count_list, &rt->gcp.dying, &rt->gco.old };
+    GCOCohort *c;
     uint32_t i;
 
-    for (i = 0; i < countof(lists); i++) {
-        list_for_each(el, lists[i]) {
-            gcp_from = list_entry(el, JSGCObjectHeader, link);
-            if (JS_REF_COUNT(gcp_from) == 0)
-                continue;                   /* dead, and may be freed in part */
-            mark_children(rt, gcp_from, gcp_check_edge);
-        }
-    }
+    for (i = 0; i < countof(lists); i++)
+        gcp_check_list(rt, lists[i]);
+    for (i = 0; i < GCO_AGES; i++)
+        for (c = rt->gco.age[i].first; c != NULL; c = c->next)
+            gcp_check_list(rt, &c->objs);
     for (i = 0; i < rt->gcp.n; i++)
         if (gcp_member(rt, i)->p != NULL)
             gcp_member(rt, i)->ext = gcp_member(rt, i)->rc;
