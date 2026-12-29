@@ -1,5 +1,4 @@
-// Small garbage in cycles, so that collections go on all the time, beside large blocks that live only for a moment: with a reader thread these may not pile up
-// until its walk ends. The peak of memory tells.
+// Small garbage in cycles, so that collections go on all the time, beside large blocks that live only for a moment: these may not pile up. The peak of memory tells.
 const keep = [];
 for (let i = 0; i < 400000; i++) keep.push({ a: i, b: { c: i } });
 function rings(n) { for (let i = 0; i < n; i++) { const a = { i }; a.b = { a }; } }

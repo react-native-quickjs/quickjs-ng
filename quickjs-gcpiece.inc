@@ -45,10 +45,6 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     uint32_t i;
     GCMember *m;
 
-    if (rt->gcw_set) {                          /* it is a member of the reader's */
-        gcw_touch(rt, p);
-        return;
-    }
     i = gcp_index(p);
     m = gcp_member(rt, i);
     assert(m->p == p && rt->gcp.phase != GCP_IDLE);
@@ -90,8 +86,6 @@ static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n)
 /* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
 static bool gcp_gone(JSRuntime *rt, const void *p)
 {
-    if (unlikely(rt->gcw_set) && !GC_NOHOOK(4))
-        return gcw_gone(rt, p);
     if (rt->gcp.phase == GCP_SCAN && JS_GC_ENROLLED(p))
         gcp_touch(rt, (JSGCObjectHeader *)p);       /* the scan may have passed it already */
     return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
@@ -310,11 +304,6 @@ static no_inline void gcp_leave(JSRuntime *rt, void *obj)
 {
     JSGCObjectHeader *p = obj;
 
-    if (rt->gcw_set) {
-        if (JS_GC_ENROLLED(p) && !GC_NOHOOK(7))
-            gcw_touch(rt, p);
-        return;
-    }
     if (rt->gcp.phase == GCP_IDLE || rt->gcp.phase >= GCP_RESTORE)
         return;
     if (JS_GC_ENROLLED(p))
@@ -519,7 +508,7 @@ static void gcp_give_up(JSRuntime *rt)
 #define GCP_BOUND 100           /* in percent: then it is searched whatever time that takes */
 #define GCP_SHARE 16            /* else the searches have one part in so many of the time */
 #define GCP_IDLE_MAX 2          /* GCP_GROW is doubled up to so many times while searches find little */
-/* A search or a walk has ended that began with `size` in use and found about `dead` bytes of garbage. */
+/* A search has ended that began with `size` in use and found about `dead` bytes of garbage. */
 static void gcp_found(JSRuntime *rt, size_t dead, size_t size)
 {
     rt->gcp.idle = dead >= size >> 4 ? 0 : rt->gcp.idle < GCP_IDLE_MAX ? rt->gcp.idle + 1 : GCP_IDLE_MAX;
@@ -662,28 +651,13 @@ static void gcp_free(JSRuntime *rt)
             list_del(&p->link);
             list_add_tail(&p->link, &rt->gcp.shapes);
             break;
-        case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
-            if (rt->gcw_carry) {                /* what its frame names may be gone when the last variable of it goes */
-                JSAsyncFunctionData *s = (JSAsyncFunctionData *)p;
-
-                JS_REF_COUNT(s)++;
-                js_async_function_terminate(rt, s);
-                JS_FreeValueRT(rt, s->resolving_funcs[0]);
-                JS_FreeValueRT(rt, s->resolving_funcs[1]);
-                s->resolving_funcs[0] = s->resolving_funcs[1] = JS_UNDEFINED;
-                if (--JS_REF_COUNT(s) == 0) {
-                    js_async_function_free0(rt, s);
-                    break;
-                }
-            }
-            /* fall through */
         default:
             list_del(&p->link);
             list_add_tail(&p->link, &rt->gcp.shells);
             break;
         }
     }
-    if (list_empty(&rt->tmp_obj_list) && rt->gcp.phase == GCP_FREE && (!rt->gcw_carry || gcw_free_plain(rt)))
+    if (list_empty(&rt->tmp_obj_list) && rt->gcp.phase == GCP_FREE)
         rt->gcp.phase = GCP_SHAPES;
     list_splice_tail_init(&rt->tmp_obj_list, &rt->gcp.garbage);
     if (rt->gcp.phase == GCP_SHAPES) {
@@ -1087,15 +1061,11 @@ static void gcp_in_reconcile(JSRuntime *rt)
     rt->drc_in_reconcile = 0;
     if (rt->malloc_state.malloc_size > rt->gcl.st_peak)
         rt->gcl.st_peak = rt->malloc_state.malloc_size;
-#if JS_GC_READER
-    if (rt->gcw != NULL && !gcw_leave(rt))
-        gcw_in_reconcile(rt);
-#endif
     t = js_cycles();
     if (unlikely(rt->gcl.notes) && !gcp_able(rt))
         gcl_sleep(rt);                          /* nobody would look at the suspects */
     /* by turns: neither search waits for the other to end */
-    if (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && (rt->gcl.st_n & 1))
+    if (rt->gcp.phase >= GCP_FREE && (rt->gcl.st_n & 1))
         gcp_step(rt);
     while (gcl_work(rt) && gcp_able(rt) && !gcp_over(rt))
         gcl_search(rt);
@@ -1105,7 +1075,7 @@ static void gcp_in_reconcile(JSRuntime *rt)
     gcl_rest(rt);
     if (rt->gco.on)
         gco_in_reconcile(rt);
-    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_freed(rt, 0))
+    while (rt->gcp.phase >= GCP_FREE && !gcp_freed(rt, 0))
         gcp_step(rt);
     rt->gcp.spent += js_cycles() - t;
     /* the heap grows although little was found: it is tried again, for the garbage may have come since */
@@ -1126,7 +1096,7 @@ static bool gcp_quiet(JSRuntime *rt)
 }
 
 /* Whether something is known to be dead and waits only to be freed. */
-static inline bool gcp_has_rest(JSRuntime *rt) { return gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt)); }
+static inline bool gcp_has_rest(JSRuntime *rt) { return gcp_busy(rt) || (rt->gcp.phase >= GCP_FREE); }
 
 /* What a reconcile or a search has proven dead is freed at a poll. A reconcile only for that would empty the nursery early, and what had no time to die there would
    be made old, counted, and freed one by one later. */
@@ -1135,7 +1105,7 @@ static void gcp_rest(JSRuntime *rt)
     gcp_set_goal(rt);
     rt->gcp.at_poll = true;
     gcp_dead_free(rt);
-    while (rt->gcp.phase >= GCP_FREE && !gcw_frees(rt) && !gcp_freed(rt, 0))
+    while (rt->gcp.phase >= GCP_FREE && !gcp_freed(rt, 0))
         gcp_step(rt);
     rt->gcp.at_poll = false;
     rt->gcp.size_last = js_old_size(rt);
@@ -1148,20 +1118,12 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     uint64_t t;
 
     gcp_begin(rt, cycles);
-    if (gcp_has_rest(rt) && (!gcw_polls(rt) || (rt->gcp.turn = !rt->gcp.turn))) {
+    if (gcp_has_rest(rt)) {
         gcp_rest(rt);
         gcp_note(rt);
         rt->gcp.last = js_cycles();
         return;
     }
-#if JS_GC_READER
-    if (gcw_polls(rt)) {                        /* no reconcile for any of that */
-        gcw_step(rt);
-        gcp_note(rt);
-        rt->gcp.last = js_cycles();
-        return;
-    }
-#endif
     rt->gcp.turn = !rt->gcp.turn;
     if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE || (rt->gcp.turn && gcl_want(rt))) {
         js_drc_reconcile_for(rt, cycles);       /* and gcp_in_reconcile */
@@ -1185,16 +1147,12 @@ static no_inline void gcp_poll(JSRuntime *rt)
         gap = 0;
         if (size > js_gc_bound(rt) && slice < 3000000)
             slice = 3000000;                    /* shorter ones may not keep up with the program */
-    } else if (gcw_open(rt))
-        gap = gcw_hurry(rt) ? slice / 2 : slice;
-    else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + GCP_RUSH)))
+    } else if (rt->gcp.phase != GCP_IDLE && size > rt->gcp.heap0 + (rt->gcp.heap0 >> (2 + GCP_RUSH)))
         gap = size > rt->gcp.heap0 + (rt->gcp.heap0 >> GCP_RUSH) ? slice / 4 : slice;
     else if (rt->gcp.dead_n - rt->gcp.dead_at > 200000 || rt->gcl.sus_n - rt->gcl.later_n > 20000)
         gap = rt->gcl.sus_n - rt->gcl.later_n > 100000 ? slice / 4 : slice;
     if (!gcp_quiet(rt))
         return;
-    /* asked before the gap: each reconcile begins that anew, and where nothing is made in a nursery they can come closer together than it is long */
-    gcw_leave(rt);
     if (unlikely(gcp_leave_now(rt)) || t - rt->gcp.last < gap)
         return;
     gcp_piece(rt, slice);
@@ -1245,14 +1203,6 @@ static bool gcp_due(JSRuntime *rt)
 
     if (rt->gcp.phase != GCP_IDLE || rt->gcp.ending || rt->gcp.leaving || !gcp_able(rt))
         return false;
-#if JS_GC_READER
-    if (rt->gcw != NULL) {
-        if (!gcw_late(rt))
-            return false;
-        if (gcw_own_due(rt))
-            return true;
-    }
-#endif
     if (unlikely(gcp_check_on > 0))
         return true;            /* a test wants one open at all times */
     if (gcp_rest_due(rt, after) || gcp_past_bound(rt))
@@ -1295,8 +1245,6 @@ static void gcp_finish(JSRuntime *rt)
     rt->malloc_gc_threshold = threshold;
 }
 
-static int gcw_follow(JSRuntime *rt);
-
 int JS_SetGCPieces(JSRuntime *rt, int us)
 {
     if (us < 0)
@@ -1310,11 +1258,8 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
         if (rt->gcp.on && !rt->gcp.leaving) {
             rt->gcp.leaving = true;             /* what is open is ended by the next pieces */
             gcl_sleep(rt);
-            gcw_follow(rt);
-            if (gcp_quiet(rt)) {
-                gcw_leave(rt);
+            if (gcp_quiet(rt))
                 gcp_leave_now(rt);
-            }
             rt->gcp.more = rt->gcp.on;          /* the next poll goes on with it, whether or not there is a reason for one otherwise */
         }
         return 0;
@@ -1332,7 +1277,6 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
     rt->gcp.leaving = false;
     rt->gcp.slice = (uint64_t)us * 3000;
     js_gc_near_limit(rt, rt->malloc_state.malloc_size);
-    gcw_follow(rt);
     return 0;
 #else
     return us == 0 ? 0 : -1;
@@ -1342,10 +1286,6 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
 /* After JS_SetGCPieces(rt, 0), between two pieces: whether nothing is open any more. Then the collections in one stop are back. */
 static bool gcp_leave_now(JSRuntime *rt)
 {
-#if JS_GC_READER
-    if (rt->gcw != NULL)
-        return false;
-#endif
     if (likely(!rt->gcp.leaving) || rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || rt->gcp.hold_n != 0 || rt->gcp.fell)
         return false;
     rt->gcp.on = rt->gcp.leaving = rt->gcp.more = false;
@@ -1407,7 +1347,7 @@ static bool gcp_waste(JSRuntime *rt)
    ten seconds of it, which is enough for the largest heap, once a second. */
 static int gcp_when(JSRuntime *rt)
 {
-    uint64_t t = js_cycles(), at = gcw_when(rt, t);
+    uint64_t t = js_cycles(), at = INT64_MAX;
 
     if (gcp_waste(rt))
         at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
@@ -1415,8 +1355,8 @@ static int gcp_when(JSRuntime *rt)
         at = min_int64(at, rt->gcp.rec_t + 300000000);
     if (!rt->gcp.rested)
         at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
-    if (rt->gcp.phase == GCP_IDLE && !gcw_works(rt))
-        at = min_int64(at, gcp_rest_at(rt, gcw_base(rt)));
+    if (rt->gcp.phase == GCP_IDLE)
+        at = min_int64(at, gcp_rest_at(rt, rt->gc_full_after));
     if (at == INT64_MAX)
         return -1;
     return rt->gcp.still_spent > 30000000000 ? 1000 : at <= t ? 1 : (int)((at - t) / 3000000) + 1;
@@ -1468,13 +1408,12 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         uint64_t left = (t = js_cycles()) < end ? end - t : 0;
         bool empty;
 
-        gcw_leave(rt);
         if (gcp_leave_now(rt))
             return -1;
         empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (rt->gco.on && gco_wants(rt) && gcp_worth(rt));
 
-        if (!empty && !((rt->gcp.more || rt->gcp.fell || gcw_wants(rt) || gcp_due(rt)) &&
-                        (gcp_has_rest(rt) || rt->gcp.leaving || gcw_open(rt) || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))
+        if (!empty && !((rt->gcp.more || rt->gcp.fell || gcp_due(rt)) &&
+                        (gcp_has_rest(rt) || rt->gcp.leaving || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))
             break;
         if ((over = left == 0))
             break;
@@ -1485,7 +1424,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
             gcp_piece(rt, min_int64(left, rt->gcp.slice));
         }
     }
-    if (rt->gcp.rests && !rt->gcp.rested && !over && !rt->gcp.more && !gcw_works(rt)) {
+    if (rt->gcp.rests && !rt->gcp.rested && !over && !rt->gcp.more) {
         rt->gcp.rested = true;
         gcp_lists_rest(rt);
         js_arena_rest(rt);

@@ -1,4 +1,4 @@
-// Old objects lose their last reference while the reader's set has their counts, and then a full collection begins.
+// Old objects lose their last reference while a search has their counts, and then a full collection begins.
 let seed = 7; const rnd = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
 const N = 60000, live = [];
 const make = i => ({ i, b: { i, c: [i, { i }] }, f: () => i });

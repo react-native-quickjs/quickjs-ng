@@ -25,7 +25,7 @@ for (let round = 0; round < 300 && wrong.length < 5; round++) {
     if (others.length > 20000) others.length = 0;
     garbage(3000 + round % 11 * 1200);
     for (let i = round % 13 * 15000; i > 0; i--) sum = (sum + i) | 0;        // the search goes on, by another phase each time
-    const state = dom.reader(7) + "/" + dom.reader(6), say = what => wrong.push(`round ${round}, state ${state}: ${what}`);
+    const state = dom.state(0), say = what => wrong.push(`round ${round}, state ${state}: ${what}`);
     met.set(state + " " + kind, 1);
     if (kind === 0) {
         const n = instances();

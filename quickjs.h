@@ -898,8 +898,8 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
    without a pause when the memory in use comes near it, and PAST IT EACH TAKES
    AT LEAST A MILLISECOND, also if `us` is less: a host that has only so much
    time for a frame has to count with that.
-   This and JS_SetGCThread can be called at any time and in any order, and
-   return at once: what is under way is ended by the next pieces. */
+   It can be called at any time and returns at once: what is under way is ended
+   by the next pieces. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
 /* The host has time, `us` microseconds of it: do what is open now, and what
    would otherwise be a stop in the middle of what the program does next. To
@@ -909,13 +909,6 @@ JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
    again after that time. Then the garbage of a program that has stopped is gone
    within a second, and its spare memory is given back. */
 JS_EXTERN int JS_RunGCPieces(JSRuntime *rt, int us);
-/* With JS_SetGCPieces: a second thread, which only reads, looks for garbage in
-   cycles. It is there whenever memory work is done in pieces, until this is
-   called with false. Best called before the program makes anything. Returns -1
-   where there can be no such thread: then garbage is looked for on this one. */
-JS_EXTERN int JS_SetGCThread(JSRuntime *rt, bool on);
-/* Inside the engine: every object has its count again. Whoever looks at counts calls it first. */
-void js_gc_let_go(JSRuntime *rt);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:

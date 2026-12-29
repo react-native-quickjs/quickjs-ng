@@ -1,5 +1,5 @@
 // Keys that only the shape of garbage counts and that a local variable names: symbols, and strings that are the engine's own atoms.
-// Run it with QJS_GC_PIECES=300 QJS_GC_THREAD=1.
+// Run it with QJS_GC_PIECES=300.
 function grow(n) { const a = []; for (let i = 0; i < n; i++) { const o = { i, me: null, b: { i } }; o.me = o; a.push(o); } return a; }
 let bad = 0, kept = null, id = 0;
 function make(k) { const o = { [k]: 1, me: null }; o.me = o; return o; }         // a cycle; its shape has the key

@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: tests/gc/run.sh path/to/gc-run path/to/qjs. The tests of the garbage collector, each with every way to collect. Needs a build with QJS_ENV_VARS=ON,
-# and QJS_GC_TRACE=ON for the reader's own tests. JOBS: how many at a time; FEW=1: shorter, for a build with a sanitizer; ONLY: a pattern of the names.
+# and QJS_GC_TRACE=ON for the tests that ask what the collector is doing. JOBS: how many at a time; FEW=1: shorter, for a build with a sanitizer; ONLY: a pattern of the names.
 cd "$(dirname "$0")" || exit 2
 ulimit -c 0 2>/dev/null
 case $1$2 in *asan*|*tsan*) FEW=${FEW:-1};; esac
@@ -9,8 +9,6 @@ command -v timeout > /dev/null && T="timeout ${LIMIT:-300}"
 trap 'rm -rf "$OUT"' EXIT
 steps=${FEW:+1000}; steps=${steps:-3000}; seeds=${FEW:+1}; seeds=${seeds:-1 2 3}
 modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1")
-# the thread that reads the heap
-[ "$(uname -s)" != Linux ] || modes+=("QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1 QJS_GC_READ_CHECK=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1")
 # garbage is looked for among what became old together; the second looks at everything at every occasion
 ages=("QJS_GC_PIECES=1000 QJS_GC_AGES=1" "QJS_GC_PIECES=300 QJS_GC_AGES=1 QJS_GC_SMALL=1")
 
@@ -32,36 +30,21 @@ jobs_of() { # MODE
     echo "$m|switch-modes|$RUN switch-modes.js x 0"
     # how much memory is used and how often the heap is searched, which says nothing about a slow build
     case $m in *CHECK=1*|*PIECES=0*) ;; *) for t in cycles queue grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
-    # a runtime that goes takes its thread along; and what a full collection meets on its way, at whatever moment it comes
-    case $m in *THREAD*) echo "$m|readers-end|$QJS --std -m readers-end.js"
-        case $m in *READ_ALL*) for t in 1 2 3 4 5 6 7 8 9 10 11 12; do echo "$m|drop-then-collect $t|$QJS --std -m drop-then-collect.js"; done;; esac;; esac
 }
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
     local w a m
     # nothing is made in a nursery: what the program makes is noticed in another way then
-    for m in "QJS_NONURSERY=1 QJS_GC_PIECES=1000" "${modes[4]:+QJS_NONURSERY=1 QJS_GC_PIECES=1000 QJS_GC_THREAD=1}"; do [ -z "$m" ] || echo "$m|rests|$RUN rests.js x 0"; done
-    for m in "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1" "${modes[4]:+QJS_NONURSERY=1 QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1}"; do
-        [ -z "$m" ] || for w in maps regs; do echo "$m|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
-    done
-    for a in pieces ${modes[4]:+thread reader busy}; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
-    [ -z "${modes[4]}" ] || for a in arrays strings buffers; do echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+kept-memory $a|$RUN kept-memory.js $a 0"; done
-    [ -z "${modes[4]}" ] || echo "QJS_GC_PIECES=300 QJS_GC_THREAD=1 QJS_GC_SMALL=1 QJS_GC_READ_ALL=1|+resized-buffers|$RUN resized-buffers.js x 0"
-    for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=2"}; do for a in free limit; do [ "$m $a" = "QJS_GC_PIECES=1000 free" ] || echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $(case "$FEW$m" in 1*|*SMALL=2*) echo 8;; *) echo 1;; esac)"; done; done
-    for m in "QJS_GC_PIECES=1000 QJS_GC_SMALL=1" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do echo "$m|open-cells|$QJS --std open-cells.js"; done
-    for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1"}; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
-    for m in "QJS_GC_PIECES=1000" ${modes[4]:+"QJS_GC_PIECES=1000 QJS_GC_THREAD=1" "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_SMALL=2"}; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
-    # with few processors the program gets further between two reads of the thread
-    if [ -n "${modes[4]}" ] && command -v taskset > /dev/null; then
-        for a in 1 2 3 4 5 6 7 8; do echo "QJS_GC_PIECES=1000 QJS_GC_THREAD=1|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done
-        for a in 1 2; do echo "${modes[4]}|readers-end on two processors $a|taskset -c 0,1 $QJS --std -m readers-end.js"; done
-    fi
-    for m in "QJS_GC_PIECES=100 QJS_GC_SMALL=1" "${modes[4]:+QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1}"; do
-        [ -n "$m" ] || continue
-        for w in maps regs; do for a in restore free end; do echo "$m|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done
-        case $m in *THREAD*) echo "QJS_GC_PIECES=1 QJS_GC_THREAD=1 QJS_GC_SMALL=1|+weak map goes|$RUN weak-map-goes.js x 0"; echo "|hooks|sh hooks.sh $RUN"
-            for a in 3 30 60; do [ -n "$FEW" ] || echo "QJS_GC_PIECES=1000 QJS_GC_THREAD=1 QJS_GC_READ_STALL=$a|keeps up loads|$RUN keeps-up.js loads 0"; done;; esac
-    done
+    echo "QJS_NONURSERY=1 QJS_GC_PIECES=1000|rests|$RUN rests.js x 0"
+    for w in maps regs; do echo "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
+    for a in pieces busy; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
+    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit; do echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
+    echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
+    for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
+    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
+    # with few processors
+    ! command -v taskset > /dev/null || for a in 1 2; do echo "QJS_GC_PIECES=1000|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done
+    for w in maps regs; do for a in restore free end; do echo "QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done
 }
 one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the moment was met
     local mode=${1%%|*} rest=${1#*|} f n=0 r

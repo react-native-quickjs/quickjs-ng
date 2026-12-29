@@ -131,18 +131,14 @@ static JSValue gc_bound(JSContext *ctx, JSValueConst this_val, int argc, JSValue
     return JS_UNDEFINED;
 }
 
-// mode(us, thread): collections in pieces of so many microseconds, 0 for none, as they are if negative; and the thread that reads the heap, as it is without `thread`
+// mode(us): collections in pieces of so many microseconds, 0 for none
 static JSValue gc_mode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    JSRuntime *rt = JS_GetRuntime(ctx);
     int32_t us;
-    int r = 0;
 
     if (JS_ToInt32(ctx, &us, argv[0]))
         return JS_EXCEPTION;
-    if (us >= 0)
-        r = JS_SetGCPieces(rt, us);
-    return JS_NewInt32(ctx, r != 0 || JS_IsUndefined(argv[1]) ? r : JS_SetGCThread(rt, JS_ToBool(ctx, argv[1])));
+    return JS_NewInt32(ctx, JS_SetGCPieces(JS_GetRuntime(ctx), us));
 }
 
 // idle(ms): the program has nothing to do for so long, and the collector may use it; as an embedder does between two frames. In how many ms to call it again
@@ -188,15 +184,15 @@ static JSValue heap_split(JSContext *ctx, JSValueConst this_val, int argc, JSVal
     return a;
 }
 
-// reader(op, object, slot): stops the reader thread at a slot of an object, for tests (js_gc_reader_pause in quickjs-gcthread.inc)
-extern int64_t js_gc_reader_pause(JSRuntime *rt, int op, JSValueConst obj, int at) __attribute__((weak));
-static JSValue gc_reader(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+// state(what): js_gc_test_state in quickjs.c; -1 in a build without QJS_GC_TRACE
+extern int64_t js_gc_test_state(JSRuntime *rt, int what) __attribute__((weak));
+static JSValue gc_state(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    int32_t op, at = 0;
+    int32_t what;
 
-    if (js_gc_reader_pause == NULL || JS_ToInt32(ctx, &op, argv[0]) || JS_ToInt32(ctx, &at, argv[2]))
+    if (js_gc_test_state == NULL || JS_ToInt32(ctx, &what, argv[0]))
         return JS_NewInt32(ctx, -1);
-    return JS_NewInt64(ctx, js_gc_reader_pause(JS_GetRuntime(ctx), op, argv[1], at));
+    return JS_NewInt64(ctx, js_gc_test_state(JS_GetRuntime(ctx), what));
 }
 
 typedef struct Text { char *s; size_t n, cap; } Text;
@@ -243,11 +239,11 @@ static JSValue heap_look(JSContext *ctx, JSValueConst this_val, int argc, JSValu
 }
 
 static const JSCFunctionListEntry dom_funcs[] = {
-    JS_CFUNC_DEF("reader", 3, gc_reader), JS_CFUNC_DEF("look", 2, heap_look),
+    JS_CFUNC_DEF("state", 1, gc_state), JS_CFUNC_DEF("look", 2, heap_look),
     JS_CFUNC_DEF("create", 0, dom_create), JS_CFUNC_DEF("add", 2, dom_add), JS_CFUNC_DEF("set", 3, dom_set), JS_CFUNC_DEF("at", 2, dom_at),
     JS_CFUNC_DEF("nodes", 0, dom_nodes), JS_CFUNC_DEF("hold", 1, dom_hold), JS_CFUNC_DEF("peakKB", 0, peak_kb), JS_CFUNC_DEF("heap", 0, heap_bytes), JS_CFUNC_DEF("limit", 1, memory_limit), JS_CFUNC_DEF("bound", 1, gc_bound),
     JS_CFUNC_DEF("split", 0, heap_split),
-    JS_CFUNC_DEF("mode", 2, gc_mode),
+    JS_CFUNC_DEF("mode", 1, gc_mode),
     JS_CFUNC_DEF("idle", 1, gc_idle),
 };
 

@@ -1,10 +1,9 @@
 // Something that lives goes while garbage that a search has found still waits to be freed, a piece at a time:
 //   maps   weak maps, whose values are dead with their keys: each map gives up a value that is garbage already
 //   regs   the targets of registries that are garbage: no job may get the value that such a registry holds
-// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_SMALL=1, and with
-// QJS_GC_PIECES=20 QJS_GC_THREAD=1 QJS_GC_SMALL=1. Needs a build with QJS_GC_TRACE; one with assertions or a sanitizer finds more.
-const { reader } = dom, [what, when] = scriptArgs.slice(1);
-const thread = reader(6, null, 0) >= 0, PROVEN = 13, CARRY = 14, IDLE = 0, RESTORE = 5, FREE = 6, SHAPES = 7;
+// gc-run tests/gc/goes-while-garbage-waits.js maps|regs restore|free|end, with QJS_GC_PIECES=100 QJS_GC_SMALL=1. Needs a build with QJS_GC_TRACE; one with assertions or a sanitizer finds more.
+const [what, when] = scriptArgs.slice(1);
+const IDLE = 0, RESTORE = 5, FREE = 6, SHAPES = 7;
 const spin = n => { let s = 0; for (let i = 0; i < n; i++) s = (s + i) | 0; return s; };
 let grow = [], keep = [], grown = 0, live = [], hits = 0, called = 0, bad = 0, fresh = false;
 const more = () => { const a = []; for (let i = 0; i < 300; i++) a.push({ i }); grow[++grown % 500] = a; };
@@ -24,17 +23,13 @@ const makes = {
         r.register(t, held); live.push(t);
     }
 };
-function phase() {
-    const s = thread ? reader(6, null, 0) : 0, p = reader(7, null, 0);
-    return !thread ? p : s === PROVEN ? RESTORE : s === CARRY ? Math.max(RESTORE, p) : s === 0 ? IDLE : 1;
-}
 const AT = { restore: RESTORE, free: FREE, end: SHAPES }[when];
 (async () => {
     for (let round = 0; round < 12 && hits < 2; round++) {
         for (let i = 0; i < 5000; i++) makes[what](i);
         fresh = false;                          // it has to be a search that began after the garbage was made
         for (let k = 0; k < 10000 && live.length; k++) {
-            const p = phase();
+            const p = dom.state(0);
             if (p === IDLE) fresh = true;
             if (fresh && p >= AT) { hits++; live = []; for (let j = 0; j < 40; j++) more(); }
             more(); spin(100);

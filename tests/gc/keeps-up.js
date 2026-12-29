@@ -1,8 +1,7 @@
-// A program that makes garbage in cycles faster than it is found in pieces, or by the reader, does not use more and more memory; and one whose live part grows is
+// A program that makes garbage in cycles faster than it is found in pieces does not use more and more memory; and one whose live part grows is
 // not stopped for a collection of everything; and a few large blocks that live beside small garbage do not make the whole heap be searched all the time.
-// gc-run tests/gc/keeps-up.js cycles|queue|grows|leaps|loads|typed|arrays|strings 0, with QJS_GC_PIECES=1000, with and without QJS_GC_THREAD=1. Needs a build with QJS_GC_TRACE.
-// loads: with QJS_GC_READ_STALL=60 the heap can grow to five times and more between two rounds of the reader.
-const what = scriptArgs[1], stops = () => dom.reader(8, null, 0);
+// gc-run tests/gc/keeps-up.js cycles|queue|grows|leaps|loads|typed|arrays|strings 0, with QJS_GC_PIECES=1000. Needs a build with QJS_GC_TRACE.
+const what = scriptArgs[1], stops = () => dom.state(1);
 function pair() { const a = { x: 1, y: null }, b = { x: 2, y: a }; a.y = b; return a; }
 if (what === "cycles") {
     const N = 50000, ring = new Array(N).fill(null);        // about 10 MB live
@@ -36,15 +35,15 @@ if (what === "cycles") {
     for (let k = 0; k < 1700000; k++) {
         all.push(pair());
         if (k % 8 === 0) junk(1);
-        if (k % 1000 === 0 && dom.reader(3, null, 0) !== last) { last = dom.reader(3, null, 0); sizes.push(Math.round(dom.heap() / 1048576)); }
+        if (k % 1000 === 0 && dom.state(2) !== last) { last = dom.state(2); sizes.push(Math.round(dom.heap() / 1048576)); }
     }
-    print("MB in use after each round of the reader: " + sizes.join(" ") + ", stops " + stops());
+    print("MB in use when a search had begun: " + sizes.join(" ") + ", stops " + stops());
     if (stops() !== 0) throw Error("it was stopped although what lives has grown");
 } else if (what === "typed" || what === "arrays" || what === "strings") {
     const live = [], ring = new Array(20000).fill(null);    // 50 to 100 MB in a hundred blocks
     for (let i = 0; i < 100; i++) live.push(what === "typed" ? new Float64Array(131072).fill(i) : what === "arrays" ? new Array(65536).fill(i + 0.5) : "x".repeat(1 << 20) + i);
     for (let k = 0; k < 3000000; k++) ring[k % 20000] = pair();
-    const searches = dom.reader(9, null, 0);
+    const searches = dom.state(2);
     print(what + ": " + searches + " searches in pieces, stops " + stops());
     if (searches > 4) throw Error("the heap is searched too often");
     if (stops() !== 0) throw Error("it was stopped although little is garbage");

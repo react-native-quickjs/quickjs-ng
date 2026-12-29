@@ -1,6 +1,6 @@
 // Garbage in a circle holds the last closure of a variable whose function still runs. The collector frees it while the function is open, and a new closure takes the
 // variable again.
-// qjs tests/gc/open-cells.js, with QJS_GC_PIECES=1000 QJS_GC_SMALL=1, with and without QJS_GC_THREAD=1
+// qjs tests/gc/open-cells.js, with QJS_GC_PIECES=1000 QJS_GC_SMALL=1
 let sum = 0;
 function deep(d) {
     let x = d, o = { d };

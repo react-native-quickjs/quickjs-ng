@@ -1,5 +1,4 @@
-// Large strings that are there before a walk begins are replaced while garbage in cycles makes walks begin: each walk would have to keep all the strings that go.
-// Walks that are given up for that must not make the garbage wait: the memory of the process stays below a few times what lives, however long the program runs.
+// Large strings are replaced while garbage in cycles makes searches begin: the memory of the process stays below a few times what lives, however long the program runs.
 // gc-run tests/gc/large-replaced.js ROUNDS TIMES: TIMES: how many times as much is allowed with a sanitizer
 const rounds = +scriptArgs[1], blocks = 60, slots = 90000, big = [], live = [], MB = 1048576;
 const most = () => +/VmHWM:\s*(\d+)/.exec(std.loadFile("/proc/self/status"))[1] / 1024;

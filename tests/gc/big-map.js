@@ -1,5 +1,5 @@
-// A Map of many entries that lives, beside garbage in cycles, and one that is garbage itself: what is read back is right, and with a reader thread no stop has
-// to go through all of a Map that lives.
+// A Map of many entries that lives, beside garbage in cycles, and one that is garbage itself: what is read back is right, and no stop
+// goes through all of a Map that lives.
 const N = 300000, live = new Map(), set = new Set();
 for (let i = 0; i < N; i++) { live.set(i, { i }); if (i % 3 === 0) set.add(live.get(i)); }
 function ring(n) { let a = { n }; a.b = { a, m: new Map([[a, a]]) }; a.m = new Set([a.b]); return n; }
