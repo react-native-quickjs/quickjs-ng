@@ -3782,14 +3782,16 @@ static int check_function(JSContext *ctx, JSValueConst obj);
 #define Y_NEGCHK(v) 0
 #else
 /* Nothing is to be done for a count below zero, except for an object in the table of a collection in pieces, which has -1 when it lost its last reference */
-#define Y_NEGCHK(v) (__builtin_expect(JS_VALUE_HAS_REF_COUNT(v) && (int)JS_REF_COUNT(JS_VALUE_GET_PTR(v)) < 0 && !JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)), 0))
+#define Y_NEGCHK(v) (__builtin_expect(JS_VALUE_HAS_REF_COUNT(v) && (int)JS_REF_COUNT(JS_VALUE_GET_PTR(v)) < -1, 0))
 #endif
 static void js_free_value_rt_slow(JSRuntime *rt, JSValue v);
 /* quickjs-gcpiece.inc: what the collection in pieces is at */
 enum { GCP_IDLE, GCP_ENROL, GCP_EDGES, GCP_T0, GCP_SCAN, GCP_RESTORE, GCP_FREE, GCP_SHAPES, GCP_SHELLS };
 static void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p);
 static void gcp_leave(JSRuntime *rt, void *obj);
-static bool gcp_gone(JSRuntime *rt, const void *p);
+static no_inline bool gcp_gone_slow(JSRuntime *rt, const void *p);
+/* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
+static inline bool gcp_gone(JSRuntime *rt, const void *p) { return unlikely(rt->gcp.phase != GCP_IDLE) && gcp_gone_slow(rt, p); }
 static void gcp_poll(JSRuntime *rt);
 static void gcp_finish(JSRuntime *rt);
 static void gcp_give_up(JSRuntime *rt);

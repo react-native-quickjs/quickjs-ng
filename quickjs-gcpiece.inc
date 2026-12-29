@@ -84,8 +84,7 @@ static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n)
 }
 #endif
 
-/* `p`, which nothing may refer to any more, is about to be found by its hash or through a weak reference: true if it is too late for that. */
-static bool gcp_gone(JSRuntime *rt, const void *p)
+static no_inline bool gcp_gone_slow(JSRuntime *rt, const void *p)
 {
     if (rt->gcp.phase == GCP_SCAN && JS_GC_ENROLLED(p))
         gcp_touch(rt, (JSGCObjectHeader *)p);       /* the scan may have passed it already */
