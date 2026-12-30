@@ -17603,8 +17603,8 @@ static void js_drc_unpin(JSRuntime *rt)
         for (k_ = 0; k_ < n_; k_++) { JSValue *v_ = &e_[k_]; if (Y_VAL(*v_)) { BODY; } } \
     } \
 } while (0)
-/* A dead old object drops (d = -1) or takes back (d = +1) its counted holds on young cells; one that drops any is flagged and listed. Without room
-   on the list it keeps them: the cells are then roots, and go when the object does. */
+/* A dead old object drops (d = -1) or takes back (d = +1) its counted holds on young cells; one that drops any is flagged and listed. One that keeps
+   them, for want of room on the list or because nobody looked at it, is no harm: the cells are then roots, and go when the object does. */
 static void y_dold_hold(YNursery *yn, JSObject *o, int d)
 {
     uint32_t n = 0;
@@ -17779,6 +17779,7 @@ static inline void y_stay_marked(YNursery *yn, JSObject *p, JSObject **roots)
     yn->kept1[yn->kept_n++] = p;
 }
 #define Y_AHEAD 32      /* how far ahead the loops that only look at a count fetch: a few cycles an entry, against some hundred for memory */
+#define Y_SOME 16      /* one in so many */
 static void y_collect(JSRuntime *rt)
 {
     GC_TRACE(rt, GT_NURSERY);
@@ -17809,11 +17810,16 @@ static void y_collect(JSRuntime *rt)
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
        holds on young cells first, so a cell only they held is no root. Each is flagged (mark) while its holds are dropped. */
     yn->dold_n = 0;
-    for (i = 0; i < rt->zpark_len; i++) {
-        JSObject *o = (JSObject *)rt->zpark[i];
-        if (i + Y_AHEAD < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + Y_AHEAD]), 1, 3);
-        if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
-            y_dold_hold(yn, o, -1);
+    /* Most programs either give their old objects young values all the time or hardly ever: when none of some has any, the others are not looked at. */
+    for (j = rt->zpark_len >= Y_SOME * 16 ? Y_SOME : 1;; j = 1) {
+        for (i = 0; i < rt->zpark_len; i += j) {
+            JSObject *o = (JSObject *)rt->zpark[i];
+            if (i + Y_AHEAD * j < rt->zpark_len) __builtin_prefetch(js_rc(rt->zpark[i + Y_AHEAD * j]), 1, 3);
+            if (JS_REF_COUNT(o) == 0 && !js_rc(o)->mark)
+                y_dold_hold(yn, o, -1);
+        }
+        if (j == 1 || yn->dold_n == 0)
+            break;
     }
     {
         struct list_head *el;
