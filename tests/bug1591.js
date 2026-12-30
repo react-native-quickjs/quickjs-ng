@@ -16,10 +16,10 @@ function messageOf(re) {
 // 256 alternatives: fine.
 assert(new RegExp(pat(254)).test("a"), true);
 
-// 257 alternatives and beyond: explicit error instead of a wrong
-// "duplicate group name" report.
-assert(messageOf(pat(255)), "too many named groups");
-assert(messageOf(pat(1000)), "too many named groups");
+// 257 alternatives and beyond: the name is in another one all the same.
+assert(new RegExp(pat(255)).exec("c").groups.g, "c");
+assert(new RegExp(pat(1000)).exec("c").groups.g, "c");
+assert(messageOf(pat(1000) + "(?<g>d)"), "duplicate group name");
 
 // A genuine duplicate within the same alternative must still be rejected.
 assert(messageOf("(?<g>a)(?<g>b)"), "duplicate group name");

@@ -685,9 +685,8 @@ static void errors(void)
     RUN("var obj = {}; try { obj.a.b() } catch (e) { e.message }", "Cannot read properties of undefined (reading 'b')");
     RUN("try { missing } catch (e) { e.name + ': ' + e.message }", "ReferenceError: missing is not defined");
     RUN("try { new RegExp('(?<g>a)(?<g>b)') } catch (e) { e.name + ': ' + e.message }", "SyntaxError: Invalid regular expression: /(?<g>a)(?<g>b)/: Duplicate capture group name");
-    /* the limit is the engine's own */
-    RUN("var pattern = '(?<g>a)' + '|x'.repeat(255) + '|(?<g>c)'; try { new RegExp(pattern) } catch (e) { e.message.replace(pattern, 'PATTERN') }",
-        "Invalid regular expression: /PATTERN/: too many named groups");
+    /* however many alternatives there are, each can have a group of the same name */
+    RUN("new RegExp('(?<g>a)' + '|x'.repeat(255) + '|(?<g>c)').exec('c').groups.g", "c");
     RUN("Error.prepareStackTrace = (e, sites) => sites.map((c) => c.getFunctionName() + ':' + c.getLineNumber()).join(); (function here() { return new Error().stack })()", "here:1,null:1");
     RUN("delete Error.prepareStackTrace; Error.stackTraceLimit = 1; const kept = (function a() { return new Error('x').stack.split('\\n').length })(); Error.stackTraceLimit = 10; kept", "2");
     /* compiled code makes neither object; the stack names the class of the one whose method runs */
