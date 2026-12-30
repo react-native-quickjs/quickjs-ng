@@ -2624,6 +2624,13 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
             }
         }
         if (s->unicode_sets && is_first) {
+#if QJS_EMBED
+            if (*p == '&' && p[1] == '&' && p[2] == '&') {
+            third_ampersand:
+                re_parse_error(s, "Invalid character in character class");
+                goto fail;
+            }
+#endif
             if (*p == '&' && p[1] == '&' && p[2] != '&') {
                 /* handle '&&' */
                 for(;;) {
@@ -2632,6 +2639,10 @@ static int re_parse_nested_class(REParseState *s, REStringList *cr, const uint8_
                     } else if (*p == '&' && p[1] == '&' && p[2] != '&') {
                         p += 2;
                     } else {
+#if QJS_EMBED
+                        if (*p == '&' && p[1] == '&')
+                            goto third_ampersand;
+#endif
                         goto invalid_operation;
                     }
                     if (re_parse_class_set_operand(s, cr1, &p))
@@ -2993,6 +3004,19 @@ static bool update_modifier(bool val, int add_mask, int remove_mask,
     return val;
 }
 
+/* Is there a quantifier in braces? */
+static bool re_is_count(const uint8_t *p)
+{
+    if (*p != '{' || !lre_is_digit(p[1]))
+        return false;
+    for (p++; lre_is_digit(*p); p++)
+        ;
+    if (*p == ',')
+        for (p++; lre_is_digit(*p); p++)
+            ;
+    return *p == '}';
+}
+
 static int re_parse_term(REParseState *s, bool is_backward_dir)
 {
     const uint8_t *p;
@@ -3030,7 +3054,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
         break;
     case '{':
         if (s->is_unicode) {
-            return re_parse_error(s, RE_TEXT("syntax error", "Lone quantifier brackets"));
+            return re_parse_error(s, RE_TEXT("syntax error", re_is_count(p) ? "Nothing to repeat" : "Lone quantifier brackets"));
         } else if (!lre_is_digit(p[1])) {
             /* Annex B: we accept '{' not followed by digits as a
                normal atom */
@@ -3082,7 +3106,8 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 }
                 if ((add_mask == 0 && remove_mask == 0) ||
                     (add_mask & remove_mask) != 0) {
-                    return re_parse_error(s, RE_TEXT("invalid modifiers", add_mask & remove_mask ? "Repeated flag in flag group" : "Invalid flag group"));
+                    return re_parse_error(s, RE_TEXT("invalid modifiers", *p != ':' ? "Invalid group" :
+                                                     add_mask & remove_mask ? "Repeated flag in flag group" : "Invalid flag group"));
                 }
                 if (re_parse_expect(s, &p, ':'))
                     return -1;
@@ -3135,6 +3160,12 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                 if (dbuf_error(&s->byte_code))
                     return re_parse_out_of_memory(s);
                 put_u32(s->byte_code.buf + pos, s->byte_code.size - (pos + 4));
+                if (last_atom_start < 0) {
+                    if (*p == '*' || *p == '+' || *p == '?' || re_is_count(p))
+                        return re_parse_error(s, RE_TEXT("nothing to repeat", "Invalid quantifier"));
+                    if (*p == '{' && s->is_unicode)
+                        return re_parse_error(s, RE_TEXT("syntax error", "Incomplete quantifier"));
+                }
             } else if (p[2] == '<') {
                 p += 3;
                 if (re_parse_group_name(s->u.tmp_buf, sizeof(s->u.tmp_buf),

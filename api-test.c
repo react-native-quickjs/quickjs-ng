@@ -1,6 +1,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <stddef.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -619,6 +620,12 @@ static void runtime_cstring_free(void)
     JS_FreeRuntime(rt);
 }
 
+/* The engine built with QJS_EMBED has the texts of V8 (`v8`). */
+static bool says(const char *text, const char *ours, const char *v8)
+{
+    return strstr(text, ours) != NULL || strstr(text, v8) != NULL;
+}
+
 static void utf16_string(void)
 {
     JSRuntime *rt = new_runtime();
@@ -683,7 +690,7 @@ static void utf16_string(void)
         assert(JS_IsError(e));
         const char *s = JS_ToCString(ctx, e);
         assert(s);
-        assert(strstr(s, "invalid string length") != NULL);
+        assert(says(s, "invalid string length", "Invalid string length"));
         JS_FreeCString(ctx, s);
         JS_FreeValue(ctx, e);
     }
@@ -1189,7 +1196,7 @@ static void proxy_own_keys_huge_length(void)
     str = JS_ToCString(ctx, exception);
     assert(str);
     /* the trap result has no index 0, so the first key must be rejected */
-    assert(!strcmp(str, "TypeError: proxy: properties must be strings or symbols"));
+    assert(says(str, "TypeError: proxy: properties must be strings or symbols", " is not a valid property name"));
     JS_FreeCString(ctx, str);
     JS_FreeValue(ctx, exception);
     JS_SetMemoryLimit(rt, 0);
@@ -1914,7 +1921,7 @@ static void resize_external_array_buffer(void)
     exc = JS_GetException(ctx);
     s = JS_ToCString(ctx, exc);
     assert(s);
-    assert(strstr(s, "invalid array buffer length"));
+    assert(says(s, "invalid array buffer length", "Invalid length parameter"));
     JS_FreeCString(ctx, s);
     JS_FreeValue(ctx, exc);
     assert(transfer_realloc_count == 2);
@@ -4489,6 +4496,111 @@ static void buffers_after_garbage(void)
     }
 }
 
+static void waits_woken(JSRuntime *rt, void *opaque)
+{
+    ++*(int *)opaque;
+}
+
+/* What a host needs for Atomics.waitAsync, without a loop of its own; two runtimes share the memory. */
+static void async_waits(void)
+{
+    static int32_t cell[4];
+    JSRuntime *rt = JS_NewRuntime(), *rt2 = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt), *ctx2 = JS_NewContext(rt2), *ctx3 = JS_NewContext(rt), *c;
+    int woken = 0, woken2 = 0, i;
+    int64_t left;
+    JSValue g, v;
+
+    JS_SetAsyncWaitWake(rt, waits_woken, &woken);
+    JS_SetAsyncWaitWake(rt2, waits_woken, &woken2);
+    assert(JS_NextAsyncWait(rt) == -1 && JS_SettleAsyncWaits(rt) == 0);
+    for (i = 0; i < 3; i++) {
+        c = i == 0 ? ctx : i == 1 ? ctx2 : ctx3;
+        g = JS_GetGlobalObject(c);
+        JS_SetPropertyStr(c, g, "b", JS_NewArrayBuffer(c, (uint8_t *)cell, sizeof(cell), 0, NULL, NULL, true));
+        JS_FreeValue(c, g);
+        v = JS_Eval(c, "const a = new Int32Array(b), log = []; const w = (i, t) => { Atomics.waitAsync(a, i, 0, t).value.then(v => log.push(v)); }", 122, "<waits>", 0);
+        assert(!JS_IsException(v));
+        JS_FreeValue(c, v);
+    }
+#define RUN(c, src, want) do { \
+        int32_t got; \
+        v = JS_Eval(c, src, strlen(src), "<waits>", 0); \
+        assert(!JS_IsException(v)); \
+        assert(!JS_ToInt32(c, &got, v) && got == (want)); \
+    } while (0)
+#define JOBS(rt) do { while (JS_ExecutePendingJob(rt, &c) > 0) ; } while (0)
+    RUN(ctx, "w(0), w(0), w(0), w(1, 1e9), 0", 0);
+    left = JS_NextAsyncWait(rt);
+    assert(left > (int64_t)9e14 && left <= (int64_t)1e15);
+    RUN(ctx2, "w(0), Atomics.notify(a, 0, 1)", 1);
+    /* told once until it settles, and nothing is settled by itself */
+    assert(woken == 1 && woken2 == 0 && JS_NextAsyncWait(rt) == 0 && JS_NextAsyncWait(rt2) == INT64_MAX);
+    JOBS(rt);
+    RUN(ctx, "log.length", 0);
+    RUN(ctx2, "Atomics.notify(a, 0)", 3);
+    assert(woken == 1 && woken2 == 1);
+    assert(JS_SettleAsyncWaits(rt) == 3 && JS_SettleAsyncWaits(rt) == 0 && JS_SettleAsyncWaits(rt2) == 1);
+    JOBS(rt);
+    RUN(ctx, "log.join() === 'ok,ok,ok' ? 1 : 0", 1);
+    /* a timeout: nobody is woken for it */
+    RUN(ctx, "w(2, 1), 0", 0);
+    while ((left = JS_NextAsyncWait(rt)) != 0)
+        assert(left > 0 && left <= 1000000);
+    assert(woken == 1 && JS_SettleAsyncWaits(rt) == 1);
+    JOBS(rt);
+    RUN(ctx, "log.at(-1) === 'timed-out' ? 1 : 0", 1);
+    /* a context that the host gives up lives until its promises are settled */
+    RUN(ctx3, "w(3), w(3), 0", 0);
+    JS_FreeContext(ctx3);
+    JS_RunGC(rt);
+    RUN(ctx2, "Atomics.notify(a, 3, 1)", 1);
+    assert(woken == 2 && JS_SettleAsyncWaits(rt) == 1);
+    JOBS(rt);
+    /* and a runtime can end while some wait and one is notified but not settled */
+    RUN(ctx, "w(0), w(0), 0", 0);
+    RUN(ctx2, "Atomics.notify(a, 0, 1)", 1);
+    assert(woken == 3);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    RUN(ctx2, "Atomics.notify(a, 0) + Atomics.notify(a, 1) + Atomics.notify(a, 3)", 0);
+    assert(woken == 3);
+    /* without memory at any place it throws, and nothing waits */
+    RUN(ctx2, "a[0] = 0, w(0), Atomics.notify(a, 0), 0", 0);
+    JS_SettleAsyncWaits(rt2);
+    JOBS(rt2);
+    for (i = 0; i < 1000; i += 8) {
+        JSMemoryUsage stats;
+        JSValue args[3], f, atomics;
+        bool failed;
+
+        g = JS_GetGlobalObject(ctx2);
+        atomics = JS_GetPropertyStr(ctx2, g, "Atomics");
+        f = JS_GetPropertyStr(ctx2, atomics, "waitAsync");
+        args[0] = JS_Eval(ctx2, "a", 1, "<waits>", 0);
+        args[1] = args[2] = JS_NewInt32(ctx2, 0);
+        JS_ComputeMemoryUsage(rt2, &stats);
+        JS_SetMemoryLimit(rt2, (size_t)stats.malloc_size + i);
+        v = JS_Call(ctx2, f, atomics, 3, args);
+        JS_SetMemoryLimit(rt2, 0);
+        failed = JS_IsException(v);
+        if (failed)
+            JS_FreeValue(ctx2, JS_GetException(ctx2));
+        JS_FreeValue(ctx2, v);
+        JS_FreeValue(ctx2, args[0]);
+        JS_FreeValue(ctx2, f);
+        JS_FreeValue(ctx2, atomics);
+        JS_FreeValue(ctx2, g);
+        assert(JS_NextAsyncWait(rt2) == (failed ? -1 : INT64_MAX));
+        RUN(ctx2, "Atomics.notify(a, 0)", !failed);
+        assert(JS_SettleAsyncWaits(rt2) == !failed);
+    }
+    JS_FreeContext(ctx2);
+    JS_FreeRuntime(rt2);
+#undef RUN
+#undef JOBS
+}
+
 static size_t counted(JSRuntime *rt)
 {
     JSMemoryUsage u;
@@ -4556,6 +4668,7 @@ int main(void)
     optimized_loops();
     buffers_after_garbage();
     large_blocks_counted();
+    async_waits();
     cfunctions();
     sync_call();
 #if JS_ENABLE_DEBUGGER

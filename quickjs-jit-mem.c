@@ -10,8 +10,12 @@
 
 #if QJS_JIT
 #include <stdlib.h>
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#else
 #include <unistd.h>
 #include <sys/mman.h>
+#endif
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <libkern/OSCacheControl.h>

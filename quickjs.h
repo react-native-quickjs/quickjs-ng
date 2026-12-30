@@ -774,6 +774,7 @@ enum { JS_JIT_NO_MEMORY = -1, JS_JIT_NO_EXEC = -2, JS_JIT_NO_LAYOUT = -3 };
 JS_EXTERN int JS_GetJITMode(JSRuntime *rt);
 #if defined(QJS_JIT_DEBUG) && QJS_JIT_DEBUG
 JS_EXTERN int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what); /* see quickjs-jit-api.inc */
+JS_EXTERN int JS_AtomicsTestWaiters(const void *ptr); /* how many threads wait at an address */
 #endif
 /* Code that was compiled ahead of time and is part of the program: jit/unit.mjs makes an assembler file of this from what a run with
    QJS_JIT_KEEP and QJS_JIT_UNIT set left behind. A program linked with one uses it in every runtime, without the compiler: JS_SetJITMode asks for
@@ -818,7 +819,9 @@ JS_EXTERN int JS_GetWasmUnitState(JSRuntime *rt);
    puts its handler in front of the others with every new memory and now and then between calls. JS_InstallWasmSignalHandler does that right away:
    call it after something else, like a crash reporter, has installed a handler. It does nothing before the first memory, and on other systems.
    JS_HandleWasmSignal is for a handler of the program's own, with the arguments of a SA_SIGINFO handler: 1 means that this was such an access and
-   the handler has to return at once, 0 that it was something else. */
+   the handler has to return at once, 0 that it was something else.
+   On Windows it is an access violation, and the engine's is a vectored exception handler. A program's own one gives the code of the exception, the
+   EXCEPTION_RECORD and the CONTEXT; after 1 it returns EXCEPTION_CONTINUE_EXECUTION. */
 JS_EXTERN void JS_InstallWasmSignalHandler(void);
 JS_EXTERN int JS_HandleWasmSignal(int sig, void *info, void *context);
 
@@ -1367,6 +1370,8 @@ JS_EXTERN int JS_AddIntrinsicWeakRef(JSContext *ctx);
 JS_EXTERN int JS_AddPerformance(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicDOMException(JSContext *ctx);
 JS_EXTERN int JS_AddIntrinsicAToB(JSContext *ctx);
+/* The function structuredClone. JS_NewContext adds it. */
+JS_EXTERN int JS_AddIntrinsicStructuredClone(JSContext *ctx);
 #if defined(QJS_WASM) && QJS_WASM
 /* The object WebAssembly. JS_NewContext adds it. */
 JS_EXTERN int JS_AddIntrinsicWebAssembly(JSContext *ctx);
@@ -1959,6 +1964,10 @@ typedef struct {
     void *sab_opaque;
 } JSSharedArrayBufferFunctions;
 JS_EXTERN void JS_SetSharedArrayBufferFunctions(JSRuntime *rt, const JSSharedArrayBufferFunctions *sf);
+/* What JSSABTab lists may also be the bytes of a shared WebAssembly.Memory, which sab_alloc did not make. These take and give back a reference to
+   such a memory; false: `ptr` is no such one, and nothing was done. Any thread may call them. */
+JS_EXTERN bool JS_DupWasmMemory(void *ptr);
+JS_EXTERN bool JS_FreeWasmMemory(void *ptr);
 
 typedef enum JSPromiseStateEnum {
     // argument to JS_PromiseState() was not in fact a promise
@@ -2019,6 +2028,25 @@ typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
 JS_EXTERN void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
 /* if can_block is true, Atomics.wait() can be used */
 JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
+
+/* Atomics.waitAsync. The engine has no event loop: a promise of it is settled only
+   by JS_SettleAsyncWaits, which the host calls on the runtime's thread when it was
+   woken and when the time of JS_NextAsyncWait has come. */
+
+/* Called when something of the runtime is to be settled, by the thread that
+   notified, which may be any one, also the runtime's own. Once, until the next
+   JS_SettleAsyncWaits. A lock of the engine is held: it may only wake the loop, and
+   not call the engine or wait for a thread that does. It is not called after
+   JS_SetAsyncWaitWake with another function, or JS_FreeRuntime, has returned. What
+   was notified before it was set is only told by JS_NextAsyncWait. */
+typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, void *opaque);
+JS_EXTERN void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque);
+/* Settles the promises that were notified, in that order, and then those whose
+   timeout is over. Runs no JS, but there can be jobs afterwards. Returns how many. */
+JS_EXTERN int JS_SettleAsyncWaits(JSRuntime *rt);
+/* The nanoseconds until JS_SettleAsyncWaits has something to do: 0: now;
+   INT64_MAX: when one is notified, they have no timeout; -1: nothing waits. */
+JS_EXTERN int64_t JS_NextAsyncWait(JSRuntime *rt);
 /* set the [IsHTMLDDA] internal slot */
 JS_EXTERN void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj);
 

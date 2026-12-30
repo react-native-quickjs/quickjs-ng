@@ -1655,7 +1655,7 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
     }
     jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
     /* a poll may be far away, and while functions are watched more of them wait for their code */
-    if (unlikely(J->ndone != 0))
+    if (unlikely(JS_RELAXED_LOAD(J->ndone) != 0))
         js_jit_install(J);
     op = J->prof_op[*ip];
     if (!(op & PROF_SILENT)) {
@@ -1703,7 +1703,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_prof(REGVM_ARGS)
 
     /* What only moves a value, with nothing else to do here, is counted and no more. The first limit is the lower of the two in js_jit_profile. */
     if (likely(J->prof_op[*ip] == PROF_SILENT && jf != NULL && JIT_IS_PROF(jf->state) && jf->quiet < 2 * jf->nins && jf->seen + 1 < jf->budget &&
-               J->br_f == NULL && J->ndone == 0 && pc < (uint32_t)b->regvm_len)) {
+               J->br_f == NULL && JS_RELAXED_LOAD(J->ndone) == 0 && pc < (uint32_t)b->regvm_len)) {
         jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 8;
         jf->seen++;
         jf->quiet++;

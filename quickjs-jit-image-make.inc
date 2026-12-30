@@ -734,7 +734,7 @@ static int im_prune_callee(JSImSave *K, JJCallee *t)
     if (t->kind == JC_NATIVE) {
         const JSObject *p = t->obj;
 
-        if (p->class_id != JS_CLASS_C_FUNCTION)
+        if (p->class_id != JS_CLASS_C_FUNCTION && im_native(ctx, p) != ~1u)
             return 0;
         if (t->extra != NULL && im_ent(K, t->extra) == 0)
             t->extra = NULL;
@@ -966,8 +966,20 @@ static void im_name_targets(JSImSave *K, const JJCall *c)
     uint32_t j, no;
 
     for (j = 0; j < c->n && c->n != JC_MANY; j++)
-        if (c->t[j].kind == JC_NATIVE && (no = im_find(K, (uint64_t)(uintptr_t)c->t[j].obj)) != 0)
+        if (c->t[j].kind == JC_NATIVE && (no = im_find(K, (uint64_t)(uintptr_t)c->t[j].obj)) != 0) {
             im_name(K, c->t[j].cfn, IE_CFN, 0, no, 0, 1);
+#if QJS_EMBED
+            if (c->t[j].nfast != 0) {
+                const JSObject *p = c->t[j].obj;
+                const QJSHostFn *fn = p->u.host_fn.fn;
+                uint32_t x;
+
+                for (x = 0; x < 4 * fn->n_fast && x < 4 * JJ_FAST_EACH; x++)
+                    if ((x & 3) != 3)
+                        im_name(K, im_host(p, x), IE_HOST, (int)x, no, im_host_types(fn, x >> 2), 1);
+            }
+#endif
+        }
 }
 
 /* The names of what the code may mention without having been asked about it in im_prune. */
@@ -1145,11 +1157,13 @@ static int im_make(JSImSave *K, JSFunctionBytecode *b, uint32_t pc, int framed, 
         if (m->lrel == NULL) {
             ok = 0;
         } else {
-            memcpy(m->lrel, o->lrelocs, o->nlrelocs * sizeof(JReloc));
+            if (o->nlrelocs != 0)
+                memcpy(m->lrel, o->lrelocs, o->nlrelocs * sizeof(JReloc));
             m->nlrel = o->nlrelocs;
             m->shared = m->lrel + o->nlrelocs;
             m->nshared = o->nshared;
-            memcpy(m->shared, o->shared, o->nshared * sizeof(JReloc));
+            if (o->nshared != 0)
+                memcpy(m->shared, o->shared, o->nshared * sizeof(JReloc));
             m->code = code;
             m->rec = rec;
             m->h.node = b->jit_no - 1;
@@ -1514,7 +1528,7 @@ static int im_write(JSImSave *K)
         ok = fd >= 0 && pwrite(fd, w.p, w.n, 0) == (ssize_t)w.n && pwrite(fd, code, h.ncode, (off_t)h.code_off) == (ssize_t)h.ncode &&
              ftruncate(fd, (off_t)(h.code_off + h.ncode)) == 0;
         if (fd >= 0)
-            ok = close(fd) == 0 && ok && rename(tmp, K->out) == 0;
+            ok = close(fd) == 0 && ok && IM_RENAME(tmp, K->out) == 0;
         if (!ok && fd >= 0)
             unlink(tmp);
         if (ok && (K->links || js_env("QJS_JIT_UNIT") != NULL))

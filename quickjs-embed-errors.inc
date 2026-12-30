@@ -879,19 +879,15 @@ static bool js_is_statement_word(const char *t, size_t len)
     return false;
 }
 
-/* Prints the expression whose value was called at `pos`: V8 names it in this way. False: it is not one of the simple kinds. */
-static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
+/* The start of a.b[c].d, of which `pos` is a part. -1: it is not one of the simple kinds */
+static int64_t js_chain_start(const char *t, size_t pos)
 {
-    size_t i = pos, j, end = min_int64(len, pos + 2000), low = pos > 2000 ? pos - 2000 : 0;
-    bool any = false;
+    size_t i = pos, j, low = pos > 2000 ? pos - 2000 : 0;
 
-    if (pos >= len)
-        return false;
-    /* back to the start of a.b[c].d */
     for (;;) {
         for (j = i; j > low && js_is_blank(t[j - 1]); j--)
             ;
-        if (i == pos && (t[pos] == '(' || t[pos] == '`') && j > low && (js_is_name_byte(t[j - 1]) || t[j - 1] == ')' || t[j - 1] == ']')) {
+        if (i == pos && (t[pos] == '(' || t[pos] == '`') && j > low && (js_is_name_byte(t[j - 1]) || t[j - 1] == ')' || t[j - 1] == ']' || t[j - 1] == '`')) {
             /* the brackets of the call: what is called is before them */
         } else if (j > low && t[j - 1] == '.' && !(j > low + 1 && t[j - 2] == '.')) {
             j--;
@@ -904,9 +900,16 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
         }
         while (j > low && js_is_blank(t[j - 1]))
             j--;
-        while (j > low && (t[j - 1] == ')' || t[j - 1] == ']')) {
+        while (j > low && (t[j - 1] == ')' || t[j - 1] == ']' || t[j - 1] == '`')) {
             int depth = 0;
 
+            if (t[j - 1] == '`') { /* the template of a tag, if nothing is put into it */
+                for (j--; j > low && t[j - 1] != '`' && t[j - 1] != '}' && t[j - 1] != '\\'; j--)
+                    ;
+                if (j == low || t[--j] != '`')
+                    return -1;
+                continue;
+            }
             do {
                 j--;
                 if (t[j] == '"' || t[j] == '\'') {
@@ -915,22 +918,38 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
                     while (j > low && t[--j] != quote)
                         ;
                     if (j == low || t[j - 1] == '\\')
-                        return false;
+                        return -1;
                     continue;
                 }
                 if (t[j] == '`')
-                    return false;
+                    return -1;
                 depth += (t[j] == ')' || t[j] == ']') - (t[j] == '(' || t[j] == '[');
             } while (depth > 0 && j > low);
             if (depth)
-                return false;
+                return -1;
         }
         while (j > low && js_is_name_byte(t[j - 1]))
             j--;
         if (j == i)
-            return false;
+            return -1;
         i = j;
     }
+    return i;
+}
+
+/* Prints the expression whose value was called at `pos`: V8 names it in this way. False: it is not one of the simple kinds. */
+static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
+{
+    size_t i, j, end = min_int64(len, pos + 2000);
+    int64_t start;
+    bool any = false;
+
+    if (pos >= len)
+        return false;
+    start = js_chain_start(t, pos);
+    if (start < 0)
+        return false;
+    i = start;
     if (end - i > 4 && !memcmp(t + i, "new", 3) && !js_is_name_byte(t[i + 3]))
         for (i += 3; i < end && js_is_blank(t[i]); i++)
             ;
@@ -983,12 +1002,17 @@ static bool js_put_callee(DynBuf *d, const char *t, size_t len, size_t pos)
             if (k == j - 1)
                 dbuf_put(d, (const uint8_t *)t + i + 1, j - i - 2);
             else
-                dbuf_putstr(d, "(intermediate value)");
+                dbuf_putstr(d, j - i == 8 && !memcmp(t + i, "(void 0)", 8) ? "(void 0)" : "(intermediate value)");
             any = true;
             i = j;
         } else if (c == '(' && i < pos) {
             dbuf_putstr(d, "(...)");
             i = js_skip_brackets(t, i, end);
+        } else if (c == '`' && i < pos && any) {
+            dbuf_putstr(d, "(...)");
+            for (i++; i < pos && t[i] != '`'; i++)
+                ;
+            i++;
         } else {
             break;
         }
@@ -1021,11 +1045,356 @@ static const char *js_code_text(JSContext *ctx, JSFunctionBytecode *b, uint32_t 
     return text;
 }
 
+/* ---- what a pattern, a loop or a spread took apart ---- */
+
+static size_t js_blanks_before(const char *t, size_t i)
+{
+    for (;;) {
+        while (i > 0 && js_is_blank(t[i - 1]))
+            i--;
+        if (i < 4 || t[i - 1] != '/' || t[i - 2] != '*')
+            return i;
+        for (i -= 2; i > 1 && !(t[i - 1] == '*' && t[i - 2] == '/'); i--)
+            ;
+        if (i < 2)
+            return 0;
+        i -= 2;
+    }
+}
+
+static size_t js_blanks_after(const char *t, size_t i, size_t end)
+{
+    for (;;) {
+        while (i < end && js_is_blank(t[i]))
+            i++;
+        if (end - i < 4 || i >= end || t[i] != '/' || t[i + 1] != '*')
+            return i;
+        for (i += 2; i + 1 < end && !(t[i] == '*' && t[i + 1] == '/'); i++)
+            ;
+        i = min_int64(i + 2, end);
+    }
+}
+
+/* The word `w` ends at `i`. */
+static bool js_word_before(const char *t, size_t i, const char *w)
+{
+    const size_t n = strlen(w);
+
+    return i >= n && !memcmp(t + i - n, w, n) && (i == n || !js_is_name_byte(t[i - n - 1]));
+}
+
+static bool js_declared_before(const char *t, size_t i)
+{
+    return js_word_before(t, i, "let") || js_word_before(t, i, "const") || js_word_before(t, i, "var");
+}
+
+/* The bracket that is open at `i`; -1: none is found */
+static int64_t js_open_bracket(const char *t, size_t i)
+{
+    const size_t low = i > 2000 ? i - 2000 : 0;
+    int depth = 0;
+
+    while (i > low) {
+        const char c = t[--i];
+
+        if (c == '"' || c == '\'' || c == '`') {
+            while (i > low && t[--i] != c)
+                ;
+        } else if (c == ')' || c == ']' || c == '}') {
+            depth++;
+        } else if ((c == '(' || c == '[' || c == '{') && depth-- == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static bool js_ends_expression(const char *t, size_t i, size_t end)
+{
+    return i >= end || t[i] == ',' || t[i] == ';' || t[i] == ')' || t[i] == ']' || t[i] == '}' || t[i] == '\n';
+}
+
+enum { JS_SHOWN_NOT, JS_SHOWN_NAME, JS_SHOWN_MEMBER, JS_SHOWN_CALL, JS_SHOWN_OTHER };
+
+/* Prints a.b[c](...) from `i` on; *pend is behind it. In front of the last call, if `callee` is set. */
+static int js_put_chain(DynBuf *d, const char *t, size_t i, size_t end, bool callee, size_t *pend)
+{
+    size_t j, before_call = 0;
+    int kind = JS_SHOWN_NAME;
+
+    for (j = i; j < end && js_is_name_byte(t[j]); j++)
+        ;
+    if (j == i || js_is_statement_word(t + i, j - i) || (j - i == 3 && !memcmp(t + i, "new", 3)))
+        return JS_SHOWN_NOT;
+    dbuf_put(d, (const uint8_t *)t + i, j - i);
+    for (i = j;;) {
+        const size_t k = js_blanks_after(t, i, end);
+
+        if (k >= end || (t[k] != '.' && t[k] != '[' && t[k] != '('))
+            break;
+        if (t[k] == '.') {
+            i = js_blanks_after(t, k + 1, end);
+            for (j = i; j < end && (js_is_name_byte(t[j]) || t[j] == '#'); j++)
+                ;
+            if (j == i)
+                return JS_SHOWN_NOT;
+            dbuf_putc(d, '.');
+            dbuf_put(d, (const uint8_t *)t + i, j - i);
+            kind = JS_SHOWN_MEMBER;
+        } else {
+            j = js_skip_brackets(t, k, end);
+            if (t[k] == '(') {
+                before_call = d->size;
+                dbuf_putstr(d, "(...)");
+                kind = JS_SHOWN_CALL;
+            } else if ((t[k + 1] == '"' || t[k + 1] == '\'') && j - k > 4) {
+                dbuf_putc(d, '.');
+                dbuf_put(d, (const uint8_t *)t + k + 2, j - k - 4);
+                kind = JS_SHOWN_MEMBER;
+            } else {
+                for (i = k + 1; i < j - 1 && (js_is_name_byte(t[i]) || t[i] == '.'); i++)
+                    ;
+                if (i == j - 1)
+                    dbuf_put(d, (const uint8_t *)t + k, j - k);
+                else
+                    dbuf_putstr(d, "[(intermediate value)]");
+                kind = JS_SHOWN_MEMBER;
+            }
+        }
+        i = j;
+    }
+    if (callee && kind == JS_SHOWN_CALL && !dbuf_error(d))
+        d->size = before_call;
+    *pend = i;
+    return kind;
+}
+
+/* Prints the expression that begins at `i`, as V8 does. */
+static int js_put_expression(DynBuf *d, const char *t, size_t i, size_t end, bool callee)
+{
+    static const char *const joins[] = { "||", "&&", "??" };
+    const size_t size = d->size;
+    size_t j, k, n;
+    int kind;
+
+    i = js_blanks_after(t, i, end);
+    if (end - i > 4 && !memcmp(t + i, "new", 3) && !js_is_name_byte(t[i + 3]) && callee) {
+        i = js_blanks_after(t, i + 3, end);
+        kind = js_put_chain(d, t, i, end, true, &j);
+        if (kind != JS_SHOWN_NOT && js_ends_expression(t, js_blanks_after(t, j, end), end))
+            return JS_SHOWN_CALL;
+        goto other;
+    }
+    if (i < end && t[i] == '(') {
+        j = js_skip_brackets(t, i, end);
+        if (!js_ends_expression(t, js_blanks_after(t, j, end), end))
+            goto other;
+        if (j - i == 8 && !memcmp(t + i, "(void 0)", 8)) {
+            dbuf_put(d, (const uint8_t *)t + i, 8);
+            return JS_SHOWN_OTHER;
+        }
+        kind = js_put_expression(d, t, i + 1, j, callee);
+        return kind == JS_SHOWN_NOT ? kind : JS_SHOWN_OTHER;
+    }
+    if (i < end && t[i] == '{') {
+        j = js_skip_brackets(t, i, end);
+        if (!js_ends_expression(t, js_blanks_after(t, j, end), end))
+            goto other;
+        dbuf_putstr(d, js_blanks_after(t, i + 1, end) == j - 1 ? "{}" : "{(intermediate value)}");
+        return JS_SHOWN_NAME;
+    }
+    kind = js_put_chain(d, t, i, end, callee, &j);
+    if (kind == JS_SHOWN_NOT)
+        goto other;
+    j = js_blanks_after(t, j, end);
+    if (js_ends_expression(t, j, end))
+        return kind;
+    for (n = 0; n < countof(joins); n++) {
+        if (end - j > 2 && !memcmp(t + j, joins[n], 2) && !dbuf_error(d)) {
+            d->size = size;
+            dbuf_putc(d, '(');
+            js_put_chain(d, t, i, end, false, &k);
+            dbuf_printf(d, " %s ", joins[n]);
+            if (js_put_chain(d, t, js_blanks_after(t, j + 2, end), end, false, &k) == JS_SHOWN_NOT || !js_ends_expression(t, js_blanks_after(t, k, end), end))
+                break;
+            dbuf_putc(d, ')');
+            return JS_SHOWN_OTHER;
+        }
+    }
+ other:
+    if (!dbuf_error(d))
+        d->size = size;
+    dbuf_putstr(d, "(intermediate value)");
+    return JS_SHOWN_NOT;
+}
+
+/* The message for the pattern {...} that met undefined or null. The place is the target of its first property, or the bracket. */
+static bool js_put_pattern(DynBuf *d, const char *t, size_t len, size_t pos, bool is_null)
+{
+    const char *const what = is_null ? "null" : "undefined";
+    const size_t end = min_int64(len, pos + 2000);
+    size_t open = pos, key = 0, key_end = 0, i, close;
+    int64_t outer;
+    bool plain = true, nested = false;
+
+    if (pos >= len)
+        return false;
+    if (t[pos] != '{' || ((i = js_blanks_before(t, pos)) > 0 && t[i - 1] == ':')) {
+        /* back from the target */
+        open = js_blanks_before(t, pos);
+        if (open > 0 && t[open - 1] == ':') {
+            key_end = js_blanks_before(t, open - 1);
+            if (key_end > 0 && (t[key_end - 1] == '"' || t[key_end - 1] == '\'')) {
+                const char quote = t[--key_end];
+
+                for (key = key_end; key > 0 && t[key - 1] != quote; key--)
+                    ;
+                open = key > 0 ? key - 1 : 0;
+            } else {
+                for (key = key_end; key > 0 && js_is_name_byte(t[key - 1]); key--)
+                    ;
+                open = key;
+            }
+            open = js_blanks_before(t, open);
+        } else if (open > 2 && !memcmp(t + open - 3, "...", 3)) {
+            open = js_blanks_before(t, open - 3);
+        } else {
+            for (key = key_end = pos; key_end < end && js_is_name_byte(t[key_end]); key_end++)
+                ;
+        }
+        if (key_end > key) {
+            /* V8 reads the property first where the target is more than a name or a pattern */
+            i = pos;
+            if (t[i] == '{' || t[i] == '[')
+                i = js_skip_brackets(t, i, end);
+            else
+                while (i < end && js_is_name_byte(t[i]))
+                    i++;
+            i = js_blanks_after(t, i, end);
+            plain = i < end && (t[i] == ',' || t[i] == '}');
+        }
+        if (open == 0 || t[open - 1] != '{') {
+            /* the bracket of a pattern without a first property, inside another one */
+            if (t[pos] != '{')
+                return false;
+            open = pos + 1;
+            key = key_end = 0;
+            plain = true;
+        }
+        open--;
+    }
+    close = js_skip_brackets(t, open, min_int64(len, open + 2000));
+    i = js_blanks_after(t, close, len);
+    const bool has_value = i + 1 < len && t[i] == '=' && t[i + 1] != '=' && t[i + 1] != '>';
+    const size_t before = js_blanks_before(t, open);
+    const char c = before > 0 ? t[before - 1] : 0;
+
+    if (c == ':' || c == '[')
+        nested = true;
+    else if ((before > 2 && c == '.') || (c == '(' && js_word_before(t, js_blanks_before(t, before - 1), "for")))
+        nested = true;
+    else if (c == ',' && !has_value)
+        nested = (outer = js_open_bracket(t, before)) >= 0 && t[outer] == '[';
+    if (key_end > key && (!plain || (nested && !has_value))) {
+        dbuf_printf(d, "Cannot read properties of %s (reading '%.*s')", what, (int)(key_end - key), t + key);
+        return true;
+    }
+    dbuf_putstr(d, "Cannot destructure ");
+    if (key_end > key)
+        dbuf_printf(d, "property '%.*s' of ", (int)(key_end - key), t + key);
+    dbuf_putc(d, '\'');
+    if (has_value) {
+        bool param = false;
+
+        if ((c == '(' || c == ',') && (outer = js_open_bracket(t, before)) >= 0 && t[outer] == '(') {
+            const size_t k = js_blanks_after(t, js_skip_brackets(t, outer, len), len);
+
+            param = k + 1 < len && (t[k] == '{' || (t[k] == '=' && t[k + 1] == '>'));
+        }
+        if (param)
+            dbuf_putstr(d, "(intermediate value)(intermediate value)(intermediate value)");
+        else
+            js_put_expression(d, t, i + 1, min_int64(len, i + 2000), false);
+    } else if (js_declared_before(t, before)) {
+        dbuf_putstr(d, ".for");
+    } else if (c == '(' && js_word_before(t, js_blanks_before(t, before - 1), "catch")) {
+        dbuf_putstr(d, ".catch");
+    } else {
+        dbuf_putstr(d, is_null ? "object null" : "undefined");
+    }
+    dbuf_printf(d, "' as it is %s.", what);
+    return true;
+}
+
+/* The message for what could not be iterated. False: the one that says the value stays. */
+static bool js_put_iterated(DynBuf *d, const char *t, size_t len, size_t pos, bool nullish)
+{
+    const size_t end = min_int64(len, pos + 2000);
+    int64_t start, open;
+    size_t i, k;
+    int kind;
+
+    if (pos >= len)
+        return false;
+    i = js_blanks_before(t, pos);
+    if (t[pos] == '[' && js_declared_before(t, i)) {
+        k = js_blanks_after(t, js_skip_brackets(t, pos, end), end);
+        if (k < end && t[k] == '=')
+            return false;
+        dbuf_putstr(d, ".for is not iterable");
+        return true;
+    }
+    start = js_chain_start(t, pos);
+    if (start < 0)
+        return false;
+    i = js_blanks_before(t, start);
+    if (js_word_before(t, i, "new"))
+        i = js_blanks_before(t, start = i - 3);
+    if (i > 2 && !memcmp(t + i - 3, "...", 3)) {
+        open = js_open_bracket(t, i - 3);
+        if (open >= 0 && t[open] == '(') {
+            kind = js_put_expression(d, t, start, end, false);
+            /* only one that is the last argument is spread by the call itself */
+            k = js_skip_brackets(t, open, len);
+            for (i = start; i < k; i++) {
+                if (t[i] == '(' || t[i] == '[' || t[i] == '{')
+                    i = js_skip_brackets(t, i, k) - 1;
+                else if (t[i] == ',' || t[i] == ')')
+                    break;
+            }
+            if (i < k && t[i] == ',' && t[js_blanks_after(t, i + 1, k)] != ')')
+                return false;
+            if (nullish) {
+                dbuf_putstr(d, " is not iterable (cannot read property ");
+                return true; /* the value and the bracket are put by the caller */
+            }
+            d->size = 0;
+            dbuf_putstr(d, "Spread syntax requires ...iterable[Symbol.iterator] to be a function");
+            return true;
+        }
+    } else if (i > 0 && t[i - 1] == '=') {
+        /* a name, a literal or a call in a declaration */
+        k = js_blanks_before(t, i - 1);
+        if (k == 0 || t[k - 1] != ']' || (open = js_open_bracket(t, k - 1)) < 0 || !js_declared_before(t, js_blanks_before(t, open)))
+            return false;
+        kind = js_put_expression(d, t, start, end, true);
+        if (kind != JS_SHOWN_NAME && kind != JS_SHOWN_CALL)
+            return false;
+        dbuf_putstr(d, kind == JS_SHOWN_CALL ? " is not a function or its return value is not iterable" : " is not iterable");
+        return true;
+    } else if (!js_word_before(t, i, "of")) {
+        return false;
+    }
+    kind = js_put_expression(d, t, start, end, true);
+    dbuf_putstr(d, kind == JS_SHOWN_CALL ? " is not a function or its return value is not iterable" : " is not iterable");
+    return true;
+}
+
 /* Puts the name of what was called into the message of an error that was made without it. */
 static void js_name_callee(JSContext *ctx, JSObject *error, const JSSite *s, int kind)
 {
-    static const char *const before[] = { "", "", "Class constructor ", "" };
-    static const char *const after[] = { " is not a function", " is not a constructor", " cannot be invoked without 'new'", " is not iterable" };
+    static const char *const before[] = { "", "", "Class constructor " };
+    static const char *const after[] = { " is not a function", " is not a constructor", " cannot be invoked without 'new'" };
     const char *text;
     size_t len, pos;
     JSValue v;
@@ -1037,21 +1406,46 @@ static void js_name_callee(JSContext *ctx, JSObject *error, const JSSite *s, int
             js_put_value(ctx, &d, s->name);
     } else if (!s->bc || (int)s->key < 0 || !(text = js_code_text(ctx, s->bc, s->key, &len, &pos))) {
         return;
-    } else if (js_dbuf_init(ctx, &d), !js_put_callee(&d, text, len, pos)) {
-        if (kind == 4) {
+    } else if (kind >= 4) {
+        JSValueConst said = js_plain_property(error, JS_ATOM_message);
+        const char *str = JS_IsString(said) ? JS_ToCString(ctx, said) : NULL;
+        const bool is_undefined = str && !strncmp(str, "undefined ", 10), is_null = str && !strncmp(str, "object null ", 12);
+
+        JS_FreeCString(ctx, str);
+        js_dbuf_init(ctx, &d);
+        if (!(kind == 4 ? js_put_iterated(&d, text, len, pos, is_undefined || is_null) : js_put_pattern(&d, text, len, pos, kind == 6))) {
             dbuf_free(&d);
-            return; /* it says the value */
+            return; /* the message stays */
         }
+        if (kind == 4 && !dbuf_error(&d) && d.size > 15 && !memcmp(d.buf + d.size - 15, "(cannot read property " + 7, 15))
+            dbuf_putstr(&d, is_null ? "null)" : "undefined)");
+        goto put;
+    } else if (js_dbuf_init(ctx, &d), !js_put_callee(&d, text, len, pos)) {
         d.size = 0;
         dbuf_putstr(&d, "(intermediate value)");
     }
     dbuf_putstr(&d, after[kind - 1]);
+    if (kind == 1) {
+        const int64_t start = js_chain_start(text, pos);
+        const size_t end = min_int64(len, pos + 2000);
+        size_t i;
+
+        if (start > 0 && js_word_before(text, js_blanks_before(text, start), "of")) {
+            for (i = pos; i < end && js_is_name_byte(text[i]); i++)
+                ;
+            i = js_blanks_after(text, i, end);
+            if (i < end && text[i] == '(' && js_ends_expression(text, js_blanks_after(text, js_skip_brackets(text, i, end), end), end))
+                dbuf_putstr(&d, " or its return value is not iterable");
+        }
+    }
+ put:
     dbuf_putc(&d, 0);
     if (!dbuf_error(&d)) {
         DynBuf d1;
 
         js_dbuf_init(ctx, &d1);
-        dbuf_putstr(&d1, before[kind - 1]);
+        if (kind < 4)
+            dbuf_putstr(&d1, before[kind - 1]);
         dbuf_put(&d1, d.buf, d.size - 1);
         v = js_dbuf_string(ctx, &d1);
         if (JS_IsException(v) || JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, error), JS_ATOM_message, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
@@ -1468,6 +1862,26 @@ static const JSTextPair js_v8_texts[] = {
     { "invalid array length", "Invalid array length" },
     { "cannot convert to BigInt: not an integer", "The number cannot be converted to a BigInt because it is not an integer" },
     { "Unexpected string template", "Unexpected template string" },
+    { "BigInt division by zero", "Division by zero" },
+    { "BigInt negative exponent", "Exponent must be non-negative" },
+    { "string too long", "Invalid string length" },
+    { "invalid string length", "Invalid string length" },
+    { "bad normalization form", "The normalization form should be one of NFC, NFD, NFKC, NFKD." },
+    { "Date value is NaN", "Invalid time value" },
+    { "invalid array buffer max length", "Invalid array buffer max length" },
+    { "invalid max array buffer length", "Invalid array buffer max length" },
+    { "length out of bounds", "offset is out of bounds" },
+    { "out-of-bound access", "Invalid atomic access index" },
+    { "BigInt are forbidden in JSON.stringify", "Do not know how to serialize a BigInt" },
+    { "cannot invoke a running generator", "Generator is already running" },
+    { "cannot invoke a running iterator", "Generator is already running" },
+    { "iterator does not have a throw method", "The iterator does not provide a 'throw' method." },
+    { "derived class constructor must return an object or undefined", "Derived constructors may only return object or undefined" },
+    { "promise self resolution", "Chaining cycle detected for promise #<Promise>" },
+    { "resolving function already set", "Promise executor has already been invoked with non-undefined arguments" },
+    { "bad undersized option", "Invalid undersized option" },
+    { "invalid rawJSON string", "Invalid value for JSON.rawJSON" },
+    { "invalid value used as WeakMap key", "Invalid value used as weak map key" },
     { "expecting '%c'", NULL },
     { "unexpected token in expression: '%.*s'", NULL },
     { "variable name expected", NULL },
@@ -1479,10 +1893,8 @@ static const JSTextPair js_v8_texts[] = {
     { "from clause expected", NULL },
     { "expecting 'as'", NULL },
     { "invalid property name", NULL },
-    { "invalid method name", NULL },
-    { "invalid field name", NULL },
     { "class statement requires a name", NULL },
-    { "expected '}' after template expression", NULL },
+    { "expected '}' after template expression", "Missing } in template expression" },
     { "invalid export syntax", NULL },
     { "cannot mix ?? with && or ||", NULL },
     { "expecting target", NULL },
@@ -1545,6 +1957,857 @@ static const JSTextPair js_v8_texts[] = {
     { "Octal literals are not allowed in strict mode", "Octal literals are not allowed in strict mode." },
     { "duplicate exported name '%s'", "Duplicate export of '%s'" },
 };
+
+/* ---- texts with values and names ---- */
+
+/* The object has the toString of Object's prototype: V8 then shows the class. */
+static bool js_has_plain_to_string(JSContext *ctx, JSObject *p)
+{
+    JSProperty *pr;
+
+    for (; p != NULL; p = p->shape->proto) {
+        if (p->class_id == JS_CLASS_PROXY)
+            return true;
+        if (find_own_property(&pr, p, JS_ATOM_toString))
+            return JS_IsObject(ctx->class_proto[JS_CLASS_OBJECT]) && p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]);
+    }
+    return false;
+}
+
+/* A value as V8 puts it into a message. Runs no code of the program. */
+static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v)
+{
+    char buf[ATOM_GET_STR_BUF_SIZE];
+    JSObject *p;
+    JSValue s;
+    JSValueConst tag;
+
+    if (JS_IsSymbol(v)) {
+        JSAtom atom = js_symbol_to_atom(ctx, js_dup(v));
+        const bool named = JS_AtomGetKind(ctx, atom) != JS_ATOM_KIND_PRIVATE;
+
+        if (named)
+            dbuf_putstr(d, "Symbol(");
+        dbuf_putstr(d, JS_AtomGetStr(ctx, buf, sizeof(buf), atom));
+        if (named)
+            dbuf_putc(d, ')');
+        JS_FreeAtom(ctx, atom);
+        return;
+    }
+    if (!JS_IsObject(v)) {
+        s = JS_ToString(ctx, v);
+        js_put_value(ctx, d, s);
+        JS_FreeValue(ctx, s);
+        return;
+    }
+    p = JS_VALUE_GET_OBJ(v);
+    if (JS_IsFunction(ctx, v) && p->class_id != JS_CLASS_PROXY) {
+        s = js_function_toString(ctx, v, 0, NULL);
+        js_put_value(ctx, d, s);
+        JS_FreeValue(ctx, s);
+        return;
+    }
+    if (p->class_id == JS_CLASS_ERROR) {
+        s = js_tag_or_constructor(ctx, p);
+        if (JS_IsString(s))
+            js_put_value(ctx, d, s);
+        else
+            dbuf_putstr(d, "Error");
+        JS_FreeValue(ctx, s);
+        tag = js_plain_property(p, JS_ATOM_message);
+        if (JS_IsString(tag) && js_string_length(tag) != 0) {
+            dbuf_putstr(d, ": ");
+            js_put_value(ctx, d, tag);
+        }
+        return;
+    }
+    if (js_has_plain_to_string(ctx, p)) {
+        s = JS_GetConstructorName(ctx, v);
+        dbuf_putstr(d, "#<");
+        if (JS_IsString(s) && js_string_length(s) != 0)
+            js_put_value(ctx, d, s);
+        else
+            dbuf_putstr(d, "Object");
+        dbuf_putc(d, '>');
+        JS_FreeValue(ctx, s);
+        return;
+    }
+    dbuf_putstr(d, "[object ");
+    for (tag = JS_UNDEFINED; p != NULL && !JS_IsString(tag); p = p->shape->proto)
+        tag = js_plain_property(p, JS_ATOM_Symbol_toStringTag);
+    p = JS_VALUE_GET_OBJ(v);
+    if (JS_IsString(tag))
+        js_put_value(ctx, d, tag);
+    else if (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_DATE || p->class_id == JS_CLASS_REGEXP || is_typed_array(p->class_id))
+        dbuf_putstr(d, JS_AtomGetStr(ctx, buf, sizeof(buf), ctx->rt->class_array[p->class_id].class_name));
+    else
+        dbuf_putstr(d, "Object");
+    dbuf_putc(d, ']');
+}
+
+static const char *js_type_word(JSContext *ctx, JSValueConst v)
+{
+    return JS_IsString(v) ? "string" : JS_IsNumber(v) ? "number" : JS_IsBool(v) ? "boolean" : JS_IsUndefined(v) ? "undefined" : JS_IsSymbol(v) ? "symbol" :
+        JS_IsBigInt(v) ? "bigint" : JS_IsFunction(ctx, v) ? "function" : "object";
+}
+
+/* The own property of `p` that is `f`, or whose getter or setter it is */
+static bool js_holds_function(JSObject *p, JSAtom name, const JSObject *f)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = p->class_id == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, name);
+
+    if (!prs)
+        return false;
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
+        return JS_PR_GS(pr).getter == f || JS_PR_GS(pr).setter == f;
+    return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(pr->u.value) && JS_VALUE_GET_OBJ(pr->u.value) == f;
+}
+
+/* The builtin that runs, or NULL */
+static JSObject *js_running_builtin(JSContext *ctx)
+{
+    JSStackFrame *sf = ctx->rt->current_stack_frame;
+
+    if (sf == NULL || !JS_IsObject(sf->cur_func) || JS_VALUE_GET_OBJ(sf->cur_func)->class_id != JS_CLASS_C_FUNCTION)
+        return NULL;
+    return JS_VALUE_GET_OBJ(sf->cur_func);
+}
+
+/* Its bare name, without "get ": a string, or undefined */
+static JSValue js_builtin_name(JSContext *ctx, JSObject *f, bool *is_getter)
+{
+    JSValueConst v = js_plain_property(f, JS_ATOM_name);
+    const char *str;
+    JSValue ret;
+
+    *is_getter = false;
+    if (!JS_IsString(v) || !(str = JS_ToCString(ctx, v)))
+        return JS_UNDEFINED;
+    if (strncmp(str, "get ", 4) && strncmp(str, "set ", 4)) {
+        ret = js_dup(v);
+    } else {
+        *is_getter = true;
+        ret = JS_NewString(ctx, str + 4);
+    }
+    JS_FreeCString(ctx, str);
+    return ret;
+}
+
+/* Prints the builtin that runs, such as Set.prototype.add, get Map.prototype.size or Object.groupBy. False: it is not one of the realm's. */
+static bool js_put_builtin(JSContext *ctx, DynBuf *d)
+{
+    static const char *const spaces[] = { "Object", "Reflect", "Math", "JSON", "Atomics", "Array", "Symbol", "Promise", "Iterator", "Proxy", "RegExp" };
+    JSObject *f = js_running_builtin(ctx), *p;
+    JSContext *realm = f ? f->u.cfunc.realm : NULL;
+    JSValue name, type = JS_UNDEFINED;
+    JSValueConst c;
+    JSAtom atom, atom1;
+    bool is_getter, is_own = false, is_symbol = false;
+    const char *str;
+    int i, n;
+
+    if (!realm)
+        return false;
+    name = js_builtin_name(ctx, f, &is_getter);
+    if (JS_IsString(name) && (str = JS_ToCString(ctx, name)) != NULL) {
+        const size_t len = strlen(str);
+
+        /* [Symbol.x] is the name of the method that the symbol leads to */
+        if (len > 9 && !memcmp(str, "[Symbol.", 8) && str[len - 1] == ']') {
+            JS_FreeValue(ctx, name);
+            name = JS_NewStringLen(ctx, str + 8, len - 9);
+            is_symbol = true;
+        }
+        JS_FreeCString(ctx, str);
+    }
+    if (!JS_IsString(name) || (atom = JS_ValueToAtom(ctx, name)) == JS_ATOM_NULL) {
+        JS_FreeValue(ctx, name);
+        return false;
+    }
+    if (is_symbol && JS_IsObject(realm->global_obj)) {
+        c = js_plain_property(JS_VALUE_GET_OBJ(realm->global_obj), JS_ATOM_Symbol);
+        c = JS_IsObject(c) ? js_plain_property(JS_VALUE_GET_OBJ(c), atom) : JS_UNDEFINED;
+        if (JS_IsSymbol(c)) {
+            JS_FreeAtom(ctx, atom);
+            atom = JS_ValueToAtom(ctx, c);
+        }
+    }
+    for (i = 1, n = ctx->rt->class_count; i < n && JS_IsUndefined(type); i++) {
+        if (!JS_IsObject(realm->class_proto[i]))
+            continue;
+        /* the methods of typed arrays are in the prototype of their prototypes */
+        for (p = JS_VALUE_GET_OBJ(realm->class_proto[i]); p != NULL && p->class_id != JS_CLASS_PROXY; p = is_typed_array(i) ? p->shape->proto : NULL) {
+            if (js_holds_function(p, atom, f)) {
+                type = i == JS_CLASS_ITERATOR ? JS_NewString(ctx, "Iterator") : js_tag_or_constructor(ctx, p);
+                break;
+            }
+        }
+    }
+    for (i = 0; i < (int)countof(spaces) && JS_IsUndefined(type) && JS_IsObject(realm->global_obj); i++) {
+        atom1 = JS_NewAtom(ctx, spaces[i]);
+        c = js_plain_property(JS_VALUE_GET_OBJ(realm->global_obj), atom1);
+        if (JS_IsObject(c) && js_holds_function(JS_VALUE_GET_OBJ(c), atom, f)) {
+            type = JS_AtomToString(ctx, atom1);
+            is_own = true;
+        }
+        JS_FreeAtom(ctx, atom1);
+    }
+    for (i = 1; i < n && JS_IsUndefined(type); i++) {
+        c = JS_IsObject(realm->class_proto[i]) ? js_plain_property(JS_VALUE_GET_OBJ(realm->class_proto[i]), JS_ATOM_constructor) : JS_UNDEFINED;
+        if (JS_IsObject(c) && js_holds_function(JS_VALUE_GET_OBJ(c), atom, f)) {
+            type = get_func_name_value(ctx, c);
+            is_own = true;
+        }
+    }
+    if (JS_IsString(type)) {
+        const char *str = JS_ToCString(ctx, type), *str1 = JS_ToCString(ctx, name);
+
+        if (str && str1) {
+            if (is_getter)
+                dbuf_putstr(d, "get ");
+            dbuf_printf(d, !strcmp(str, "Generator") || !strcmp(str, "AsyncGenerator") ? "[%s]" : !strcmp(str, "TypedArray") && !is_getter ? "%%%s%%" : "%s", str);
+            if (is_symbol)
+                dbuf_printf(d, is_own ? ".@@%s" : ".prototype.@@%s", str1);
+            else
+                dbuf_printf(d, is_own ? ".%s" : ".prototype.%s", str1);
+        }
+        JS_FreeCString(ctx, str);
+        JS_FreeCString(ctx, str1);
+    }
+    JS_FreeAtom(ctx, atom);
+    JS_FreeValue(ctx, name);
+    n = JS_IsString(type);
+    JS_FreeValue(ctx, type);
+    return n;
+}
+
+/* Prints a text of V8's: {a} and {b} are the values as js_put_shown gives them, {T} is the type of `a`, {t} is the type and the value, {n} is the name
+   of the builtin that runs and {m} the one with its class, {o} the same or "Construct". False: there is no such name. */
+static bool js_put_v8(JSContext *ctx, DynBuf *d, const char *fmt, JSValueConst a, JSValueConst b)
+{
+    JSObject *f = js_running_builtin(ctx);
+    JSValue v;
+    bool ok = true, is_getter;
+
+    for (; *fmt != '\0' && ok; fmt++) {
+        if (fmt[0] != '{' || fmt[1] == '\0' || fmt[2] != '}') {
+            dbuf_putc(d, *fmt);
+            continue;
+        }
+        fmt += 2;
+        switch (fmt[-1]) {
+        case 'a':
+            js_put_shown(ctx, d, a);
+            break;
+        case 'A': {
+            /* what Object.prototype.toString says of an object */
+            const size_t from = d->size;
+
+            js_put_shown(ctx, d, a);
+            if (!dbuf_error(d) && d->size - from > 3 && d->buf[from] == '#' && d->buf[from + 1] == '<') {
+                d->size = from;
+                dbuf_putstr(d, "[object Object]");
+            }
+            break;
+        }
+        case 'b':
+            js_put_shown(ctx, d, b);
+            break;
+        case 'T':
+            dbuf_putstr(d, js_type_word(ctx, a));
+            break;
+        case 't':
+            dbuf_putstr(d, js_type_word(ctx, a));
+            if (!JS_IsUndefined(a)) {
+                dbuf_putc(d, ' ');
+                js_put_shown(ctx, d, a);
+            }
+            break;
+        case 'n':
+            v = f ? js_builtin_name(ctx, f, &is_getter) : JS_UNDEFINED;
+            ok = JS_IsString(v);
+            if (ok)
+                js_put_value(ctx, d, v);
+            JS_FreeValue(ctx, v);
+            break;
+        case 'o':
+            if (f && f->is_constructor) {
+                dbuf_putstr(d, "Construct");
+                break;
+            }
+            /* fall through */
+        case 'm':
+            ok = js_put_builtin(ctx, d);
+            break;
+        }
+    }
+    return ok;
+}
+
+/* Throws the error with V8's text, or with `ours` where that cannot be made. */
+static JSValue js_throw_v8(JSContext *ctx, JSErrorEnum kind, const char *ours, const char *fmt, JSValueConst a, JSValueConst b)
+{
+    DynBuf d;
+    bool ok;
+    JSValue ret;
+
+    js_dbuf_init(ctx, &d);
+    ok = js_put_v8(ctx, &d, fmt, a, b);
+    dbuf_putc(&d, 0);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+    if (ok && !dbuf_error(&d))
+        ours = (const char *)d.buf;
+    ret = kind == JS_RANGE_ERROR ? JS_ThrowRangeError(ctx, "%s", ours) : kind == JS_SYNTAX_ERROR ? JS_ThrowSyntaxError(ctx, "%s", ours) :
+        JS_ThrowTypeError(ctx, "%s", ours);
+    dbuf_free(&d);
+    return ret;
+}
+
+/* The same for the property `prop`, which is {b}, of the object {a} */
+static JSValue js_throw_v8_prop(JSContext *ctx, const char *ours, const char *fmt, JSValueConst obj, JSAtom prop)
+{
+    JSValue name = JS_AtomToValue(ctx, prop), ret;
+
+    ret = js_throw_v8(ctx, JS_TYPE_ERROR, ours, fmt, obj, name);
+    JS_FreeValue(ctx, name);
+    return ret;
+}
+
+/* null or undefined where an object is needed */
+static JSValue js_throw_v8_object(JSContext *ctx)
+{
+    static const char *const named[] = { "concat", "find", "findIndex", "findLast", "findLastIndex", "indexOf", "forEach", "filter", "map", "every",
+        "some", "reduce", "reduceRight" };
+    const char *fmt = "Cannot convert undefined or null to object", *str;
+    DynBuf d;
+    size_t i;
+
+    js_dbuf_init(ctx, &d);
+    if (js_put_builtin(ctx, &d) && !dbuf_putc(&d, 0)) {
+        str = (const char *)d.buf;
+        for (i = 0; i < countof(named); i++)
+            if (!strncmp(str, "Array.prototype.", 16) && !strcmp(str + 16, named[i]))
+                fmt = "{m} called on null or undefined";
+    }
+    dbuf_free(&d);
+    return js_throw_v8(ctx, JS_TYPE_ERROR, "Cannot convert undefined or null to object", fmt, JS_UNDEFINED, JS_UNDEFINED);
+}
+
+/* `v` where a builtin needs a function */
+static int js_check_function_v8(JSContext *ctx, JSValueConst v, const char *fmt)
+{
+    if (likely(JS_IsFunction(ctx, v)))
+        return 0;
+    js_throw_v8(ctx, JS_TYPE_ERROR, "not a function", fmt, v, JS_UNDEFINED);
+    return -1;
+}
+
+/* A private method or accessor was called for an object that does not have it: `func` is that of the class. */
+static void js_throw_v8_brand(JSContext *ctx, JSValueConst func)
+{
+    JSObject *home = JS_VALUE_GET_OBJ(func)->u.func.home_object;
+    const bool is_static = JS_IsFunction(ctx, JS_MKPTR(JS_TAG_OBJECT, home));
+    JSValueConst c = is_static ? JS_MKPTR(JS_TAG_OBJECT, home) : js_plain_property(home, JS_ATOM_constructor);
+    JSValue name = JS_IsObject(c) ? get_func_name_value(ctx, c) : JS_UNDEFINED;
+
+    if (JS_IsString(name) && js_string_length(name) == 0) {
+        JS_FreeValue(ctx, name);
+        name = JS_NewString(ctx, "anonymous");
+    }
+    js_throw_v8(ctx, JS_TYPE_ERROR, "invalid brand on object", is_static ? "Receiver must be class {a}" : "Receiver must be an instance of class {a}", name, JS_UNDEFINED);
+    JS_FreeValue(ctx, name);
+}
+
+/* A pattern met undefined or null. The names are found later: js_name_callee. */
+static JSValue js_throw_v8_pattern(JSContext *ctx, JSValueConst v)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+
+    JS_ThrowTypeError(ctx, "Cannot convert undefined or null to object");
+    if (JS_IsObject(ctx->rt->current_exception)) {
+        e->unnamed = JS_VALUE_GET_OBJ(ctx->rt->current_exception);
+        e->unnamed_kind = JS_IsNull(v) ? 6 : 5;
+    }
+    return JS_EXCEPTION;
+}
+
+/* Something that cannot be iterated. For JS code the name is found later: js_name_callee. */
+static JSValue js_throw_v8_iterable(JSContext *ctx, JSValueConst v)
+{
+    char buf[64];
+
+    return JS_ThrowTypeError(ctx, "%s is not iterable (cannot read property Symbol(Symbol.iterator))", js_typed_value(ctx, v, buf, sizeof(buf)));
+}
+
+/* `v` is no Date, or no typed array if `kind` is 'T'. V8 names some of the methods. */
+static void js_throw_v8_receiver(JSContext *ctx, JSValueConst v, int kind)
+{
+    JSObject *f = js_running_builtin(ctx);
+    bool is_getter = false, named;
+    JSValue name = f ? js_builtin_name(ctx, f, &is_getter) : JS_UNDEFINED;
+    const char *str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL, *fmt;
+    char words[64];
+
+    snprintf(words, sizeof(words), " %s ", str ? str : "");
+    if (kind == 'T') {
+        named = strstr(" at join slice sort subarray toReversed toSorted length byteLength byteOffset ", words) != NULL;
+        fmt = !named ? "this is not a typed array." : is_getter ? "Method get TypedArray.prototype.{n} called on incompatible receiver {A}" :
+            "Method %TypedArray%.prototype.{n} called on incompatible receiver {A}";
+    } else {
+        named = str && (!strncmp(str, "set", 3) || !strncmp(str, "to", 2) || !strcmp(str, "getYear"));
+        fmt = named ? "Method Date.prototype.{n} called on incompatible receiver {a}" : "this is not a Date object.";
+    }
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, name);
+    js_throw_v8(ctx, JS_TYPE_ERROR, kind == 'T' ? "not a TypedArray" : "not a Date object", fmt, v, JS_UNDEFINED);
+}
+
+/* A number that is no index: the text depends on who asked for one. */
+static JSValue js_throw_v8_index(JSContext *ctx, JSValueConst val)
+{
+    JSObject *f = js_running_builtin(ctx);
+    const char *fmt = "Invalid value: not (convertible to) a safe integer", *str = NULL;
+    DynBuf d;
+    JSValue ret;
+
+    js_dbuf_init(ctx, &d);
+    if (f && f->is_constructor) {
+        JSValueConst name = js_plain_property(f, JS_ATOM_name);
+
+        str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
+        if (str)
+            fmt = !strcmp(str, "ArrayBuffer") || !strcmp(str, "SharedArrayBuffer") ? "Invalid array buffer length" :
+                !strcmp(str, "DataView") ? "Start offset {a} is outside the bounds of the buffer" : "Invalid typed array length: {a}";
+        JS_FreeCString(ctx, str);
+    } else if (js_put_builtin(ctx, &d) && !dbuf_putc(&d, 0)) {
+        str = (const char *)d.buf;
+        if (!strncmp(str, "DataView.", 9))
+            fmt = "Offset is outside the bounds of the DataView";
+        else if (!strncmp(str, "Atomics.", 8))
+            fmt = "Invalid atomic access index";
+        else if (strstr(str, ".prototype.resize") || strstr(str, ".prototype.grow"))
+            fmt = "{m}: Invalid length parameter";
+    }
+    dbuf_free(&d);
+    ret = js_throw_v8(ctx, JS_RANGE_ERROR, "invalid array index", fmt, val, JS_UNDEFINED);
+    return ret;
+}
+
+static bool js_json_is_digit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+
+/* What is wrong with the _ in a number. NULL: nothing */
+static const char *js_wrong_separator(const char *t, const char *end)
+{
+    const char *p = t;
+
+    if (end - t > 1 && t[0] == '0' && t[1] == '_')
+        return "Numeric separator can not be used after leading 0.";
+    for (; p < end && (js_is_name_byte(*p) || *p == '.'); p++) {
+        if (*p != '_')
+            continue;
+        if (p + 1 < end && p[1] == '_')
+            return "Only one underscore is allowed as numeric separator";
+        if (p + 1 >= end || !js_is_name_byte(p[1]))
+            return "Numeric separators are not allowed at the end of numeric literals";
+    }
+    return NULL;
+}
+
+/* ---- RegExp ---- */
+
+static bool js_string_find_char(const JSString *p, int c)
+{
+    int i;
+
+    for (i = 0; i < p->len; i++)
+        if (string_get(p, i) == c)
+            return true;
+    return false;
+}
+
+static bool js_regexp_flags_are_good(JSValueConst flags)
+{
+    const JSString *p;
+    uint32_t seen = 0;
+    int i;
+
+    if (JS_VALUE_GET_TAG(flags) != JS_TAG_STRING)
+        return true;
+    p = JS_VALUE_GET_STRING(flags);
+    for (i = 0; i < p->len; i++) {
+        const int c = string_get(p, i);
+
+        if (c > 'y' || c < 'a' || !strchr("dgimsuvy", c) || (seen >> (c - 'a') & 1))
+            return false;
+        seen |= 1u << (c - 'a');
+    }
+    return !(seen >> ('u' - 'a') & 1) || !(seen >> ('v' - 'a') & 1);
+}
+
+/* The SyntaxError for a pattern that libregexp refused with `msg` */
+static void js_throw_v8_regexp(JSContext *ctx, JSValueConst pattern, JSValueConst flags, const char *msg)
+{
+    const char *t;
+    size_t len;
+    DynBuf d;
+    JSValue v;
+
+    t = JS_ToCStringLen(ctx, &len, pattern);
+    if (!t)
+        return;
+    js_dbuf_init(ctx, &d);
+    dbuf_putstr(&d, "Invalid regular expression: /");
+    dbuf_put(&d, (const uint8_t *)t, len);
+    dbuf_putc(&d, '/');
+    JS_FreeCString(ctx, t);
+    if (!JS_IsUndefined(flags))
+        js_put_value(ctx, &d, flags);
+    dbuf_printf(&d, ": %s", msg);
+    v = js_dbuf_string(ctx, &d);
+    JS_ThrowSyntaxError(ctx, "%s", msg);
+    if (JS_IsObject(ctx->rt->current_exception) && !JS_IsException(v)) {
+        JSValue err = JS_GetException(ctx);
+
+        JS_DefinePropertyValue(ctx, err, JS_ATOM_message, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+        if (JS_HasException(ctx))
+            js_drop_exception(ctx);
+        ctx->rt->current_exception = err;
+    } else {
+        JS_FreeValue(ctx, v);
+    }
+}
+
+/* ---- JSON ---- */
+
+typedef struct JSJsonScan {
+    const JSString *p;
+    int i; /* where the error is */
+    const char *what; /* NULL: the character or the token there is the error */
+} JSJsonScan;
+
+static int js_json_unit(const JSJsonScan *s)
+{
+    return s->i < s->p->len ? string_get(s->p, s->i) : -1;
+}
+
+static int js_json_skip(JSJsonScan *s)
+{
+    int c;
+
+    while ((c = js_json_unit(s)) == ' ' || c == '\t' || c == '\n' || c == '\r')
+        s->i++;
+    return c;
+}
+
+static bool js_json_error(JSJsonScan *s, const char *what)
+{
+    s->what = what;
+    return false;
+}
+
+/* Behind the opening quote */
+static bool js_json_string(JSJsonScan *s)
+{
+    int c, k;
+
+    for (;;) {
+        c = js_json_unit(s);
+        if (c < 0)
+            return js_json_error(s, "Unterminated string in JSON");
+        if (c < 0x20)
+            return js_json_error(s, "Bad control character in string literal in JSON");
+        s->i++;
+        if (c == '"')
+            return true;
+        if (c != '\\')
+            continue;
+        c = js_json_unit(s);
+        if (c < 0)
+            return js_json_error(s, "Unterminated string in JSON");
+        if (c == 'u') {
+            for (k = 0; k < 4; k++) {
+                s->i++;
+                c = js_json_unit(s);
+                if (c < 0)
+                    return js_json_error(s, "Bad Unicode escape in JSON");
+                if (from_hex(c) < 0)
+                    return js_json_error(s, "Bad Unicode escape in JSON");
+            }
+        } else if (c > 127 || !strchr("\"\\/bfnrt", c)) {
+            return js_json_error(s, "Bad escaped character in JSON");
+        }
+        s->i++;
+    }
+}
+
+static bool js_json_number(JSJsonScan *s)
+{
+    int c = js_json_unit(s);
+
+    if (c == '-') {
+        s->i++;
+        c = js_json_unit(s);
+        if (!js_json_is_digit(c))
+            return js_json_error(s, "No number after minus sign in JSON");
+    }
+    s->i++;
+    if (c == '0') {
+        if (js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Unexpected number in JSON");
+    } else {
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    if (js_json_unit(s) == '.') {
+        s->i++;
+        if (!js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Unterminated fractional number in JSON");
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    c = js_json_unit(s);
+    if (c == 'e' || c == 'E') {
+        s->i++;
+        c = js_json_unit(s);
+        if (c == '+' || c == '-')
+            s->i++;
+        if (!js_json_is_digit(js_json_unit(s)))
+            return js_json_error(s, "Exponent part is missing a number in JSON");
+        while (js_json_is_digit(js_json_unit(s)))
+            s->i++;
+    }
+    return true;
+}
+
+static bool js_json_key(JSJsonScan *s, const char *what)
+{
+    if (js_json_skip(s) != '"')
+        return js_json_error(s, what);
+    s->i++;
+    if (!js_json_string(s))
+        return false;
+    if (js_json_skip(s) != ':')
+        return js_json_error(s, "Expected ':' after property name in JSON");
+    s->i++;
+    return true;
+}
+
+/* The first error in the text. `nest` has a byte for each character: the brackets that are open. True: there is none. */
+static bool js_json_scan(JSJsonScan *s, char *nest)
+{
+    int n = 0, c;
+    const char *word;
+
+    for (;;) {
+        /* a value */
+        s->what = NULL;
+        c = js_json_skip(s);
+        if (c == '"') {
+            s->i++;
+            if (!js_json_string(s))
+                return false;
+        } else if (c == '-' || js_json_is_digit(c)) {
+            if (!js_json_number(s))
+                return false;
+        } else if (c == '{' || c == '[') {
+            s->i++;
+            if (js_json_skip(s) == c + 2) {
+                s->i++;
+            } else {
+                nest[n++] = c;
+                if (c == '{' && !js_json_key(s, "Expected property name or '}' in JSON"))
+                    return false;
+                continue;
+            }
+        } else if (c == 't' || c == 'f' || c == 'n') {
+            for (word = c == 't' ? "true" : c == 'f' ? "false" : "null"; *word; word++, s->i++)
+                if (js_json_unit(s) != *word)
+                    return false;
+        } else {
+            return false;
+        }
+        /* what follows it */
+        for (;;) {
+            c = js_json_skip(s);
+            if (n == 0)
+                return c < 0 || js_json_error(s, "Unexpected non-whitespace character after JSON");
+            if (c == ',') {
+                s->i++;
+                if (nest[n - 1] == '{' && !js_json_key(s, "Expected double-quoted property name in JSON"))
+                    return false;
+                break;
+            }
+            if (c != nest[n - 1] + 2)
+                return js_json_error(s, nest[n - 1] == '{' ? "Expected ',' or '}' after property value in JSON" : "Expected ',' or ']' after array element in JSON");
+            s->i++;
+            n--;
+        }
+    }
+}
+
+/* Gives the SyntaxError that the parser of JSON threw V8's text, if the text of `source` can be scanned for it. */
+static void js_name_json_error(JSContext *ctx, JSValueConst source)
+{
+    static const char *const special[] = { "NaN", "Infinity", "undefined", "[object Object]" };
+    JSValueConst err = ctx->rt->current_exception;
+    JSJsonScan s = { NULL, 0, NULL };
+    JSValue str, part, one, pending;
+    char *nest;
+    DynBuf d;
+    int i, from, to, line = 1, start = 0, len;
+    JSObject *p;
+
+    if (!JS_IsObject(err) || (p = JS_VALUE_GET_OBJ(err))->class_id != JS_CLASS_ERROR || p->shape->proto == NULL ||
+        !JS_IsObject(ctx->native_error_proto[JS_SYNTAX_ERROR]) || p->shape->proto != JS_VALUE_GET_OBJ(ctx->native_error_proto[JS_SYNTAX_ERROR]))
+        return;
+    pending = JS_GetException(ctx);
+    str = JS_ToString(ctx, source); /* a string already */
+    if (JS_VALUE_GET_TAG(str) != JS_TAG_STRING)
+        goto done;
+    s.p = JS_VALUE_GET_STRING(str);
+    len = s.p->len;
+    nest = js_malloc(ctx, len + 1);
+    if (!nest)
+        goto done;
+    if (js_json_scan(&s, nest)) {
+        js_free(ctx, nest);
+        goto done;
+    }
+    js_free(ctx, nest);
+    js_dbuf_init(ctx, &d);
+    if (s.what || js_json_unit(&s) == '"' || js_json_is_digit(js_json_unit(&s)) || js_json_unit(&s) == '-') {
+        for (i = 0; i < s.i; i++) {
+            const int c = string_get(s.p, i);
+
+            if (c == '\n' || c == '\r') {
+                if (c == '\r' && i + 1 < s.i && string_get(s.p, i + 1) == '\n')
+                    i++;
+                line++;
+                start = i + 1;
+            }
+        }
+        dbuf_printf(&d, "%s at position %d (line %d column %d)", s.what ? s.what : js_json_unit(&s) == '"' ? "Unexpected string in JSON" : "Unexpected number in JSON",
+                    s.i, line, s.i - start + 1);
+    } else if (s.i >= len) {
+        dbuf_putstr(&d, "Unexpected end of JSON input");
+    } else {
+        for (i = 0; i < (int)countof(special); i++)
+            if (len == (int)strlen(special[i]) && !s.p->is_wide_char && !memcmp(str8(s.p), special[i], len))
+                break;
+        from = len > 20 && s.i >= 10 ? s.i - 10 : 0;
+        to = len > 20 && s.i < len - 10 ? s.i + 10 : len;
+        part = js_sub_string(ctx, (JSString *)s.p, from, to);
+        if (i == (int)countof(special)) {
+            one = js_sub_string(ctx, (JSString *)s.p, s.i, s.i + 1);
+            dbuf_putstr(&d, "Unexpected token '");
+            js_put_value(ctx, &d, one);
+            dbuf_putstr(&d, "', ");
+            JS_FreeValue(ctx, one);
+        }
+        dbuf_putstr(&d, from > 0 ? "...\"" : "\"");
+        js_put_value(ctx, &d, part);
+        dbuf_putstr(&d, to < len ? "\"... is not valid JSON" : "\" is not valid JSON");
+        JS_FreeValue(ctx, part);
+    }
+    part = js_dbuf_string(ctx, &d);
+    if (!JS_IsException(part))
+        JS_DefinePropertyValue(ctx, pending, JS_ATOM_message, part, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+ done:
+    JS_FreeValue(ctx, str);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+    ctx->rt->current_exception = pending;
+}
+
+/* Prints how `p` leads to `q`: the own property that holds it. False: it is not found, since a getter or toJSON gave it. */
+static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *q)
+{
+    uint32_t i;
+    JSShapeProperty *prs;
+    char buf[ATOM_GET_STR_BUF_SIZE];
+
+    if (p->class_id == JS_CLASS_ARRAY) {
+        uint32_t len;
+
+        if (!js_get_length32(ctx, &len, JS_MKPTR(JS_TAG_OBJECT, p))) {
+            for (i = 0; i < len; i++) {
+                JSValue v = p->fast_array ? JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), i) : JS_UNDEFINED;
+                const bool found = JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == q;
+
+                JS_FreeValue(ctx, v);
+                if (found) {
+                    dbuf_printf(d, "index %u", i);
+                    return true;
+                }
+            }
+        }
+    }
+    if (p->class_id == JS_CLASS_PROXY)
+        return false;
+    for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+        if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
+            continue;
+        if (JS_IsObject(p->prop[i].u.value) && JS_VALUE_GET_OBJ(p->prop[i].u.value) == q) {
+            const char *name = JS_AtomGetStr(ctx, buf, sizeof(buf), prs->atom);
+
+            dbuf_printf(d, __JS_AtomIsTaggedInt(prs->atom) ? "index %s" : "property '%s'", name);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void js_put_maker(JSContext *ctx, DynBuf *d, JSObject *p)
+{
+    JSValue name = JS_GetConstructorName(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+
+    dbuf_putstr(d, "object with constructor '");
+    if (JS_IsString(name) && js_string_length(name) != 0)
+        js_put_value(ctx, d, name);
+    else
+        dbuf_putstr(d, "Object");
+    dbuf_putc(d, '\'');
+    JS_FreeValue(ctx, name);
+}
+
+/* JSON.stringify met `p` again, which is on the stack of the objects that are open. */
+static void js_throw_v8_circular(JSContext *ctx, JSObject **stack, int len, JSObject *p)
+{
+    DynBuf d;
+    int from, i;
+
+    for (from = 0; from < len && stack[from] != p; from++)
+        ;
+    js_dbuf_init(ctx, &d);
+    dbuf_putstr(&d, "Converting circular structure to JSON\n    --> starting at ");
+    js_put_maker(ctx, &d, p);
+    for (i = from + 1; i < len; i++) {
+        if (i - from > 2 && i < len - 1) {
+            if (i - from == 3)
+                dbuf_putstr(&d, "\n    |     ...");
+            continue;
+        }
+        dbuf_putstr(&d, "\n    |     ");
+        if (!js_put_link(ctx, &d, stack[i - 1], stack[i]))
+            dbuf_putstr(&d, "property 'toJSON'");
+        dbuf_putstr(&d, " -> ");
+        js_put_maker(ctx, &d, stack[i]);
+    }
+    dbuf_putstr(&d, "\n    --- ");
+    if (!js_put_link(ctx, &d, stack[len - 1], p))
+        dbuf_putstr(&d, "property 'toJSON'");
+    dbuf_putstr(&d, " closes the circle");
+    dbuf_putc(&d, 0);
+    if (JS_HasException(ctx))
+        js_drop_exception(ctx);
+    JS_ThrowTypeError(ctx, "%s", dbuf_error(&d) ? "Converting circular structure to JSON" : (const char *)d.buf);
+    dbuf_free(&d);
+}
 
 /* The text that V8 has in the place of this one; *unexpected: the parser names the token. */
 static const char *js_v8_text(const char *fmt, bool *unexpected)
@@ -1627,42 +2890,3 @@ static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueCons
     return JS_EXCEPTION;
 }
 
-/* As JS_ThrowError, with a text of any length */
-static void js_throw_text(JSContext *ctx, JSErrorEnum error_num, const char *text)
-{
-    const JSStackFrame *sf = ctx->rt->current_stack_frame;
-    JSValue obj = JS_MakeError2(ctx, error_num, !sf || JS_GetFunctionBytecode(sf->cur_func) == NULL, text);
-
-    if (!JS_IsException(obj))
-        JS_Throw(ctx, obj);
-}
-
-/* The pattern is not valid: the text shows it, however long it is. */
-static JSValue js_regexp_error(JSContext *ctx, JSValueConst pattern, int re_flags, const char *reason)
-{
-    static const struct { char name; int flag; } flags[] = { { 'd', LRE_FLAG_INDICES }, { 'g', LRE_FLAG_GLOBAL }, { 'i', LRE_FLAG_IGNORECASE },
-        { 'm', LRE_FLAG_MULTILINE }, { 's', LRE_FLAG_DOTALL }, { 'u', LRE_FLAG_UNICODE }, { 'v', LRE_FLAG_UNICODE_SETS }, { 'y', LRE_FLAG_STICKY } };
-    const char *str = JS_ToCString(ctx, pattern);
-    DynBuf d;
-    size_t i;
-
-    if (!str)
-        return JS_EXCEPTION;
-    js_dbuf_init(ctx, &d);
-    dbuf_printf(&d, "Invalid regular expression: /");
-    dbuf_putstr(&d, str);
-    dbuf_putc(&d, '/');
-    for (i = 0; i < countof(flags); i++)
-        if (re_flags & flags[i].flag)
-            dbuf_putc(&d, flags[i].name);
-    dbuf_putstr(&d, ": ");
-    dbuf_putstr(&d, reason);
-    dbuf_putc(&d, '\0');
-    JS_FreeCString(ctx, str);
-    if (dbuf_error(&d))
-        JS_ThrowOutOfMemory(ctx);
-    else
-        js_throw_text(ctx, JS_SYNTAX_ERROR, (const char *)d.buf);
-    dbuf_free(&d);
-    return JS_EXCEPTION;
-}

@@ -616,6 +616,31 @@ function ok(label, cond, detail) {
      dialect === 'en-US' ? standard === 'en-US' : standard !== dialect,
      dialect + ' / ' + standard);
 
+  /* An era or the name of a time zone is no choice of fields: the default ones
+     stay. A date or a time that was asked for is always there. */
+  (function () {
+    var date = new Date(Date.UTC(2024, 2, 5, 14, 7, 9));
+    function has(text, year, minute, what) {
+      ok(what, /24/.test(text) === year && /07/.test(text) === minute, text);
+    }
+    [{ timeZoneName: 'short' }, { timeZoneName: 'long' }, { era: 'short' },
+     { era: 'long', timeZoneName: 'short' }].forEach(function (o) {
+      var name = JSON.stringify(o);
+      o.timeZone = 'UTC';
+      has(date.toLocaleString('en-US', o), true, true, 'toLocaleString ' + name);
+      has(date.toLocaleDateString('en-US', o), true, false, 'toLocaleDateString ' + name);
+      has(date.toLocaleTimeString('en-US', o), false, true, 'toLocaleTimeString ' + name);
+      has(new Intl.DateTimeFormat('en-US', o).format(date), true, false, 'DateTimeFormat ' + name);
+    });
+    has(date.toLocaleDateString('en-US', { timeZone: 'UTC', hour: 'numeric' }), true, false, 'a date with an hour');
+    has(date.toLocaleTimeString('en-US', { timeZone: 'UTC', weekday: 'long' }), false, true, 'a time with a weekday');
+    has(date.toLocaleString('en-US', Object.create({ timeZone: 'UTC', minute: '2-digit', second: '2-digit' })), false, true, 'inherited options');
+    var refused = 0;
+    try { date.toLocaleDateString('en-US', { timeStyle: 'short' }); } catch (e) { refused += e instanceof TypeError; }
+    try { date.toLocaleTimeString('en-US', { dateStyle: 'short' }); } catch (e) { refused += e instanceof TypeError; }
+    ok('the style of a time for a date, and of a date for a time', refused === 2, refused);
+  })();
+
   /* Bidi marks inside a locale's sign or currency symbol are literal parts of
      their own, as ICU and V8 report them. */
   [['ar-EG', { style: 'currency', currency: 'USD' }], ['fa-IR', { style: 'currency', currency: 'USD' }],

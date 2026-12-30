@@ -245,6 +245,10 @@ add_link_options(
     -fno-sanitize-recover=all
     -fno-omit-frame-pointer
 )
+if(QJS_JIT AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    # before a call through a pointer, this check reads 8 bytes in front of the function: code that the JIT made has nothing there, not even memory
+    add_compile_options(-fno-sanitize=function)
+endif()
 endif()
 
 if(QJS_ENABLE_GC_STRESS)
@@ -549,7 +553,7 @@ if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT QJS_BUILD_LIBC)
 endif()
 
 if(QJS_EMBED)
-    foreach(name embed-host embed-mem)
+    foreach(name embed-host embed-mem embed-texts)
         add_executable(${name}-test tests/${name}.c)
         target_compile_definitions(${name}-test PRIVATE ${qjs_defines})
         target_link_libraries(${name}-test PRIVATE qjs Threads::Threads)

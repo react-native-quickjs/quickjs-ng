@@ -1,7 +1,7 @@
 # The JIT of the register VM. Off unless asked for: without QJS_JIT nothing of it is compiled.
 #
 # To be included by CMakeLists.txt after add_library(qjs ...). Turns on QJS_REGVM, QJS_NAN_BOXING64 and QJS_AOT, which it needs, and
-# needs Clang with `musttail` and `preserve_none`.
+# needs Clang with `musttail` and `preserve_none`. On Windows: x86-64, and Clang for its own command line, not clang-cl.
 xoption(QJS_JIT "Compile hot functions at run time (register VM, x86-64 and arm64)" OFF)
 xoption(QJS_JIT_DEBUG "Verifiers, dumps and forced exits for the JIT" OFF)
 xoption(QJS_JIT_BASELINE "Baseline code made from the interpreter's handlers" ON)
@@ -12,7 +12,7 @@ xoption(QJS_WASM "WebAssembly (needs QJS_JIT)" OFF)
 xoption(QJS_WASM_SIMD "128-bit vectors in WebAssembly modules" ON)
 xoption(QJS_WASM_GC "Structs, arrays and casts in WebAssembly modules" OFF)
 # On iOS addresses are few.
-if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android|Darwin")
+if(CMAKE_SYSTEM_NAME MATCHES "Linux|Android|Darwin|Windows")
     set(wasm_guard ON)
 else()
     set(wasm_guard OFF)
@@ -36,6 +36,9 @@ if(QJS_JIT)
         # this check reads a mark in front of what is called, and code made at run time has none
         target_compile_options(qjs PRIVATE -fno-sanitize=function)
     endif()
+    if(MSVC OR (WIN32 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64"))
+        message(FATAL_ERROR "QJS_JIT: on Windows only for x86-64, and with clang, not clang-cl")
+    endif()
 
     # what running compiled code takes
     target_sources(qjs PRIVATE
@@ -56,6 +59,10 @@ if(QJS_JIT)
         quickjs-jit-arm64.c
         quickjs-jit-core.c
     )
+    endif()
+    if(WIN32)
+        # the system may write below the stack pointer, and Clang keeps values there in functions with a calling convention of other systems
+        target_compile_options(qjs PRIVATE -mno-red-zone)
     endif()
     # public: quickjs.h declares the JIT's functions only then
     target_compile_definitions(qjs PUBLIC QJS_JIT=1 QJS_REGVM=1 QJS_NAN_BOXING64=1 QJS_AOT=1)
@@ -156,6 +163,8 @@ if(QJS_JIT)
             set(wasm_format elf)
             if(APPLE)
                 set(wasm_format macho)
+            elseif(WIN32)
+                set(wasm_format coff)
             endif()
             add_custom_command(OUTPUT ${wasm_unit}
                 COMMAND qjswasmc-${wasm_cpu} --format ${wasm_format} $<$<BOOL:${QJS_WASM_GUARD}>:--guard> -o ${wasm_unit} ${QJS_WASM_MODULES}
@@ -168,6 +177,8 @@ if(QJS_JIT)
             # the engine names the unit's symbol weakly, which does not take a member out of an archive
             if(APPLE)
                 target_link_options(qjs INTERFACE "LINKER:-u,_qjs_wasm_unit")
+            elseif(WIN32 AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+                target_link_options(qjs INTERFACE "LINKER:/include:qjs_wasm_unit")
             else()
                 target_link_options(qjs INTERFACE "LINKER:-u,qjs_wasm_unit")
             endif()
@@ -184,9 +195,19 @@ if(QJS_JIT)
         add_library(qjs_tpl OBJECT quickjs.c)
         target_compile_definitions(qjs_tpl PRIVATE ${tpl_defs} QJS_JIT_TPL=1)
         target_include_directories(qjs_tpl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        # the tool reads ELF, which Clang can write for Windows as well
+        set(tpl_target -fpie)
+        if(WIN32 AND CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+            # the driver refuses -fpie for this system, the compiler does not
+            set(tpl_target --target=x86_64-pc-windows-msvc-elf
+                -mno-red-zone
+                "SHELL:-Xclang -mrelocation-model -Xclang pic -Xclang -pic-level -Xclang 2 -Xclang -pic-is-pie")
+        elseif(WIN32)
+            set(tpl_target -fpie -mno-red-zone --target=x86_64-w64-windows-gnu-elf)
+        endif()
         # the last -O wins; no option that adds checks or marks to a function's start or end may be on
-        target_compile_options(qjs_tpl PRIVATE -O2 -fpie -mcmodel=small -fomit-frame-pointer -ffunction-sections -fdata-sections
-            -fno-jump-tables -fno-stack-protector -fcf-protection=none -fno-lto -fno-sanitize=all -g0)
+        target_compile_options(qjs_tpl PRIVATE -O2 -mcmodel=small -fomit-frame-pointer -ffunction-sections -fdata-sections
+            ${tpl_target} -fno-jump-tables -fno-stack-protector -fcf-protection=none -fno-lto -fno-sanitize=all -g0)
         add_custom_command(OUTPUT ${tpl_dir}/quickjs-jit-tpl.h
             COMMAND qjs_tplgen $<TARGET_OBJECTS:qjs_tpl> > ${tpl_dir}/quickjs-jit-tpl.h
             DEPENDS qjs_tplgen qjs_tpl $<TARGET_OBJECTS:qjs_tpl>

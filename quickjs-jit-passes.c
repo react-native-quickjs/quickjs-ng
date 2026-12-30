@@ -4703,7 +4703,7 @@ again:
         g->lay = in->lay;
         if (jj_build(g, in))
             break;
-        if (in->cancelled)
+        if (jit_cancelled(in))
             break;
         if (in->widen->again)
             continue;
@@ -4765,7 +4765,7 @@ again:
     }
     if (!jj_lower(g, &al, out)) {
         if (out->why == NULL)
-            out->why = "code size or memory";
+            out->why = a->oom ? "memory" : "code size";
         return 0;
     }
     out->uses_put_epoch = g->put_epoch_used != 0;

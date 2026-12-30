@@ -51,6 +51,8 @@ build() { # CONFIGURATION
         jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON -DQJS_ENV_VARS=ON;;
         # assertions, the verifier, forced exits and all of WebAssembly
         jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
+        # as on Windows, C functions are called through the routine that changes the calling convention
+        jit-host) flags="$regvm -DQJS_JIT_TEST_HOST=1"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
         # with the interface for hosts such as a browser or a server (quickjs-embed.h)
         embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
@@ -83,9 +85,10 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks ahead embed embed-asan collector collector-asan android android-32 modules modules-asan modules-android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead embed embed-asan collector collector-asan android android-32 modules modules-asan modules-android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
         Darwin-*) set -- stack register jit jit-checks collector ios modules;;
+        MINGW*-x86_64|MSYS*-x86_64) set -- stack register jit jit-checks;;
         *) set -- stack register;;
     esac
 fi
@@ -117,10 +120,14 @@ for name in "$@"; do
                 run "memory, calls and WebAssembly of hosts, $gc" env $gc "$b/embed-mem-test$exe"
                 run "JIT, in every mode, $gc" env $gc ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
             done;;
+        jit-host)
+            run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
+            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
         embed*)
             basic -x tests/embed-excluded.txt
             run "interface for hosts" "$b/embed-host-test$exe"
             run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe"
+            run "texts of errors" "$b/embed-texts-test$exe"
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         *) basic;;
     esac

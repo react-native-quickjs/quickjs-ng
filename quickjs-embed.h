@@ -277,9 +277,14 @@ typedef struct QJSFastOptions {
    is the address of the value, as a handle is; the first argument is one, the
    receiver, and the entry does not write there. Of the QJSHostState, `ctx` and
    `ctx_slot` are as for the callback; `native_frame` does not know of the call,
-   and the entry leaves `top` as it found it. Compiled code does not use an entry
-   with more arguments than there are registers for, with int64_as_bigint and
-   64-bit integers, or with a pointer, value or string as the result. */
+   and the entry leaves `top` as it found it. Any number of arguments up to 34 is
+   good, with the receiver and the options. A pointer as the result becomes a new
+   object of JS_NewHostData without a prototype, or null when it is NULL; `null` as
+   an argument goes to the callback. With int64_as_bigint the 64-bit integers are
+   BigInts, both ways; one that does not fit goes to the callback, too. Code
+   compiled ahead of time uses the entry that the function has when it runs, if
+   that has the types of the one it was compiled for. Compiled code does not use an
+   entry with a value or string as the result. */
 
 typedef struct QJSFastFn {
     const void *address;
@@ -658,6 +663,13 @@ JS_EXTERN void JS_EndTermination(JSRuntime *rt);
 /* The runtime may now be used from the calling thread only. */
 JS_EXTERN void JS_SetOwnerThread(JSRuntime *rt);
 
+/* Atomics.waitAsync, in quickjs.h since it needs no part of this interface:
+   JS_SetAsyncWaitWake: what any thread calls when it notified a promise of the
+   runtime; JS_SettleAsyncWaits: settles what is due, on the runtime's thread, also
+   while a termination is raised; JS_NextAsyncWait: when the next timeout is. A
+   promise keeps its context and its buffer until it is settled. JS_FreeRuntime
+   drops those that still wait. */
+
 /* ---- Weak cells ------------------------------------------------------------ */
 
 /* Starts with the value, so that it can take the place of a slot. */
@@ -816,8 +828,8 @@ JS_EXTERN int JS_DetachGlobalObject(JSContext *ctx);
 /* A WebAssembly.Memory over a shared store. maximum_pages -1: none. The arguments
    may come from hostile serialized data, and compiled code may rely on guard
    pages. So this throws a TypeError unless a shared WebAssembly.Memory made the
-   store, and the maximum and memory64 are the ones it was made with. The engine
-   has no shared memories yet, so it always throws. */
+   store, and the maximum and memory64 are the ones it was made with. The size is
+   that of the memory now, also when the store is of an earlier, smaller one. */
 JS_EXTERN JSValue JS_NewWasmMemoryObject(JSContext *ctx, QJSStore *s,
                                          int64_t maximum_pages, bool memory64);
 /* For a WebAssembly.Memory; false for anything else. Not a safepoint. */

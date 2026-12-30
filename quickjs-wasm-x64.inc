@@ -76,6 +76,88 @@ void ja_wim(JAsm *A, int op, int w, int d, int base, int idx, int32_t off)
         memxo(A, d, base, idx, A->scale, off);
 }
 
+static void op0f(JAsm *A, int prefix, int w, int op, int reg, int rmreg, int byte);
+
+void ja_wkeep(JAsm *A, int r, int back)
+{
+    rex(A, 0, 0, 0, r, 0);
+    b1(A, (back ? 0x58 : 0x50) | (r & 7));
+}
+
+/* [lock] [66] [rex] [0f] op /r with the memory at S0; `op` is that for bytes */
+static void atomic_op(JAsm *A, int lock, int f0, int op, int log, int r)
+{
+    if (lock)
+        b1(A, 0xf0);
+    if (log == 1)
+        b1(A, 0x66);
+    rex(A, log == 3, r, 0, JR_S0, log == 0 && r >= 4);
+    if (f0)
+        b1(A, 0x0f);
+    b1(A, op | (log != 0));
+    mem(A, r, JR_S0, 0);
+}
+
+void ja_wat(JAsm *A, int op, int log, int d, int v, int v2)
+{
+    static const uint8_t kinds[] = { JWM_8U, JWM_16U, JWM_32, JWM_64 };
+    uint32_t again;
+
+    switch (op) {
+    case JWAT_FENCE:
+        b1(A, 0x0f);
+        b1(A, 0xae);
+        b1(A, 0xf0);
+        return;
+    case JWAT_LOAD:
+        A->scale = 0;
+        ja_wmem(A, 0, kinds[log], d, JR_S0, -1, 0);
+        return;
+    case JWAT_STORE: case JWAT_XCHG:
+        ja_mov(A, JR_S1, v);
+        atomic_op(A, 0, 0, 0x86, log, JR_S1);
+        if (op == JWAT_STORE)
+            return;
+        break;
+    case JWAT_ADD: case JWAT_SUB:
+        ja_mov(A, JR_S1, v);
+        if (op == JWAT_SUB) {
+            rex(A, 1, 0, 0, JR_S1, 0);
+            b1(A, 0xf7);
+            modrm(A, 3, 3, JR_S1);
+        }
+        atomic_op(A, 1, 1, 0xc0, log, JR_S1);
+        break;
+    case JWAT_CMPXCHG:
+        ja_mov(A, JR_S1, v2);
+        atomic_op(A, 1, 1, 0xb0, log, JR_S1);
+        ja_mov(A, JR_S1, 0);
+        break;
+    default:
+        ja_mov(A, JR_S1, v);
+        ja_wkeep(A, 0, 0);
+        ja_wkeep(A, 1, 0);
+        A->scale = 0;
+        ja_wmem(A, 0, kinds[log], 0, JR_S0, -1, 0);
+        again = ja_label(A);
+        ja_bind(A, again);
+        ja_mov(A, 1, 0);
+        ja_op(A, op == JWAT_AND ? JA_AND : op == JWAT_OR ? JA_OR : JA_XOR, 1, 1, 1, JR_S1);
+        atomic_op(A, 1, 1, 0xb0, log, 1);
+        ja_jcc(A, JCC_NE, again);
+        ja_mov(A, JR_S1, 0);
+        ja_wkeep(A, 1, 1);
+        ja_wkeep(A, 0, 1);
+        break;
+    }
+    if (log == 3)
+        ja_mov(A, d, JR_S1);
+    else if (log == 2)
+        ja_mov32(A, d, JR_S1);
+    else
+        op0f(A, 0, 0, log == 0 ? 0xb6 : 0xb7, d, JR_S1, log == 0);
+}
+
 static void op0f(JAsm *A, int prefix, int w, int op, int reg, int rmreg, int byte)
 {
     if (prefix)

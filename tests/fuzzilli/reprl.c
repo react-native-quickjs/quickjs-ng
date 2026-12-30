@@ -12,6 +12,9 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "quickjs.h"
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
 
 enum { CTRL_IN = 100, CTRL_OUT = 101, DATA_IN = 102, DATA_OUT = 103 };
 
@@ -213,7 +216,19 @@ static int run(const char *src, size_t n)
     g = JS_GetGlobalObject(ctx);
     JS_SetPropertyFunctionList(ctx, g, funcs, sizeof(funcs) / sizeof(funcs[0]));
     JS_FreeValue(ctx, g);
+#if QJS_EMBED
+    /* a script of the host: only then do errors read its text for the names in their messages */
+    QJSSource source = { .text = src, .len = n, .name = JS_UNDEFINED, .source_map_url = JS_UNDEFINED, .host_data = JS_UNDEFINED };
+    v = JS_CompileScript(ctx, &source, NULL, 0);
+    if (!JS_IsException(v)) {
+        JSValue script = v;
+
+        v = JS_RunScript(ctx, script);
+        JS_FreeValue(ctx, script);
+    }
+#else
     v = JS_Eval(ctx, src, n, "program", JS_EVAL_TYPE_GLOBAL);
+#endif
     if (JS_IsException(v)) {
         report(ctx);
         failed = 1;

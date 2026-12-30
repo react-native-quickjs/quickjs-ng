@@ -834,13 +834,13 @@ static uint32_t native_call(JB *jb, uint32_t nat, uint32_t callee, uint32_t this
 }
 
 #if QJS_EMBED
-/* Are the values known to have the types of the entry? `a` then gets them the way it wants them. */
+/* Are the values known to have the types of the entry, and is that one known, and nothing made of its result? `a` then gets them the way it wants them. */
 static int fast_sure(JB *jb, const JJFast *f, uint32_t thisv, const uint32_t *args, uint32_t *a)
 {
     uint32_t t = jj_at(jb->g, thisv)->type;
     int k;
 
-    if (f->receiver != NULL || t == 0 || ((t & ~(uint32_t)JT_NULLISH) && t != JT_OBJ))
+    if (f->receiver != NULL || jb->g->in->link || JJ_FAST_BOXED(f) || t == 0 || ((t & ~(uint32_t)JT_NULLISH) && t != JT_OBJ))
         return 0;
     for (k = 0; k < f->nvalues; k++) {
         const JNode *x = jj_at(jb->g, args[k]);
@@ -849,7 +849,7 @@ static int fast_sure(JB *jb, const JJFast *f, uint32_t thisv, const uint32_t *ar
         switch (f->args[1 + k]) {
         case JFT_VALUE: break;
         case JFT_I32: case JFT_I64:
-            if (x->rep == R_F64 || t != JT_INT)
+            if (x->rep == R_F64 || t != JT_INT || (f->bigint && f->args[1 + k] == JFT_I64))
                 return 0;
             break;
         case JFT_F32: case JFT_F64:
@@ -878,7 +878,7 @@ static uint32_t fast_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t t
     uint32_t a[JJ_MAX_CALL_ARGS + 2];
     int i, k;
 
-    for (i = t->fast; i < t->fast + t->nfast && !jb->g->in->link; i++) {
+    for (i = t->fast; i < t->fast + t->nfast; i++) {
         if (jb->g->in->fasts[i].nvalues != argc)
             continue;
         a[0] = callee;

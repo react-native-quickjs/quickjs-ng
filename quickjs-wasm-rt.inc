@@ -12,10 +12,15 @@
  * A function without machine code is interpreted (quickjs-wasm-interp.inc). It is called like any other: its code is a stub that hands the
  * arguments to the interpreter, which obeys the same rules as compiled code.
  */
+#if defined(_WIN32)
+#include "quickjs-jit-win.h"
+#else
 #include <pthread.h>
 #include <strings.h>
 #include <signal.h>
-#ifdef __APPLE__
+#endif
+#if defined(_WIN32)
+#elif defined(__APPLE__)
 #include <sys/ucontext.h> /* <ucontext.h> wants _XOPEN_SOURCE there, which hides other things */
 #else
 #include <ucontext.h>
@@ -120,6 +125,20 @@ static int js_embed_wasm_codegen(JSContext *ctx);
 static void js_wasm_module_gone(JWModule *m);
 #endif
 
+/* The bytes of a shared memory, which JWMemorys of several runtimes have. They never move, and their number only grows. Whoever makes it grow writes
+   the new size into every instance of every thread: code finds it where that of any memory is, and one that reads the old size a last time sees
+   fewer bytes than there are, as it would have a moment before. */
+typedef struct JWShared {
+    uint32_t refs;                  /* under jw_shared_lock, as is the list of all */
+    struct JWShared *next;
+    js_mutex_t lock;                /* for the size and the users */
+    uint8_t *base;
+    size_t reserved, size /* atomic */;
+    uint32_t max;                   /* pages */
+    uint8_t wide;
+    struct list_head users;         /* JWMemUser.threads */
+} JWShared;
+
 typedef struct JWMemory {
     uint32_t refs;                  /* the object, the ArrayBuffer over it, the instances */
     uint8_t *base;
@@ -131,6 +150,7 @@ typedef struct JWMemory {
 #if JS_ENABLE_DEBUGGER
     JSObject *object;               /* that has made the buffer, until its finalizer: a debugger shows it with the buffer */
 #endif
+    JWShared *sh;                   /* who has the addresses and the size of a shared one, or NULL */
 #if QJS_EMBED
     QJSStore *map, *view;           /* NULL until the host asks for the buffer's store: who has the addresses then, and that store */
 #endif
@@ -164,7 +184,7 @@ typedef struct JWExn { JWTag *tag; uint64_t v[]; } JWExn;
 static inline JSValue *jw_exn_holds(JWExn *x) { return (JSValue *)(void *)&x->v[x->tag->words]; }
 
 typedef struct JWTabUser { struct list_head link; JWTable *t; JWTabRef *ref; } JWTabUser;
-typedef struct JWMemUser { struct list_head link; JWMemory *m; JWInstance *in; JWMemRef *ref; } JWMemUser;
+typedef struct JWMemUser { struct list_head link, threads /* in JWShared.users */; JWMemory *m; JWInstance *in; JWMemRef *ref; } JWMemUser;
 
 /* What an instance needs outside of compiled code. */
 typedef struct JWOwner {
@@ -293,10 +313,10 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
 
 /* ---- between C and compiled code ---- */
 
-static __attribute__((used, noinline, noreturn)) void jw_trap_at(JWInstance *in, uint32_t kind, const void *at, void **fp, const void *ret);
+static __attribute__((used, noinline, noreturn)) void JJ_CC jw_trap_at(JWInstance *in, uint32_t kind, const void *at, void **fp, const void *ret);
 /* In a function that compiled code has called. */
 #define jw_trap(in, kind) jw_trap_at(in, kind, __builtin_return_address(0), ((void **)__builtin_frame_address(0))[0], NULL)
-static __attribute__((used, noinline)) void jw_poll(JWInstance *in);
+static __attribute__((used, noinline)) void JJ_CC jw_poll(JWInstance *in);
 #if JS_ENABLE_DEBUGGER
 static __attribute__((noinline)) void jw_prof_over(JSContext *ctx, JWFunc *f);
 #endif
@@ -316,14 +336,14 @@ static int jw_test_mode(void)
 #endif
     return 0;
 }
-static __attribute__((used, noinline)) uint64_t jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
-static __attribute__((used, noinline)) const void *jw_lazy(JWFunc *f);
-static __attribute__((used, noinline)) uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk);
+static __attribute__((used, noinline)) uint64_t JJ_CC jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
+static __attribute__((used, noinline)) const void *JJ_CC jw_lazy(JWFunc *f);
+static __attribute__((used, noinline)) uint64_t JJ_CC jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk);
 
 #if JJ_X64
 /* Call `f` with the registers in `r` and `n` words on the stack. The stack pointer is left in `*psp`; js_wasm_unwind goes back to it. 1, and the
    registers with the result in `r`; 0: the call ended with an exception. */
-static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
+static __attribute__((naked, noinline)) int JJ_CC js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
 {
     __asm__ volatile(
         "pushq %rbp\n\tmovq %rsp, %rbp\n\tpushq %rbx\n\tpushq %r12\n\tpushq %r13\n\tpushq %r14\n\tpushq %r15\n\tpushq %rsi\n\t"
@@ -337,7 +357,7 @@ static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, 
         "leaq -48(%rbp), %rsp\n\tmovq (%rsp), %rcx\n\tmovq %rax, (%rcx)\n\tmovups %xmm0, 64(%rcx)\n\tmovl $1, %eax\n\t"
         "popq %rcx\n\tpopq %r15\n\tpopq %r14\n\tpopq %r13\n\tpopq %r12\n\tpopq %rbx\n\tpopq %rbp\n\tretq");
 }
-static __attribute__((naked, noinline, noreturn)) void js_wasm_unwind(void *sp)
+static __attribute__((naked, noinline, noreturn)) void JJ_CC js_wasm_unwind(void *sp)
 {
     __asm__ volatile(
         "movq %rdi, %rsp\n\txorl %eax, %eax\n\t"
@@ -406,16 +426,16 @@ static __attribute__((naked, noinline)) void js_wasm_lazy(void)
         "movq 48(%%rsp), %%r10\n\tleave\n\tjmpq *%%r11" :: "i"(jw_lazy));
 }
 /* Go on where an exception is caught: in the frame `fp`, which is all that code needs to know. */
-static __attribute__((naked, noinline, noreturn)) void js_wasm_land(void *fp, const void *pc)
+static __attribute__((naked, noinline, noreturn)) void JJ_CC js_wasm_land(void *fp, const void *pc)
 {
     __asm__ volatile("movq %rdi, %rbp\n\tjmpq *%rsi");
 }
 #else
-static __attribute__((naked, noinline, noreturn)) void js_wasm_land(void *fp, const void *pc)
+static __attribute__((naked, noinline, noreturn)) void JJ_CC js_wasm_land(void *fp, const void *pc)
 {
     __asm__ volatile("mov x29, x0\n\tbr x1");
 }
-static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
+static __attribute__((naked, noinline)) int JJ_CC js_wasm_enter(JWFunc *f, JWRegs *r, const uint64_t *stk, uint64_t n, void **psp)
 {
     __asm__ volatile(
         "stp x29, x30, [sp, #-176]!\n\tmov x29, sp\n\tstp x19, x20, [sp, #16]\n\tstp x21, x22, [sp, #32]\n\tstp x23, x24, [sp, #48]\n\t"
@@ -431,7 +451,7 @@ static __attribute__((naked, noinline)) int js_wasm_enter(JWFunc *f, JWRegs *r, 
         "ldp d8, d9, [sp, #96]\n\tldp d10, d11, [sp, #112]\n\tldp d12, d13, [sp, #128]\n\tldp d14, d15, [sp, #144]\n\t"
         "ldp x29, x30, [sp], #176\n\tret");
 }
-static __attribute__((naked, noinline, noreturn)) void js_wasm_unwind(void *sp)
+static __attribute__((naked, noinline, noreturn)) void JJ_CC js_wasm_unwind(void *sp)
 {
     __asm__ volatile(
         "mov sp, x0\n\tmov w0, #0\n\t"
@@ -578,6 +598,9 @@ static __attribute__((noreturn)) void jw_trap_now(JWInstance *in, uint32_t kind)
         [JWTR_DATA_SEG] = "data segment out of bounds",
         [JWTR_ELEM_SEG] = "element segment out of bounds",
         [JWTR_RETHROW] = "rethrowing null value",
+        [JWTR_UNALIGNED] = "unaligned atomic: the address is no multiple of the operation's size",
+        [JWTR_UNSHARED] = "expected shared memory: nobody could end an atomic wait here",
+        [JWTR_WAIT] = "Atomics.wait cannot be called in this context",
     };
     JSContext *ctx = in->own->ctx;
 
@@ -624,10 +647,12 @@ typedef struct JWSpan { uintptr_t lo, hi; struct JWSpan *next; } JWSpan;
 static JWSpan *jw_spans;            /* where such code is. Entries are used again but never given back, as the handler reads them at any time */
 /* Who else handles these signals, the last one that came first. A list never changes: another one takes its place, as the handler reads it at any
    time. Nothing here belongs to a thread, because the first use of such a variable can call malloc on Android. */
+#if !defined(_WIN32)
 typedef struct JWOld { struct sigaction a; struct JWOld *next; } JWOld;
 static JWOld *jw_old[2];
 static struct { void *context, *frame; JWOld *next; } jw_asked[16];     /* signals that others are looking at */
 static uint32_t jw_nasked;
+#endif
 static int jw_guarded;
 
 static void jw_span_add(uintptr_t lo, uintptr_t hi)
@@ -677,7 +702,8 @@ static int jw_in_span(uintptr_t pc)
     return 0;
 }
 
-#if defined(__APPLE__) && JJ_X64
+#if defined(_WIN32)
+#elif defined(__APPLE__) && JJ_X64
 #define JW_UC_PC(u)     ((u)->uc_mcontext->__ss.__rip)
 #define JW_UC_CTX(u)    ((u)->uc_mcontext->__ss.__r15)
 #define JW_UC_KIND(u)   ((u)->uc_mcontext->__ss.__r11)
@@ -701,6 +727,35 @@ static int jw_in_span(uintptr_t pc)
 #define JW_UC_X9(u)     ((u)->uc_mcontext.regs[9])
 #endif
 
+#if QJS_EMBED
+static int jw_keep_handlers;        /* the program has handlers of its own, which call JS_HandleWasmSignal */
+#endif
+
+#if defined(_WIN32)
+/* The same with the system's exceptions. Its handlers form a list, and one that does not know an exception leaves it to the next: nobody has to be
+   remembered. */
+static int jw_fault_ours(const EXCEPTION_RECORD *e, CONTEXT *u)
+{
+    const JWInstance *in;
+
+    if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->NumberParameters < 2 || !jw_in_span((uintptr_t)u->Rip))
+        return 0;
+    in = (const JWInstance *)(uintptr_t)u->R15;
+    if ((uintptr_t)e->ExceptionInformation[1] + JW_GUARD_FRONT - (uintptr_t)in->mem_base >= JW_GUARD_SIZE + JW_GUARD_FRONT)
+        return 0;
+    u->R11 = JWTR_MEMORY | JWTR_FAULT;
+    /* as if the instruction were a call */
+    u->Rsp -= 8;
+    *(uint64_t *)(uintptr_t)u->Rsp = (uint64_t)u->Rip + 1;
+    u->Rip = (uintptr_t)js_wasm_trap;
+    return 1;
+}
+
+static LONG CALLBACK jw_fault(EXCEPTION_POINTERS *x)
+{
+    return jw_fault_ours(x->ExceptionRecord, x->ContextRecord) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+#else
 /* A trap of WebAssembly: the thread goes on at the stub for traps when the handler returns. */
 static int jw_fault_ours(siginfo_t *si, void *context)
 {
@@ -801,15 +856,23 @@ static JWOld *jw_with(JWOld *list, const struct sigaction *now)
     *end = NULL;
     return r;
 }
-
-#if QJS_EMBED
-static int jw_keep_handlers;        /* the program has handlers of its own, which call JS_HandleWasmSignal */
 #endif
 
 /* Called for each new memory: whoever came after us asks for the signals first, and may not pass them on. */
 static void jw_guard(void)
 {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+#if defined(_WIN32)
+    static void *handler;
+    int keep = 0;
+
+    pthread_mutex_lock(&lock);
+#if QJS_EMBED
+    keep = __atomic_load_n(&jw_keep_handlers, __ATOMIC_ACQUIRE);
+#endif
+    if (!keep && handler == NULL && (handler = AddVectoredExceptionHandler(1, jw_fault)) == NULL)
+        abort();                    /* code that cannot trap must not run */
+#else
     static const int sigs[2] = { SIGSEGV, SIGBUS };
     struct sigaction now, ours;
     int i;
@@ -829,6 +892,7 @@ static void jw_guard(void)
         __atomic_store_n(&jw_old[i], jw_with(jw_old[i], &now), __ATOMIC_RELEASE);
         sigaction(sigs[i], &ours, NULL);
     }
+#endif
     if (!jw_guarded && jw_unit_state() == JS_WASM_UNIT_USED) {
         uint64_t k;
 
@@ -1575,7 +1639,9 @@ static int jw_unit_state(void)
 
 int JS_HandleWasmSignal(int sig, void *info, void *context)
 {
-#if QJS_WASM_GUARD
+#if QJS_WASM_GUARD && defined(_WIN32)
+    return sig == (int)EXCEPTION_ACCESS_VIOLATION && info != NULL && context != NULL && jw_fault_ours(info, context);
+#elif QJS_WASM_GUARD
     return (sig == SIGSEGV || sig == SIGBUS) && info != NULL && context != NULL && jw_fault_ours(info, context);
 #else
     return 0;
@@ -2256,11 +2322,96 @@ copy:
 #define JW_FRONT 0
 #endif
 
+/* ---- shared ones ---- */
+
+#if QJS_EMBED
+static JWShared *js_store_wasm(const QJSStore *s);
+#endif
+
+static js_once_t jw_shared_once = JS_ONCE_INIT;
+static js_mutex_t jw_shared_lock;   /* it is there once there was a shared memory */
+static JWShared *jw_shared_all;     /* read without the lock only to see that there is none */
+
+static void jw_shared_init(void) { js_mutex_init(&jw_shared_lock); }
+
+/* The shared memory that starts at `base`, with one more reference, or NULL. An address from anywhere will do. */
+static JWShared *jw_shared_find(const void *base)
+{
+    JWShared *s;
+
+    if (__atomic_load_n(&jw_shared_all, __ATOMIC_ACQUIRE) == NULL)
+        return NULL;
+    js_mutex_lock(&jw_shared_lock);
+    for (s = jw_shared_all; s != NULL && s->base != base; s = s->next)
+        ;
+    if (s != NULL)
+        s->refs++;
+    js_mutex_unlock(&jw_shared_lock);
+    return s;
+}
+
+static void jw_shared_put(JWShared *s)
+{
+    JWShared **p;
+    int last;
+
+    js_mutex_lock(&jw_shared_lock);
+    last = --s->refs == 0;
+    for (p = &jw_shared_all; last && *p != s; p = &(*p)->next)
+        ;
+    if (last)
+        __atomic_store_n(p, s->next, __ATOMIC_RELEASE);
+    js_mutex_unlock(&jw_shared_lock);
+    if (!last)
+        return;
+    munmap(s->base - JW_FRONT, s->reserved + JW_FRONT);
+    js_mutex_destroy(&s->lock);
+    free(s);
+}
+
+static inline size_t jw_memory_size(const JWMemory *m) { return m->sh != NULL ? __atomic_load_n(&m->sh->size, __ATOMIC_ACQUIRE) : m->size; }
+
+/* The size is read by the code of other threads at the same time. */
+static void jw_user_size(JWMemUser *u, size_t size)
+{
+    __atomic_store_n(&u->ref->size, size, __ATOMIC_RELEASE);
+    if (u->ref == (void *)u->in)
+        __atomic_store_n(&u->in->mem_near, jw_near_end(size), __ATOMIC_RELEASE);
+}
+
+static void jw_user_add(JWMemUser *u, JWMemory *m)
+{
+    list_add_tail(&u->link, &m->users);
+    if (m->sh != NULL) {
+        js_mutex_lock(&m->sh->lock);
+        list_add_tail(&u->threads, &m->sh->users);
+        jw_user_size(u, m->sh->size);
+        js_mutex_unlock(&m->sh->lock);
+    } else {
+        jw_user_size(u, m->size);
+    }
+}
+
+static void jw_user_remove(JWMemUser *u)
+{
+    list_del(&u->link);
+    if (u->m->sh != NULL) {
+        js_mutex_lock(&u->m->sh->lock);
+        list_del(&u->threads);
+        js_mutex_unlock(&u->m->sh->lock);
+    }
+}
+
 static void jw_memory_put(JSRuntime *rt, JWMemory *m)
 {
     if (--m->refs != 0)
         return;
     rt->wasm->nmems--;
+    if (m->sh != NULL) {
+        jw_shared_put(m->sh);
+        js_free_rt(rt, m);
+        return;
+    }
 #if QJS_EMBED
     JS_StoreUnref(m->view);
     if (m->map != NULL)
@@ -2278,6 +2429,41 @@ static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t si
     if (size == 0)
         jw_memory_put(rt, opaque);
     return NULL;
+}
+
+/* The same for a SharedArrayBuffer over a shared memory; `opaque` is the JWShared. */
+static void *jw_shared_release(JSRuntime *rt, void *opaque, void *ptr, size_t size)
+{
+    (void)rt;
+    (void)ptr;
+    if (size == 0)
+        jw_shared_put(opaque);
+    return NULL;
+}
+
+/* A runtime's own part of a shared memory, whose reference it takes. NULL with an exception. */
+static JWMemory *jw_memory_over(JSContext *ctx, JWShared *s)
+{
+    JWMemory *m = js_mallocz(ctx, sizeof(*m));
+
+    if (m == NULL) {
+        jw_shared_put(s);
+        return NULL;
+    }
+#if QJS_WASM_GUARD
+    jw_guard();
+#endif
+    m->refs = 1;
+    m->sh = s;
+    m->base = s->base;
+    m->reserved = s->reserved;
+    m->max = s->max;
+    m->has_max = 1;
+    m->wide = s->wide;
+    m->buffer = JS_UNDEFINED;
+    init_list_head(&m->users);
+    ctx->rt->wasm->nmems++;
+    return m;
 }
 
 /* The addresses it can ever have are taken now, so that it never moves. NULL with an exception. */
@@ -2344,6 +2530,62 @@ static JWMemory *jw_memory_new(JSContext *ctx, uint32_t min, uint32_t max, int h
     return m;
 }
 
+/* A new memory as `l` says. NULL with an exception. */
+static JWMemory *jw_memory_make(JSContext *ctx, const JWLimits *l)
+{
+    JWMemory *m = jw_memory_new(ctx, l->min, l->max, l->has_max);
+    JWShared *s;
+
+    if (m == NULL)
+        return NULL;
+    m->wide = l->wide;
+    if (!l->threads)
+        return m;
+    js_once(&jw_shared_once, jw_shared_init);
+    s = calloc(1, sizeof(*s));
+    if (s == NULL) {
+        jw_memory_put(ctx->rt, m);
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    js_mutex_init(&s->lock);
+    s->refs = 1;
+    s->base = m->base;
+    s->reserved = m->reserved;
+    s->size = m->size;
+    s->max = m->max;
+    s->wide = m->wide;
+    init_list_head(&s->users);
+    js_mutex_lock(&jw_shared_lock);
+    s->next = jw_shared_all;
+    __atomic_store_n(&jw_shared_all, s, __ATOMIC_RELEASE);
+    js_mutex_unlock(&jw_shared_lock);
+    m->sh = s;
+    m->size = 0;                    /* that of `s` counts */
+    return m;
+}
+
+static int64_t jw_shared_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
+{
+    JWShared *s = m->sh;
+    uint32_t old, most = s->max < JW_MAX_PAGES ? s->max : JW_MAX_PAGES;
+    size_t more = (size_t)pages * JW_PAGE;
+    struct list_head *el;
+
+    (void)ctx;
+    js_mutex_lock(&s->lock);
+    old = (uint32_t)(s->size / JW_PAGE);
+    if (pages > most - old || more > s->reserved - s->size || (more != 0 && mprotect(s->base + s->size, more, PROT_READ | PROT_WRITE) != 0)) {
+        js_mutex_unlock(&s->lock);
+        return -1;
+    }
+    __atomic_store_n(&s->size, s->size + more, __ATOMIC_RELEASE);
+    list_for_each(el, &s->users)
+        jw_user_size(list_entry(el, JWMemUser, threads), s->size);
+    js_mutex_unlock(&s->lock);
+    return old;                     /* the buffer keeps its length, and the next who asks for it gets another one */
+}
+
 /* The ArrayBuffer over the memory's old size has no memory from now on. */
 static void jw_memory_detach(JSContext *ctx, JWMemory *m)
 {
@@ -2367,19 +2609,16 @@ static int64_t jw_memory_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
     size_t more = (size_t)pages * JW_PAGE;
     struct list_head *el;
 
+    if (m->sh != NULL)
+        return jw_shared_grow(ctx, m, pages);
     if (pages > most - old || more > m->reserved - m->size)
         return -1;
     if (more != 0 && mprotect(m->base + m->size, more, PROT_READ | PROT_WRITE) != 0)
         return -1;
     jw_memory_detach(ctx, m);
     m->size += more;
-    list_for_each(el, &m->users) {
-        JWMemUser *u = list_entry(el, JWMemUser, link);
-
-        u->ref->size = m->size;
-        if (u->ref == (void *)u->in)
-            u->in->mem_near = jw_near_end(m->size);
-    }
+    list_for_each(el, &m->users)
+        jw_user_size(list_entry(el, JWMemUser, link), m->size);
     return old;
 }
 
@@ -2504,43 +2743,117 @@ static JWTable *jw_table_new(JSContext *ctx, JWVal type, uint32_t min, uint32_t 
 
 /* ---- what compiled code calls; what fails goes back to the call from C ---- */
 
-static uint32_t jwh_MEM_GROW(JWInstance *in, uint32_t pages, uint32_t mem) { return (uint32_t)jw_memory_grow(in->own->ctx, in->own->memu[mem].m, pages); }
+static uint32_t JJ_CC jwh_MEM_GROW(JWInstance *in, uint32_t pages, uint32_t mem) { return (uint32_t)jw_memory_grow(in->own->ctx, in->own->memu[mem].m, pages); }
 
-static void jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n, uint32_t mem)
+static void JJ_CC jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n, uint32_t mem)
 {
     const JWMemRef *to = jw_memref(in, mem);
 
-    if ((uint64_t)d + n > to->size)
+    if ((uint64_t)d + n > JW_SIZE(to->size))
         jw_trap(in, JWTR_MEMORY);
     memset(to->base + d, (int)(v & 0xff), n);
 }
 
 /* `mems`: the memory it goes to, << 16, and the one it comes from */
-static void jwh_MEM_COPY(JWInstance *in, uint32_t d, uint32_t s, uint32_t n, uint32_t mems)
+static void JJ_CC jwh_MEM_COPY(JWInstance *in, uint32_t d, uint32_t s, uint32_t n, uint32_t mems)
 {
     const JWMemRef *to = jw_memref(in, mems >> 16), *from = jw_memref(in, mems & 0xffff);
 
-    if ((uint64_t)d + n > to->size || (uint64_t)s + n > from->size)
+    if ((uint64_t)d + n > JW_SIZE(to->size) || (uint64_t)s + n > JW_SIZE(from->size))
         jw_trap(in, JWTR_MEMORY);
     memmove(to->base + d, from->base + s, n);
 }
 
 /* `what`: the memory, << 32, and the segment */
-static void jwh_MEM_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, uint32_t n)
+static void JJ_CC jwh_MEM_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, uint32_t n)
 {
     const JWModule *m = in->own->m;
     const JWMemRef *to = jw_memref(in, (uint32_t)(what >> 32));
     uint32_t seg = (uint32_t)what;
     uint32_t len = in->own->dropped[m->nelems + seg] ? 0 : m->datas[seg].len;
 
-    if ((uint64_t)d + n > to->size || (uint64_t)s + n > len)
+    if ((uint64_t)d + n > JW_SIZE(to->size) || (uint64_t)s + n > len)
         jw_trap(in, JWTR_MEMORY);
     memcpy(to->base + d, m->bytes + m->datas[seg].off + s, n);
 }
 
-static void jwh_DATA_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[in->own->m->nelems + seg] = 1; }
+/* The `size` bytes at `ea` of memory `mem`, for an atomic operation. */
+/* A part of its callers, whose way back a trap needs. */
+static inline __attribute__((always_inline)) void *jw_atomic_at(JWInstance *in, uint32_t mem, uint64_t ea, uint32_t size)
+{
+    const JWMemRef *to = jw_memref(in, mem);
+    uint64_t have = __atomic_load_n(&to->size, __ATOMIC_ACQUIRE);
 
-static void jwh_TAB_SET(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v)
+    if (ea > have || size > have - ea)
+        jw_trap(in, JWTR_MEMORY);
+    if ((ea & (size - 1)) != 0)
+        jw_trap(in, JWTR_UNALIGNED);
+    return to->base + ea;
+}
+
+/* An atomic operation that does not wait. `what`: its number behind the prefix 0xfe, and the memory << 8. */
+static uint64_t JJ_CC jwh_ATOMIC(JWInstance *in, uint32_t what, uint64_t ea, uint64_t a, uint64_t b)
+{
+    uint32_t op = what & 0xff, mem = what >> 8, group;
+    int log;
+    void *p;
+
+    if (op == JWA_FENCE) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        return 0;
+    }
+    log = jw_atomic_log(op);
+    p = jw_atomic_at(in, mem, ea, 1u << log);
+    if (op == JWA_NOTIFY)
+        return in->own->memu[mem].m->sh != NULL ? js_atomics_notify_at(p, (uint32_t)a) : 0;
+    group = (op - JWA_LOAD) / 7;
+#define JW_ATOMIC(T) \
+    do { \
+        T *q = p, x = (T)a; \
+        switch (group) { \
+        case 0: return __atomic_load_n(q, __ATOMIC_SEQ_CST); \
+        case 1: __atomic_store_n(q, x, __ATOMIC_SEQ_CST); return 0; \
+        case 2: return __atomic_fetch_add(q, x, __ATOMIC_SEQ_CST); \
+        case 3: return __atomic_fetch_sub(q, x, __ATOMIC_SEQ_CST); \
+        case 4: return __atomic_fetch_and(q, x, __ATOMIC_SEQ_CST); \
+        case 5: return __atomic_fetch_or(q, x, __ATOMIC_SEQ_CST); \
+        case 6: return __atomic_fetch_xor(q, x, __ATOMIC_SEQ_CST); \
+        case 7: return __atomic_exchange_n(q, x, __ATOMIC_SEQ_CST); \
+        default: \
+            __atomic_compare_exchange_n(q, &x, (T)b, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); \
+            return x; \
+        } \
+    } while (0)
+    switch (log) {
+    case 0: JW_ATOMIC(uint8_t);
+    case 1: JW_ATOMIC(uint16_t);
+    case 2: JW_ATOMIC(uint32_t);
+    default: JW_ATOMIC(uint64_t);
+    }
+#undef JW_ATOMIC
+}
+
+/* memory.atomic.wait32 and wait64: 0 woken, 1 another value is there, 2 the time is over. The memory stays: the instance that runs has it. */
+static uint32_t JJ_CC jwh_WAIT(JWInstance *in, uint32_t what, uint64_t ea, uint64_t value, uint64_t timeout)
+{
+    JSContext *ctx = in->own->ctx;
+    uint32_t mem = what >> 8;
+    int log = jw_atomic_log(what & 0xff), r;
+    void *p = jw_atomic_at(in, mem, ea, 1u << log);
+
+    if (in->own->memu[mem].m->sh == NULL)
+        jw_trap(in, JWTR_UNSHARED);
+    if (!ctx->rt->can_block)
+        jw_trap(in, JWTR_WAIT);
+    r = js_atomics_wait_at(ctx, p, log, (int64_t)value, (int64_t)timeout < 0 ? -1 : (int64_t)timeout);
+    if (r < 0)
+        jw_unwind(ctx->rt);
+    return (uint32_t)r;
+}
+
+static void JJ_CC jwh_DATA_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[in->own->m->nelems + seg] = 1; }
+
+static void JJ_CC jwh_TAB_SET(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v)
 {
     JWTable *t = in->own->tabu[tab].t;
 
@@ -2549,12 +2862,12 @@ static void jwh_TAB_SET(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v)
     jw_table_set(in->own->ctx->rt, t, i, v);
 }
 
-static uint32_t jwh_TAB_GROW(JWInstance *in, uint32_t tab, uint64_t v, uint32_t n)
+static uint32_t JJ_CC jwh_TAB_GROW(JWInstance *in, uint32_t tab, uint64_t v, uint32_t n)
 {
     return (uint32_t)jw_table_grow(in->own->ctx->rt, in->own->tabu[tab].t, n, v);
 }
 
-static void jwh_TAB_FILL(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v, uint32_t n)
+static void JJ_CC jwh_TAB_FILL(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v, uint32_t n)
 {
     JWTable *t = in->own->tabu[tab].t;
     uint32_t k;
@@ -2566,7 +2879,7 @@ static void jwh_TAB_FILL(JWInstance *in, uint32_t tab, uint32_t i, uint64_t v, u
 }
 
 /* `tabs`: the source in the upper half, the destination in the lower one. */
-static void jwh_TAB_COPY(JWInstance *in, uint64_t tabs, uint32_t d, uint32_t s, uint32_t n)
+static void JJ_CC jwh_TAB_COPY(JWInstance *in, uint64_t tabs, uint32_t d, uint32_t s, uint32_t n)
 {
     JWTable *a = in->own->tabu[(uint32_t)tabs].t, *b = in->own->tabu[tabs >> 32].t;
     JSRuntime *rt = in->own->ctx->rt;
@@ -2618,18 +2931,18 @@ static int jw_table_init(JWInstance *in, uint32_t seg, uint32_t tab, uint32_t d,
 }
 
 /* `what`: the segment in the upper half, the table in the lower one. */
-static void jwh_TAB_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, uint32_t n)
+static void JJ_CC jwh_TAB_INIT(JWInstance *in, uint64_t what, uint32_t d, uint32_t s, uint32_t n)
 {
     if (!jw_table_init(in, (uint32_t)(what >> 32), (uint32_t)what, d, s, n))
         jw_trap(in, JWTR_TABLE_ACCESS);
 }
 
-static void jwh_ELEM_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[seg] = 1; }
+static void JJ_CC jwh_ELEM_DROP(JWInstance *in, uint32_t seg) { in->own->dropped[seg] = 1; }
 
-static uint64_t jwh_REF_FUNC(JWInstance *in, uint32_t i) { return (uintptr_t)jw_origin(jw_func(in, i)); }
+static uint64_t JJ_CC jwh_REF_FUNC(JWInstance *in, uint32_t i) { return (uintptr_t)jw_origin(jw_func(in, i)); }
 
 /* Of a global that has a reference. */
-static void jwh_GLOBAL_SET(JWInstance *in, uint32_t i, uint64_t v)
+static void JJ_CC jwh_GLOBAL_SET(JWInstance *in, uint32_t i, uint64_t v)
 {
     JWOwner *own = in->own;
     const JWGlobalT *g = &own->m->globals[i];
@@ -2766,7 +3079,7 @@ oom:
 }
 
 /* Compiled code got an exception: 0 if it does not have tag `tag` - 1, else jw_take_exn for it. */
-static uint64_t jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
+static uint64_t JJ_CC jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
 {
     JWStore *st = in->own->ctx->rt->wasm;
 
@@ -2778,7 +3091,21 @@ static uint64_t jwh_CAUGHT(JWInstance *in, uint32_t tag, uint32_t want)
     }
     return jw_take_exn(in, (int)want, tag != 0 ? in->results : NULL, 2);
 }
-static void jwh_RAISE(JWInstance *in) { jw_raise(in->own->ctx->rt, __builtin_frame_address(0)); }
+
+/* A helper that throws: `jwh_NAME` does what `at_NAME` does with `f`, the frame that is linked to the one of compiled code. That is the helper's own
+   frame. On Windows the frames of C functions are not linked, so one is made in front of it. */
+#if JJ_HOST_STUB
+#define JW_THROWS(name) \
+static __attribute__((naked, noinline)) void JJ_CC jwh_##name(JWInstance *in, uint64_t v) \
+{ \
+    __asm__ volatile("pushq %%rbp\n\tmovq %%rsp, %%rbp\n\tmovq %%rsp, %%rdx\n\tcallq %P0\n\tud2" :: "i"(at_##name)); \
+}
+#else
+#define JW_THROWS(name) static void JJ_CC jwh_##name(JWInstance *in, uint64_t v) { at_##name(in, v, __builtin_frame_address(0)); }
+#endif
+
+static void JJ_CC at_RAISE(JWInstance *in, uint64_t v, void **f) { jw_raise(in->own->ctx->rt, f); }
+JW_THROWS(RAISE)
 
 /* Set the exception of an exnref that is not null. */
 static void jw_throw_exn(JSContext *ctx, uint64_t v)
@@ -2804,28 +3131,30 @@ static void jw_throw_new(JWInstance *in, uint32_t i, const uint64_t *v, uint32_t
 }
 
 /* The values are where results are. */
-static void jwh_THROW(JWInstance *in, uint32_t i)
+static void JJ_CC at_THROW(JWInstance *in, uint64_t tag, void **f)
 {
-    jw_throw_new(in, i, in->results, 2);
-    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
+    jw_throw_new(in, (uint32_t)tag, in->results, 2);
+    jw_raise(in->own->ctx->rt, f);
 }
-static void jwh_THROW_REF(JWInstance *in, uint64_t v)
+JW_THROWS(THROW)
+static void JJ_CC at_THROW_REF(JWInstance *in, uint64_t v, void **f)
 {
     if (v == 0)
         jw_trap(in, JWTR_RETHROW);
     jw_throw_exn(in->own->ctx, v);
-    jw_raise(in->own->ctx->rt, __builtin_frame_address(0));
+    jw_raise(in->own->ctx->rt, f);
 }
+JW_THROWS(THROW_REF)
 
 /* A call through a table finds a function with another type than `type` of the module, which may have subtypes. */
-static void jwh_CHECK_SIG(JWInstance *in, JWFunc *f, uint32_t type)
+static void JJ_CC jwh_CHECK_SIG(JWInstance *in, JWFunc *f, uint32_t type)
 {
     if (!jw_rsub(in->own->ctx->rt->wasm, jw_sig_ref(f->sig), jw_sig_ref(in->own->m->sigs[type])))
         jw_trap(in, JWTR_CALL);
 }
 
 static const void *const jw_helpers[JWH_COUNT] = {
-#define X(n) [JWH_##n] = (const void *)jwh_##n,
+#define X(n) [JWH_##n] = JJ_CALLED(jwh_##n),
     JW_HELPERS(X)
 #undef X
 };
@@ -2970,7 +3299,7 @@ static void js_wasm_instance_finalizer(JSRuntime *rt, JSValueConst val)
     list_del(&own->link);
     for (i = 0; own->memu != NULL && i < m->nmems; i++)
         if (own->memu[i].m != NULL) {
-            list_del(&own->memu[i].link);
+            jw_user_remove(&own->memu[i]);
             jw_memory_put(rt, own->memu[i].m);
         }
     for (i = 0; own->tabu != NULL && i < m->ntables; i++)
@@ -3403,7 +3732,9 @@ static int jw_check_import(JSContext *ctx, const JWModule *m, uint32_t i, JSValu
             bad = "memory import must be a WebAssembly.Memory object";
         else if (t->wide != w->wide)
             bad = "memory import has another type of address";
-        else if (t->size / JW_PAGE < w->min)
+        else if ((t->sh != NULL) != w->threads)
+            bad = w->threads ? "memory import must be shared" : "memory import must not be shared";
+        else if (jw_memory_size(t) / JW_PAGE < w->min)
             bad = "memory import has fewer pages than the initial size";
         else if (w->has_max && (!t->has_max || t->max > w->max))
             bad = "memory import has no maximum or a larger one than declared";
@@ -3636,10 +3967,9 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
         JWMemory *mem;
 
         if (i >= m->nimpmem) {
-            mem = jw_memory_new(ctx, m->mems[i].min, m->mems[i].max, m->mems[i].has_max);
+            mem = jw_memory_make(ctx, &m->mems[i]);
             if (mem == NULL)
                 return -1;
-            mem->wide = m->mems[i].wide;
             own->mems[i] = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, mem);
             if (JS_IsException(own->mems[i])) {
                 own->mems[i] = JS_UNDEFINED;
@@ -3653,10 +3983,7 @@ static int jw_make_parts(JSContext *ctx, JWInstance *in)
         u->in = in;
         u->ref = jw_memref(in, i);
         u->ref->base = mem->base;
-        u->ref->size = mem->size;
-        if (i == 0)
-            in->mem_near = jw_near_end(mem->size);
-        list_add_tail(&u->link, &mem->users);
+        jw_user_add(u, mem);
     }
     for (i = 0; i < m->ntables; i++) {
         JWTable *t;
@@ -3813,7 +4140,7 @@ static int jw_start(JSContext *ctx, JWInstance *in)
         if (d->mode == JWS_ACTIVE) {
             at = jw_offset(in, d->at, m->mems[d->mem].wide);
             to = jw_memref(in, d->mem);
-            if ((uint64_t)at + d->len > to->size) {
+            if ((uint64_t)at + d->len > JW_SIZE(to->size)) {
                 jw_throw(ctx, JO_RUNTIME_ERROR, "WebAssembly.Instance(): data segment %u is out of bounds", i);
                 return -1;
             }
@@ -4025,6 +4352,20 @@ static JSValue js_wasm_module_ctor(JSContext *ctx, JSValueConst new_target, int 
     if (JS_IsException(v))
         jw_module_put(ctx->rt, m);
     return v;
+}
+
+/* Another object of the same module; undefined if `v` is none. */
+static JSValue js_wasm_clone_module(JSContext *ctx, JSValueConst v)
+{
+    JWModule *m = ctx->rt->wasm != NULL ? JS_GetOpaque(v, ctx->rt->wasm->cls[JO_MODULE]) : NULL;
+    JSValue to;
+
+    if (m == NULL)
+        return JS_UNDEFINED;
+    to = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    if (!JS_IsException(to))
+        m->refs++;
+    return to;
 }
 
 static JSValue jw_name(JSContext *ctx, const JWModule *m, JWName n) { return JS_NewStringLen(ctx, (const char *)m->bytes + n.off, n.len); }
@@ -4241,7 +4582,6 @@ static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int 
     JWMemory *m;
     JWLimits l;
     JSValue v;
-    int shared;
 
     (void)argc;
     if (!JS_IsObject(argv[0]))
@@ -4251,14 +4591,13 @@ static JSValue js_wasm_memory_ctor(JSContext *ctx, JSValueConst new_target, int 
     v = JS_GetPropertyStr(ctx, argv[0], "shared");
     if (JS_IsException(v))
         return v;
-    shared = JS_ToBool(ctx, v);
+    l.threads = JS_ToBool(ctx, v) != 0;
     JS_FreeValue(ctx, v);
-    if (shared)
-        return JS_ThrowTypeError(ctx, "WebAssembly.Memory(): shared memories are not supported");
-    m = jw_memory_new(ctx, l.min, l.max, l.has_max);
+    if (l.threads && !l.has_max)
+        return JS_ThrowTypeError(ctx, "WebAssembly.Memory(): If shared is true, maximum property should be specified.");
+    m = jw_memory_make(ctx, &l);
     if (m == NULL)
         return JS_EXCEPTION;
-    m->wide = l.wide;
     v = jw_object(ctx, new_target, JO_MEMORY, m);
     if (JS_IsException(v))
         jw_memory_put(ctx->rt, m);
@@ -4282,12 +4621,153 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int ar
     return jw_size(ctx, m->wide, (uint32_t)r);
 }
 
+/* A frozen SharedArrayBuffer over the first `size` bytes. */
+static JSValue jw_shared_buffer(JSContext *ctx, JWShared *s, size_t size)
+{
+    JSValue b;
+
+    jw_shared_find(s->base);        /* one more reference, for the buffer */
+    b = JS_NewArrayBuffer(ctx, s->base, size, 0, jw_shared_release, s, true);
+    if (JS_IsException(b))
+        jw_shared_put(s);
+    else
+        JS_PreventExtensions(ctx, b);
+    return b;
+}
+
+/* The shared memory that a SharedArrayBuffer is over, or NULL. */
+static JWShared *jw_shared_of(const JSArrayBuffer *b)
+{
+#if QJS_EMBED
+    if (js_buffer_store(b) != NULL)
+        return js_store_wasm(b->opaque);
+#endif
+    return b->realloc_func == jw_shared_release ? b->opaque : NULL;
+}
+
+/* For another thread of the process: 1 when `p` is no shared memory, no buffer over one and no module. */
+static int jw_write_shared(BCWriterState *s, JSObject *p)
+{
+    JSRuntime *rt = s->ctx->rt;
+    JWShared *sh = NULL;
+    JWMemory *m;
+    JWModule *mod;
+
+    if (rt->wasm != NULL && (mod = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, p), rt->wasm->cls[JO_MODULE])) != NULL) {
+        bc_put_u8(s, BC_TAG_WASM_MODULE);
+        bc_put_leb128(s, mod->len);
+        dbuf_put(&s->dbuf, mod->bytes, mod->len);
+        return 0;
+    }
+    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+        sh = jw_shared_of(p->u.array_buffer);
+    else if (rt->wasm != NULL && (m = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, p), rt->wasm->cls[JO_MEMORY])) != NULL)
+        sh = m->sh;
+    if (sh == NULL)
+        return 1;
+    if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]), &s->sab_tab_size, s->sab_tab_len + 1))
+        return -1;
+    s->sab_tab[s->sab_tab_len++] = sh->base;
+    bc_put_u8(s, p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER ? BC_TAG_WASM_BUFFER : BC_TAG_WASM_MEMORY);
+    bc_put_u64(s, (uintptr_t)sh->base);
+    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+        bc_put_leb128(s, p->u.array_buffer->byte_length);
+    return 0;
+}
+
+static JSValue jw_read_module(BCReaderState *s)
+{
+    JSContext *ctx = s->ctx;
+    uint32_t len;
+    JWModule *m;
+    uint8_t *p;
+    JSValue v;
+
+    if (bc_get_leb128(s, &len))
+        return JS_EXCEPTION;
+    if (ctx->rt->wasm == NULL || len > (size_t)(s->buf_end - s->ptr))
+        return JS_ThrowTypeError(ctx, "invalid WebAssembly.Module");
+    p = malloc(len != 0 ? len : 1);
+    if (p == NULL)
+        return JS_ThrowOutOfMemory(ctx);
+    memcpy(p, s->ptr, len);
+    s->ptr += len;
+    m = jw_module_new(ctx, p, len, "WebAssembly.Module()");     /* `p` is its own now, also when this fails */
+    if (m == NULL)
+        return JS_EXCEPTION;
+    v = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    if (JS_IsException(v)) {
+        jw_module_put(ctx->rt, m);
+        return v;
+    }
+    if (BC_add_object_ref(s, v)) {
+        JS_FreeValue(ctx, v);
+        return JS_EXCEPTION;
+    }
+    return v;
+}
+
+/* The address is that of a shared memory which is still there, or this throws. */
+static JSValue jw_read_shared(BCReaderState *s, uint8_t tag)
+{
+    JSContext *ctx = s->ctx;
+    uint32_t len = 0;
+    JWShared *sh;
+    JWMemory *m;
+    JSValue v;
+    uint64_t at;
+
+    if (tag == BC_TAG_WASM_MODULE)
+        return jw_read_module(s);
+    if (bc_get_u64(s, &at) || (tag == BC_TAG_WASM_BUFFER && bc_get_leb128(s, &len)))
+        return JS_EXCEPTION;
+    if (js_resize_array(ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]), &s->sab_tab_size, s->sab_tab_len + 1))
+        return JS_EXCEPTION;
+    sh = ctx->rt->wasm != NULL ? jw_shared_find((void *)(uintptr_t)at) : NULL;
+    if (sh == NULL)
+        return JS_ThrowTypeError(ctx, "no shared WebAssembly.Memory is there");
+    if (tag == BC_TAG_WASM_BUFFER) {
+        v = len % JW_PAGE != 0 || len > __atomic_load_n(&sh->size, __ATOMIC_ACQUIRE) ? JS_ThrowTypeError(ctx, "invalid array buffer") :
+            jw_shared_buffer(ctx, sh, len);
+        jw_shared_put(sh);
+    } else {
+        m = jw_memory_over(ctx, sh);
+        if (m == NULL)
+            return JS_EXCEPTION;
+        v = jw_object(ctx, JS_UNDEFINED, JO_MEMORY, m);
+        if (JS_IsException(v))
+            jw_memory_put(ctx->rt, m);
+    }
+    if (JS_IsException(v))
+        return v;
+    s->sab_tab[s->sab_tab_len++] = (void *)(uintptr_t)at;
+    if (BC_add_object_ref(s, v)) {
+        JS_FreeValue(ctx, v);
+        return JS_EXCEPTION;
+    }
+    return v;
+}
+
 static JSValue js_wasm_memory_buffer(JSContext *ctx, JSValueConst this_val)
 {
     JWMemory *m = JS_GetOpaque(this_val, ctx->rt->wasm->cls[JO_MEMORY]);
 
     if (m == NULL)
         return jw_not_a(ctx, "Memory");
+    if (m->sh != NULL) {
+        size_t size = jw_memory_size(m);
+        JSValue b = m->buffer;
+
+        if (!JS_IsUndefined(b) && (size_t)JS_VALUE_GET_OBJ(b)->u.array_buffer->byte_length == size)
+            return js_dup(b);
+        m->buffer = JS_UNDEFINED;   /* another thread made the memory larger */
+        JS_FreeValue(ctx, b);
+        b = jw_shared_buffer(ctx, m->sh, size);
+        if (JS_IsException(b))
+            return b;
+        m->buffer = b;
+        return js_dup(b);
+    }
     if (JS_IsUndefined(m->buffer)) {
         JSValue b = JS_NewArrayBuffer(ctx, m->base, m->size, 0, jw_buffer_release, m, false);
 
@@ -5040,8 +5520,10 @@ static void js_wasm_free(JSRuntime *rt)
 #endif
         js_jit_mem_free_all(st->code);
     }
+#if !defined(_WIN32)
     if (st->cache_dir >= 0)
         close(st->cache_dir);
+#endif
 #endif
     for (i = 0; i < st->nsigs; i++)
         free(st->sigs[i]);
@@ -5094,6 +5576,7 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
 
     if ((rt->wasm == NULL || !JS_IsRegisteredClass(rt, rt->wasm->cls[JO_COUNT - 1])) && jw_store_new(rt))
         return -1;
+    js_once(&js_atomics_once, js__atomics_init);        /* a context without typed arrays can wait, too */
     ns = JS_NewObject(ctx);
     if (JS_IsException(ns))
         return -1;

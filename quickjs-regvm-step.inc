@@ -5560,6 +5560,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_special_object(uint8_t *ip, JSValue *fr, JS
                 case OP_SPECIAL_OBJECT_NULL_PROTO:
                     val = JS_NewObjectProtoClass(ctx, JS_NULL, JS_CLASS_OBJECT);
                     break;
+                case OP_SPECIAL_OBJECT_EVAL:
+                    val = js_dup(ctx->eval_obj);
+                    break;
                 case OP_SPECIAL_OBJECT_ARG_COUNT:
                     val = js_int32(rf->argc);
                     break;
@@ -5917,8 +5920,8 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
  {
                 JSAtom atom = RD_U32();
                 int type = RD_U8();
-                if (type == JS_THROW_VAR_RO)
-                    js_throw_constant(ctx, atom);
+                if (JS_THROW_BY_NAME(type))
+                    js_throw_constant(ctx, atom, type);
                 else if (type == JS_THROW_VAR_REDECL)
                     JS_ThrowSyntaxErrorVarRedeclaration(ctx, atom);
                 else if (type == JS_THROW_VAR_UNINITIALIZED)
@@ -5932,7 +5935,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_throw_error(uint8_t *ip, JSValue *fr, JSReg
                 else if (type == JS_THROW_VAR_REFUSED)
                     js_throw_refused(ctx, atom);
                 else
-                    js_throw_call_target(ctx, type);
+                    JS_ThrowInternalError(ctx, "invalid throw var type %d", type);
                 goto exception;
             }
  exception:

@@ -64,12 +64,9 @@ js/wpt/*/constructor-types.tentative.any.js                 type reflection
 js/wpt/function/*                                           type reflection
 js/wpt/memory/to-*                                          resizable buffers of memories
 js/*js-string/*                                             string builtins
-js/*memory/constructor-shared*                              threads
 js/wpt/exception/getArg.tentative.any.js                    another error than in the official suite, which has the test too; V8 fails it
 js/table/grow-memory64.any.js                               the test uses a function it does not have; V8 fails it
 js/wpt/module/moduleSource.tentative.any.js                 import source
-js/memory/grow.any.js                                       threads
-js/wpt/memory/grow.any.js                                   threads
 mjsunit/regress/wasm/regress-1114005.js                     a table too large is an error of the instance, not of the module
 mjsunit/wasm/table64-limits.js                              a table too large is an error of the instance, not of the module
 mjsunit/regress/wasm/regress-377620832.js                   a global of type exnref made by JavaScript, which only V8 has
@@ -85,3 +82,5 @@ mjsunit/regress/wasm/regress-crbug-408253898.js             string builtins
 mjsunit/wasm/compile-time-builtins.js                       string builtins
 mjsunit/wasm/import-wrapper-receiver.js                     string builtins
 mjsunit/wasm/imported-strings-constants.js                  string builtins
+js/proposals/threads/memory/wait-notify-unshared.any.js     its module builder makes a shared memory of `shared: false`; V8 fails it, too
+mjsunit/wasm/atomics-memory64.js                            a memory of more than 2 GiB

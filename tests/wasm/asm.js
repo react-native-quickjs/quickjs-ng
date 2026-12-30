@@ -92,6 +92,10 @@ export const O = { unreachable: 0x00, nop: 0x01, else: 0x05, end: 0x0b, return: 
 
 export const i32 = v => [0x41, s32(v)];
 export const i64 = v => [0x42, s64(v)];
+// Atomic operations by their numbers; the memory and its offset, and `align` when it is not the right one.
+const atomicLog = op => (op === 2 ? 3 : op < 0x10 ? 2 : [2, 3, 0, 1, 0, 1, 2][(op - 0x10) % 7]);
+export const atomic = (op, off = 0, mem = 0, align = atomicLog(op)) => [0xfe, u32(op), mem ? [0x40 | align, u32(mem)] : align, u64(off)];
+export const fence = [0xfe, 3, 0];
 export const f32 = v => [0x43, f32b(v)];
 export const f64 = v => [0x44, f64b(v)];
 export const f32bits = v => [0x43, v & 255, (v >>> 8) & 255, (v >>> 16) & 255, v >>> 24];
@@ -158,8 +162,9 @@ export const refNull = t => [0xd0, t], refIsNull = 0xd1, refFunc = i => [0xd2, u
 
 // ---- modules ----
 
-// `wide`: the addresses are i64
-const limits = (min, max, wide) => [(max === undefined ? 0 : 1) | (wide ? 4 : 0), u64(min), max === undefined ? [] : u64(max)];
+// `wide`: the addresses are i64; or a sum of WIDE and SHARED
+export const SHARED = 2, WIDE = 4;
+const limits = (min, max, wide) => [(max === undefined ? 0 : 1) | (typeof wide === 'number' ? wide : wide ? WIDE : 0), u64(min), max === undefined ? [] : u64(max)];
 
 export class Mod {
   constructor() {

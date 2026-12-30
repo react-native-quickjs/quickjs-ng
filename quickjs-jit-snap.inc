@@ -188,6 +188,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_hs_slot = offsetof(QJSHostState, ctx_slot);
     l->off_ctx_host = offsetof(JSContext, host_value);
     l->off_host_data = offsetof(JSObject, u.host_data);
+    l->off_big_len = offsetof(JSBigInt, len);
+    l->off_big_tab = offsetof(JSBigInt, tab);
+    _Static_assert(JS_LIMB_BITS == 64 && JS_SHORT_BIG_INT_BITS == 48, "fast_bigint reads them");
     l->off_tpl_depth = offsetof(QJSHostTemplate, depth);
     l->off_tpl_chain = offsetof(QJSHostTemplate, chain);
     l->cls_host = JS_CLASS_HOST;
@@ -1664,47 +1667,49 @@ static bool jit_looks_at_this(const JSFunctionBytecode *b)
 }
 
 #if QJS_EMBED
-/* What compiled code needs for the entries with C types that the host function `p` has: those whose arguments all go into registers. */
+/* What compiled code needs for the entries with C types that the host function `p` has. */
 static void take_fast(JSContext *ctx, JSJitJob *job, const JSObject *p, JJCallee *c)
 {
     const QJSHostFn *fn = p->u.host_fn.fn;
     JJInput *in = &job->in;
-    uint32_t i, k;
+    uint32_t i, k, room;
 
     _Static_assert((int)QJS_FAST_VOID == (int)JFT_VOID && (int)QJS_FAST_FLOAT32 == (int)JFT_F32 && (int)QJS_FAST_VALUE == (int)JFT_VALUE &&
                    (int)QJS_FAST_OPTIONS == (int)JFT_OPTIONS, "the types have the same numbers");
-    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx || in->link)
+    if (fn == NULL || fn->n_fast == 0 || p->u.host_fn.realm != ctx)
         return;
     if (in->fasts == NULL && (in->fasts = jj_alloc(&in->arena, JJ_MAX_FAST * sizeof(JJFast))) == NULL)
         return;
     c->fast = (uint16_t)in->nfasts;
-    for (i = 0; i < fn->n_fast && in->nfasts < JJ_MAX_FAST; i++) {
+    /* on Windows C counts integers and doubles together to say where they go (jj_fast_places does not): the ordinary call is made */
+    for (i = 0; i < fn->n_fast && i < JJ_FAST_EACH && in->nfasts < JJ_MAX_FAST && !JJ_HOST_STUB; i++) {
         const QJSFastFn *q = &fn->fast[i];
         JJFast *f = &in->fasts[in->nfasts];
-        uint32_t ng = 0, nf = 0, ns = 0;
-        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result < QJS_FAST_POINTER &&
-            !(q->int64_as_bigint && (q->result == QJS_FAST_INT64 || q->result == QJS_FAST_UINT64));
+        uint32_t ns = 0;
+        bool ok = q->address != NULL && q->n_args >= 1 && q->n_args <= countof(f->args) && q->args[0] == QJS_FAST_VALUE && q->result <= QJS_FAST_POINTER;
 
         for (k = 0; ok && k < q->n_args; k++) {
             int t = q->args[k];
 
-            if (t == QJS_FAST_FLOAT32 || t == QJS_FAST_FLOAT64)
-                nf++;
-            else
-                ng++;
             ns += t == QJS_FAST_ONE_BYTE_STRING;
-            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args) &&
-                !(q->int64_as_bigint && (t == QJS_FAST_INT64 || t == QJS_FAST_UINT64));
+            ok = t > QJS_FAST_VOID && t <= QJS_FAST_OPTIONS && (t != QJS_FAST_OPTIONS || k + 1u == q->n_args);
             f->args[k] = (uint8_t)t;
         }
-        if (!ok || ng > (JJ_X64 ? 6 : 8) || nf > 8 || JJ_FAST_AREA + 16 * ns > sizeof(JSStackFrame))
+        if (!ok)
             continue;
         f->address = &q->address;
         f->data = &fn->data;
         f->receiver = fn->receiver;
+        f->receiver_at = &fn->receiver;
         f->depth = fn->receiver != NULL ? fn->receiver->depth : 0;
         f->result = q->result;
         f->n = q->n_args;
+        f->bigint = q->int64_as_bigint;
+        jj_fast_places(f);
+        room = JJ_FAST_AREA + 16 * ns;
+        if (room < sizeof(JSStackFrame))
+            room = sizeof(JSStackFrame);        /* the ordinary call of a C function has its frame there */
+        f->room = (uint16_t)((f->stack + room + 7) / 8);
         f->nvalues = (uint8_t)(q->n_args - 1 - (q->args[q->n_args - 1] == QJS_FAST_OPTIONS));
         in->nfasts++;
         c->nfast++;
@@ -2475,10 +2480,14 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
 
 static uint64_t jit_now(void)
 {
+#if defined(_WIN32)
+    return jwin_now();
+#else
     struct timespec t;
 
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+#endif
 }
 
 static void js_jit_run_job(JSJitJob *job)
@@ -2486,7 +2495,7 @@ static void js_jit_run_job(JSJitJob *job)
     uint64_t t0 = jit_now();
 
     job->out.ok = 0;
-    if (!job->in.cancelled)
+    if (!jit_cancelled(&job->in))
         job->out.ok = jj_compile(&job->in, &job->out);
     job->ns = jit_now() - t0;
 }
@@ -2512,19 +2521,19 @@ static void *js_jit_thread(void *arg)
         for (p = &J->done; *p != NULL; p = &(*p)->next)
             ;
         *p = job;
-        J->ndone++;
+        JS_RELAXED_STORE(J->ndone, J->ndone + 1);
     }
     pthread_mutex_unlock(&J->lock);
     return NULL;
 }
 
-static void js_jit_cancel(JSJitJob *job) { job->in.cancelled = 1; }
+static void js_jit_cancel(JSJitJob *job) { jit_cancel(&job->in); }
 
 /* The function is being freed, and its code with it: the job goes on without an owner and its result is dropped. */
 static void js_jit_drop_job(JSJit *J, JSJitJob *job)
 {
     (void)J;
-    job->in.cancelled = 1;
+    jit_cancel(&job->in);
     job->co->job = NULL;
     job->co = NULL;
 }
@@ -2785,7 +2794,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
 
     J->st_fail++;
 #if QJS_JIT_DEBUG
-    if (J->verify && why != NULL && !strcmp(why, "code size or memory"))
+    if (J->verify && why != NULL && !strcmp(why, "code size"))
         abort();                        /* nothing in the program is a reason for that: it would only be slow, and nobody would know */
 #endif
     if (J->stats > 1) {
@@ -2881,7 +2890,7 @@ static __attribute__((noinline)) void js_jit_install(JSJit *J)
     pthread_mutex_lock(&J->lock);
     l = J->done;
     J->done = NULL;
-    J->ndone = 0;
+    JS_RELAXED_STORE(J->ndone, 0);
     pthread_mutex_unlock(&J->lock);
     while (l != NULL) {
         JSJitJob *next = l->next;
@@ -2905,7 +2914,7 @@ static __attribute__((noinline)) void js_jit_install(JSJit *J)
 /* At a poll: also free code nobody runs any more. */
 static void js_jit_job_poll(JSJit *J)
 {
-    if (J->ndone)
+    if (JS_RELAXED_LOAD(J->ndone) != 0)
         js_jit_install(J);
     if (J->nold) {
         struct list_head *el, *el1;

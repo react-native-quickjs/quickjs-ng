@@ -296,6 +296,10 @@ static int allocate(JGraph *g, JAlloc *al)
 
                 if (n->op == J_CALL_D && w < JJ_PAD_ARGS)
                     w = JJ_PAD_ARGS;
+#if QJS_EMBED
+                if ((n->op == J_CALL_N && (n->aux & 0xff) == NK_FAST) || n->op == J_CALL_F)
+                    w = n->in[1] - 2 + g->in->fasts[n->aux >> 16].room;
+#endif
                 if (w > out)
                     out = w;
             }

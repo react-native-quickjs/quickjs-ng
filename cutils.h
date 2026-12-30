@@ -93,6 +93,16 @@ extern "C" {
 #  define __maybe_unused __attribute__((unused))
 #endif
 
+/* Between these two, on lines of their own, are functions that programs call rarely: they are compiled for size and lie away from the others. Not in
+   the code of an interpreter or a compiler, and not where a program can spend its time in a loop. */
+#if defined(__clang__) && defined(__OPTIMIZE__)
+#  define JS_RARE_BEGIN _Pragma("clang attribute push(__attribute__((cold)), apply_to = function)")
+#  define JS_RARE_END   _Pragma("clang attribute pop")
+#else
+#  define JS_RARE_BEGIN
+#  define JS_RARE_END
+#endif
+
 #ifndef offsetof
 #define offsetof(type, field) ((size_t) &((type *)0)->field)
 #endif

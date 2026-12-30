@@ -28,22 +28,27 @@ FEATURES = [
 ]
 PATHS = [("proposals/custom-descriptors", "custom descriptors"), ("proposals/stack-switching", "stack switching"), ("proposals/wide-arithmetic", "wide arithmetic"),
          ("proposals/js-promise-integration", "promise integration"), ("jspi", "promise integration"), ("stringref", "stringref"), ("wasmfx", "stack switching"),
-         ("proposals/threads", "threads"), ("atomics", "threads"), ("shared-memory", "threads"), ("futex", "threads"), ("fast-api", "d8's own API"),
+         ("fast-api", "d8's own API"),
          ("esm-integration", "modules as imports")]
 # What the text of a failure says.
 WORDS = [
-    (r"threads are not supported|shared mem", "feature", "threads"), (r"wasm:js-string|String constant", "feature", "string builtins"),
+    (r"wasm:js-string|String constant", "feature", "string builtins"),
     (r"serializeModule|profiler|getThis|getPosition|async_hooks|ShadowRealm", "V8", "d8: its own objects"),
     (r"known to V8 only|cannot convert symbol", "V8", "V8's natives"),
 ]
 # What the line of the test that fails is about: (in the line, kind, reason).
 LINES = [
-    (r"new Worker", "V8", "d8: Worker"), (r"d8\.|console\.profile", "V8", "d8: its own objects"), (r"toResizableBuffer|ViaWasm|toFixedLengthBuffer", "feature", "resizable buffers of memories"),
+    (r"d8\.|console\.profile", "V8", "d8: its own objects"), (r"toResizableBuffer|ViaWasm|toFixedLengthBuffer", "feature", "resizable buffers of memories"),
     (r"promising|Suspending", "feature", "promise integration"), (r"Streaming", "V8", "streaming without a host"), (r"\.stack\b", "V8", "V8's form of stack traces"),
     (r"%\w+\(", "V8", "V8's natives"), (r"importedStringConstants|builtins", "feature", "string builtins"),
 ]
-SHELL = [(r"Worker is not defined|Worker", "d8: Worker"), (r"d8\.|FastCAPI|serializeModule|profiler|testRunner|createExternalizable", "d8: its own objects"),
-         (r"no Realm\.", "d8: realms"), (r"SharedArrayBuffer|shared memor", "threads")]
+SHELL = [(r"d8\.|FastCAPI|serializeModule|profiler|testRunner|createExternalizable", "d8: its own objects"),
+         (r"no Realm\.", "d8: realms")]
+
+def run(text, cmd, env, limit):
+    """The lines that several threads print come in any order."""
+    r = R.run(cmd, env, limit)
+    return (r[0], b"\n".join(sorted(r[1].split(b"\n"))), *r[2:]) if "new Worker" in text else r
 
 def reason(name, text, why, out):
     """Why a test fails in the interpreter: (kind, reason). Kind `look` is for a person to read."""
@@ -102,7 +107,7 @@ def one(a, t):
     lib = [os.path.join(HERE, "d8.js"), os.path.join(a.v8, "test/mjsunit/mjsunit.js"), os.path.join(HERE, "after.js"), os.path.join(HERE, "wasm-after.js")]
     cmd = [a.shell, a.v8, *lib, *files]
     base = os.path.join(a.dir, name.replace("/", "_"))
-    off = R.run(cmd, INTERP, a.limit)
+    off = run(text, cmd, INTERP, a.limit)
     why = "ok" if off[0] == 0 else R.cause(off)
     res = {"interp": why, "bad": {}}
     if why != "ok" and not R.crashed(off) and R.matches(name, a.reasons):
@@ -126,7 +131,7 @@ def one(a, t):
             if not so:
                 continue
             env = {"SHELL_UNIT": "1", "LD_PRELOAD": so}
-        got = R.run(cmd, env, a.limit * 2)
+        got = run(text, cmd, env, a.limit * 2)
         if mode == "ahead":
             os.remove(so)
             if b"wasm unit 1" in got[2]:
@@ -135,7 +140,7 @@ def one(a, t):
                 res["bad"][mode] = "the code was not taken"
                 continue
         if R.crashed(got) or got[:2] != off[:2]:
-            if not R.crashed(got) and R.run(cmd, INTERP, a.limit)[:2] != off[:2]:
+            if not R.crashed(got) and run(text, cmd, INTERP, a.limit)[:2] != off[:2]:
                 res["note"] = "differs by itself"
                 break
             res["bad"][mode] = R.cause(got) if got[0] != off[0] or R.crashed(got) else "other output"

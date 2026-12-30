@@ -12,7 +12,7 @@ bad=0
 fail() { echo "FAILED: $*"; bad=1; }
 
 for how in 0 1 2; do
-    for t in int float convert control interp simd tail exceptions memory memories memory64 bulk table globals calls refs frame stack places api invalid large typed; do
+    for t in int float convert control interp simd tail exceptions memory memories memory64 atomics threads bulk table globals calls refs frame stack places api invalid large typed; do
         QJS_WASM_LAZY=$how "$qjs" "$dir/$t.js" || fail "$t (QJS_WASM_LAZY=$how)"
     done
     QJS_WASM_LAZY=$how "$qjs" "$dir/fuzz.js" 1 500 >"$work/fuzz$how" || fail "fuzz (QJS_WASM_LAZY=$how)"

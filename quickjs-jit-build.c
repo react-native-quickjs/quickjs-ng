@@ -6726,7 +6726,7 @@ int jb_walk(JB *jb, Inst *in, uint32_t start_pc)
     for (p = jb_pos(sc, sc->idx[start_pc]); p < sc->nins && !g->failed; p++) {
         const JIns *s = &sc->ins[i = jb_ord(sc, p)];
 
-        if (g->in->cancelled)
+        if (jit_cancelled(g->in))
             return jb_fail(jb, "cancelled");
         jb->inst = in;
         jb->pc = s->pc;

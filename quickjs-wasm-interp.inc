@@ -538,7 +538,7 @@ static __attribute__((noinline)) const JWCell *jw_catch(JWInstance *in, JWSlot *
 static const JWCell jw_thrown[1];
 
 /* Instructions that are done by a function, by the numbers the ones behind the prefix 0xfc have, and some more. */
-enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL };
+enum { JWOT_TABGET = 32, JWOT_TABSET, JWOT_REFFUNC, JWOT_GLOBSET, JWOT_MEMGROW, JWOT_NONNULL, JWOT_ATOMIC, JWOT_WAIT };
 static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *fp, const JWCell *pc)
 {
     JWSlot *a = &fp[pc[1].x];
@@ -570,6 +570,9 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *fp, const
         if (a[0].u == 0 || a[0].u == (uint64_t)JS_NULL)
             jw_trap(in, JWTR_NULL);
         break;
+    /* `i`: as `what` of the helpers; `j`: the offset */
+    case JWOT_ATOMIC: a[0].u = jwh_ATOMIC(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
+    case JWOT_WAIT: a[0].u = jwh_WAIT(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
     case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
     default: a[0].u = jwh_MEM_GROW(in, a[0].w, i); break;
     }
@@ -703,7 +706,7 @@ enum {
 static const JWCell jw_back[2], jw_exit[2];
 
 /* what the memory registers have is old, and the results are worth nothing */
-#define FRESH()         do { mem = in->mem_base; size = in->mem_size; CLEAR(); } while (0)
+#define FRESH()         do { mem = in->mem_base; size = JW_SIZE(in->mem_size); CLEAR(); } while (0)
 #if QJS_WASM_SIMD
 #define CLEAR()         do { r = 0; f = 0; d = 0; v = (JWX){ 0 }; } while (0)
 #else
@@ -1056,9 +1059,9 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
         k++;
     }
 #if QJS_WASM_SIMD
-    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0, (JWX){ 0 });
+    jw_machine(in, st->flim, in->mem_base, JW_SIZE(in->mem_size), fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0, (JWX){ 0 });
 #else
-    jw_machine(in, st->flim, in->mem_base, in->mem_size, fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
+    jw_machine(in, st->flim, in->mem_base, JW_SIZE(in->mem_size), fn->code, a, (uintptr_t)&jw_exit[1], JW_POLL_EVERY, 0, 0);
 #endif
     st->ftop = a;
     st->out = o.prev;

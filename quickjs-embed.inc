@@ -1116,7 +1116,7 @@ int JS_SettlePromise(JSContext *ctx, JSValueConst promise, JSValueConst value, b
     JSObject *p = js_promise_of(promise);
 
     if (p == NULL) {
-        JS_ThrowTypeErrorInvalidClass(ctx, JS_CLASS_PROMISE);
+        JS_ThrowTypeErrorInvalidClass(ctx, promise, JS_CLASS_PROMISE);
         return -1;
     }
     if (p->u.promise.state != JS_PROMISE_PENDING || p->u.promise.is_following)
@@ -1372,7 +1372,7 @@ static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int str
 
     if (r != 0) {
         JS_FreeValue(ctx, val);
-        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, prop) : r < 0 ? -1 : 0;
+        return r == 2 ? JS_ThrowTypeErrorReadOnly(ctx, strict ? JS_PROP_THROW : 0, JS_UNINITIALIZED, prop) : r < 0 ? -1 : 0;
     }
     if (strict) {
         r = JS_HasProperty(ctx, ctx->global_obj, prop);

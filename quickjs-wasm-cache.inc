@@ -9,9 +9,11 @@
  *
  * Files are never changed. A new one is written under a name of its own and then gets the final name, so another process sees all of it or none.
  */
+#if !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#endif
 
 #define JW_CACHE_MAGIC  0x3143455341574a51ull
 #define JW_CACHE_LEAST  8192            /* bytes of code in a module; less is compiled sooner than a file is found */
@@ -82,6 +84,7 @@ static int jw_cache_good(const uint8_t *p, size_t len, const uint8_t key[32], ui
     return 1;
 }
 
+#if !defined(_WIN32)
 /* A file nobody else can have written. -1: there is none. */
 static int jw_cache_open(int dir, const char *name, size_t *len)
 {
@@ -98,6 +101,7 @@ static int jw_cache_open(int dir, const char *name, size_t *len)
     *len = (size_t)st.st_size;
     return fd;
 }
+#endif
 
 /* The code is in `p`, which was checked. Copy it to code memory. */
 static int jw_cache_copy(JWStore *st, JWCodes *c, const uint8_t *p, uint32_t n)
@@ -129,7 +133,7 @@ static int jw_cache_load(JWStore *st, JWModule *m, const uint8_t key[32])
     char name[72];
     uint8_t *p;
     size_t len = 0;
-    int ok, fd;
+    int ok;
 
     jw_cache_name(key, name);
     if (st->cache.load != NULL) {
@@ -138,6 +142,11 @@ static int jw_cache_load(JWStore *st, JWModule *m, const uint8_t key[32])
         free(p);
         return ok;
     }
+#if defined(_WIN32)
+    return 0;
+#else
+    int fd;
+
     if (st->cache_dir < 0 || (fd = jw_cache_open(st->cache_dir, name, &len)) < 0)
         return 0;
     p = mmap(NULL, len, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
@@ -165,6 +174,7 @@ static int jw_cache_load(JWStore *st, JWModule *m, const uint8_t key[32])
     __builtin___clear_cache((char *)p, (char *)p + len);
 #endif
     return 1;
+#endif
 }
 
 static int jw_cache_on(const JWStore *st) { return st->cache_dir >= 0 || st->cache.load != NULL || st->cache.store != NULL; }
@@ -180,11 +190,9 @@ static uint8_t *jw_cache_image(uint32_t n, size_t size)
 /* The offsets and the code are in the image: finish it and put it away. From any thread. Nothing depends on whether this works. */
 static void jw_cache_store(const JWCacheJob *job, uint8_t *p, uint32_t n, size_t size)
 {
-    static uint32_t made;
-    size_t len = jw_cache_code_at(n) + size, at;
-    char name[72], tmp[112];
+    size_t len = jw_cache_code_at(n) + size;
+    char name[72];
     JWCacheHead h;
-    int fd;
 
     memset(&h, 0, sizeof(h));
     h.magic = JW_CACHE_MAGIC;
@@ -198,6 +206,12 @@ static void jw_cache_store(const JWCacheJob *job, uint8_t *p, uint32_t n, size_t
     jw_cache_name(job->key, name);
     if (job->cache.store != NULL)
         job->cache.store(job->cache.opaque, name, p, len);
+#if !defined(_WIN32)
+    static uint32_t made;
+    char tmp[112];
+    size_t at;
+    int fd;
+
     if (job->dir < 0)
         return;
     snprintf(tmp, sizeof(tmp), "%s.%ld.%u.tmp", name, (long)getpid(), __atomic_fetch_add(&made, 1, __ATOMIC_RELAXED));
@@ -215,6 +229,7 @@ static void jw_cache_store(const JWCacheJob *job, uint8_t *p, uint32_t n, size_t
     }
     if (close(fd) != 0 || at != len || renameat(job->dir, tmp, job->dir, name) != 0)
         unlinkat(job->dir, tmp, 0);
+#endif
 }
 
 /* What the thread needs to put the code of a module away. 0: it is not to be kept. */
@@ -222,19 +237,27 @@ static int jw_cache_job(const JWStore *st, JWCacheJob *job, const uint8_t key[32
 {
     memset(job, 0, sizeof(*job));
     job->dir = -1;
+#if !defined(_WIN32)
     if (st->cache_dir >= 0)
         job->dir = fcntl(st->cache_dir, F_DUPFD_CLOEXEC, 0);
+#endif
     job->cache = st->cache;
     memcpy(job->key, key, 32);
     return job->dir >= 0 || job->cache.store != NULL;
 }
 static void jw_cache_job_end(JWCacheJob *job)
 {
+#if !defined(_WIN32)
     if (job->dir >= 0)
         close(job->dir);
+#endif
     job->dir = -1;
 }
 
+#if defined(_WIN32)
+/* Who may write to a folder is not found out here: JS_SetWasmCache is for programs that know a safe place. */
+int JS_SetWasmCacheDir(JSRuntime *rt, const char *dir) { return rt->wasm != NULL && dir == NULL ? 0 : -1; }
+#else
 int JS_SetWasmCacheDir(JSRuntime *rt, const char *dir)
 {
     JWStore *w = rt->wasm;
@@ -260,6 +283,7 @@ int JS_SetWasmCacheDir(JSRuntime *rt, const char *dir)
     w->cache_dir = fd;
     return 0;
 }
+#endif
 
 int JS_SetWasmCache(JSRuntime *rt, const JSWasmCache *cache)
 {

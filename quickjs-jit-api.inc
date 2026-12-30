@@ -31,6 +31,26 @@ static JSJit *js_jit_all;
  * code goes on there: compiled code stops being entered with a quarter of the stack left, which is for the C functions below it. This holds
  * without a limit for the engine too, because the stack itself has an end.
  */
+#if JJ_WIN
+#define JIT_STACK_BELOW ((uintptr_t)256 << 10)
+
+/* Windows gives a stack memory page by page, each when the one above it has been used. Compiled code makes room for a frame without looking at what
+   is in between, so the pages it may come to are used here. Below the limit there is room for the frame that is found to be too much. */
+static __attribute__((noinline)) void jit_stack_ready(uintptr_t limit)
+{
+    MEMORY_BASIC_INFORMATION mi;
+    uintptr_t at = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)4095, low;
+
+    if (VirtualQuery((void *)at, &mi, sizeof(mi)) != sizeof(mi))
+        return;
+    low = (uintptr_t)mi.AllocationBase + 65536;         /* the system wants some for itself, to say that the stack has ended */
+    if (limit > low)
+        low = limit;
+    for (; at > low; at -= 4096)
+        (void)*(volatile const char *)at;
+}
+#endif
+
 static void js_jit_set_limit(JSRuntime *rt)
 {
     size_t size;
@@ -40,6 +60,17 @@ static void js_jit_set_limit(JSRuntime *rt)
     size = rt->stack_size != 0 ? rt->stack_size : js_auto_stack_size(rt->stack_top);
     size -= size / 4;
     rt->jit->stack_limit = rt->stack_top > size ? rt->stack_top - size : 0;
+#if JJ_WIN
+    {
+        uintptr_t limit = rt->jit->stack_limit;
+
+        limit = limit > JIT_STACK_BELOW ? limit - JIT_STACK_BELOW : 0;
+        /* WebAssembly goes on to the engine's own limit */
+        if (QJS_WASM && rt->stack_limit < limit)
+            limit = rt->stack_limit;
+        jit_stack_ready(limit);
+    }
+#endif
 }
 
 /* The runtime belongs to this thread now. */
@@ -77,7 +108,7 @@ static void js_jit_no_ta_stores(JSRuntime *rt)
 
 /* JSValue thunk(ctx, callee, this, argv, count, entry): from C into compiled code. The marker word 1 below its frame pointer ends the walk over
    compiled frames. */
-static __attribute__((naked, noinline)) JSValue jit_thunk(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t n, const void *entry)
+static __attribute__((naked, noinline)) JSValue JJ_CC jit_thunk(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t n, const void *entry)
 {
 #if defined(__x86_64__)
     __asm__ volatile(
@@ -285,7 +316,7 @@ static void js_jit_stop(JSRuntime *rt)
         return;
     J->mode = JS_JIT_OFF;
     for (i = 0; i < JIT_JOBS; i++)
-        J->jobs[i].in.cancelled = 1;
+        jit_cancel(&J->jobs[i].in);
     if (J->threaded) {
         pthread_mutex_lock(&J->lock);
         J->quit = 1;

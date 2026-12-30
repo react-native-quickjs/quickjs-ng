@@ -15,6 +15,11 @@
 #include "quickjs-jit.h"
 #include "quickjs.h"
 #include "quickjs-regvm.h"
+#if defined(_WIN32)
+/* words of 16-bit compilers that <windows.h> defines as nothing */
+#undef near
+#undef far
+#endif
 
 #ifndef likely
 #define likely(x) __builtin_expect(!!(x), 1)
@@ -228,12 +233,21 @@ typedef struct JJFast {
     const void *address;            /* where its address is kept */
     const void *data;               /* the value the host gave the function */
     const void *receiver;           /* the template `this` has to come from, or NULL */
+    const void *receiver_at;        /* where the function keeps that */
     uint32_t depth;                 /* of that */
     uint8_t result, n, nvalues;     /* JFT_*; the C arguments; those of the call in JS, which come after `this` */
-    uint8_t args[14];
+    uint8_t bigint;                 /* its 64-bit integers are BigInts in JS */
+    uint16_t stack;                 /* bytes of arguments that C wants on the stack, a multiple of 16 */
+    uint16_t room;                  /* words it needs besides its arguments as values: those bytes, and what is kept behind the values */
+    uint8_t args[JJ_MAX_CALL_ARGS + 2];
+    int16_t at[JJ_MAX_CALL_ARGS + 2];       /* the number of the argument's register among those of its kind, or JJ_FAST_STACK + where on the stack it is */
 } JJFast;
+void jj_fast_places(JJFast *f);     /* fills in `at` and `stack` */
+#define JJ_FAST_STACK   256
 #define JJ_MAX_FAST     256
+#define JJ_FAST_EACH    64          /* entries of one function that are looked at */
 #define JJ_FAST_AREA    64          /* what such a call needs behind its arguments, without the strings */
+#define JJ_FAST_BOXED(f) ((f)->result == JFT_PTR || ((f)->bigint && ((f)->result == JFT_I64 || (f)->result == JFT_U64)))   /* the result may become an object */
 #endif
 
 typedef struct JJCallee {
@@ -441,7 +455,7 @@ typedef struct JJLayout {
     uint64_t canon_nan;
 #if QJS_EMBED
     const void *host_state;
-    int32_t off_hs_ctx, off_hs_slot, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain;
+    int32_t off_hs_ctx, off_hs_slot, off_ctx_host, off_host_data, off_tpl_depth, off_tpl_chain, off_big_len, off_big_tab;
     uint16_t cls_host, cls_host_data, cls_host_fn;
 #endif
     uint8_t has_sse41;
@@ -516,12 +530,16 @@ typedef struct JJInput {
     double few;                     /* and in what runs less often than this, long sequences are calls of routines that all code of the file shares */
     double seen, within;            /* how many of the instructions that ran are of this code; what an earlier compile of it found, or 0 */
     int inline_floor;               /* how far small functions, which are inlined without one, may go below it */
-    volatile uint32_t cancelled;
+    uint32_t cancelled;             /* set by the engine's thread while the compile thread looks at it: see jit_cancel */
     int link;                       /* the code is for another process: addresses and atoms are read from a table the loader fills */
     int novec;                      /* the vectors did not fit into the registers */
     int verify, dump, exit_every;   /* debug builds */
     void *log;                      /* the FILE the graph is printed to; NULL: stderr */
 } JJInput;
+
+/* The compile gives up at its next look. Nothing else is passed along with it, so no order is needed. */
+static inline void jit_cancel(JJInput *in) { __atomic_store_n(&in->cancelled, 1, __ATOMIC_RELAXED); }
+static inline bool jit_cancelled(const JJInput *in) { return __atomic_load_n(&in->cancelled, __ATOMIC_RELAXED) != 0; }
 #define JJ_NO_OSR 0xffffffffu
 
 /* ---- graph ---- */
@@ -574,6 +592,7 @@ enum {
     X(WFM, R_F64, E_ANY, 0, 0) /* in[0] op the number at in[1] + in[2] or none + aux; type: JWB_* */ \
     X(WIM, R_PTR, E_ANY, 0, 0) /* the same for integers; type: JA_*, 16 for 64 bits */ \
     X(WRM, R_NONE, E_ANY, E_ANY | E_KEEP, 0) /* number at in[0] + in[2] or none + aux: op in[1]; type: JA_*, 16 for 64 bits */ \
+    X(WAT, R_I32, E_ANY, E_ANY | E_KEEP, 0) /* atomic: address or none, operand, what to put there instead of it; type: JWAT_*, log2 of the size << 4 */ \
     X(WFC, R_F64, 0, 0, OF_PURE) /* a constant in a register; aux: its number */ \
     X(WLEA, R_I32, 0, 0, OF_PURE) /* (in[0] << type) + in[1] or none + aux; type 16: 64 bits */ \
     X(WBOUND, R_NONE, 0, E_KEEP, 0) /* address or none: with aux added it is not above the size of the memory */ \
@@ -872,6 +891,7 @@ int jj_grow(JJArena *a, void *vec, size_t elem, uint32_t need);
     ((vec)->n < (vec)->cap || jj_grow(a, vec, sizeof((vec)->v[0]), (vec)->n + 1) ? ((vec)->v[(vec)->n++] = (__VA_ARGS__), 1) : 0)
 
 #if QJS_WASM
+enum { JWAT_LOAD, JWAT_STORE, JWAT_ADD, JWAT_SUB, JWAT_AND, JWAT_OR, JWAT_XOR, JWAT_XCHG, JWAT_CMPXCHG, JWAT_FENCE };      /* atomic operations: the groups of JWA_*, and JWA_FENCE */
 /* Kinds in memory: how wide, and how the rest of the register is filled: with the sign up to 32 bits (S), or to all 64 (L). */
 enum { JWM_8U, JWM_8S, JWM_8L, JWM_16U, JWM_16S, JWM_16L, JWM_32, JWM_32L, JWM_64, JWM_F32, JWM_F64, JWM_V128, JWM_FIXED = 0x100 /* nobody changes it */, JWM_TRAPS = 0x200 /* it may be outside the memory */, JWM_CROSS = 0x1000 /* a store of
        arm64 that may cross its end */ };
@@ -1119,7 +1139,7 @@ enum {
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,
-    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED, JH_STR_STEP, JH_BIG_AS,
+    JH_LEQ, JH_NEW_ARRAY, JH_MAP_GET, JH_MAP_HAS, JH_HAS_OWN, JH_HAS_OWN_OF, JH_GEN_NEXT, JH_MAPIT_NEXT, JH_MAP_PAIR, JH_MAP_STEP, JH_CODE_POINT, JH_EMPTY_STR, JH_NUM_IS, JH_IN, JH_ITER_PLAIN, JH_RE_MATCH, JH_RE_RUN, JH_RE_LIT, JH_FLAT, JH_SLICE, JH_SPLICE, JH_ADD_VAR, JH_ADD_CELL, JH_OWN_VAR, JH_OWN_CELL, JH_OWN_NONE, JH_CONCAT, JH_INDEX_OF, JH_SHIFT, JH_SUBSTR, JH_SUBSTR_HERE, JH_EVAL_NAME, JH_STR_HAS, JH_STR_CURSOR, JH_PARSE_INT, JH_STR_ADD, JH_STR_KEEP, JH_REST_PARAM, JH_ARGS_FROM, JH_DELEGATE, JH_SORT_TAKE, JH_CALL_PASSED, JH_CONSTRUCT_PASSED, JH_STR_STEP, JH_BIG_AS, JH_FAST_BOX,
     /* double functions */
     JH_FMOD, JH_POW, JH_FLOOR, JH_CEIL, JH_TRUNC, JH_RINT, JH_JSROUND, JH_FMIN, JH_FMAX,
     /* regexp matchers */
@@ -1127,6 +1147,9 @@ enum {
     /* from the seldom taken parts of the code: these keep every register but the two scratch ones, see jit_keep_stub */
     JH_K_POLL, JH_K_STORE_SLOT, JH_K_STORE_ELEM, JH_K_SET_VAR, JH_K_SEQ, JH_K_LEQ, JH_K_TRUTHY, JH_K_TYPEOF, JH_K_TYPEOF_IS, JH_K_FLAT, JH_K_GROW, JH_K_ELEM_OR, JH_K_SLOT_OR, JH_K_NOTE,
     JH_K_WHOLE, JH_K_WIDE,
+#if JJ_HOST_STUB
+    JH_HOST,        /* what everybody calls is called through this one: jit_host_stub */
+#endif
     JH_COUNT
 };
 /*

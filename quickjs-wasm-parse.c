@@ -553,15 +553,16 @@ int jw_defaults(const JWType *t)
 
 static JWLimits limits(JWRd *r, uint32_t cap, const char *too_large)
 {
-    JWLimits l = { 0, 0, 0, 0 };
+    JWLimits l = { 0 };
     uint32_t f = jw_u8(r);
     uint64_t min, max, top = f & 4 ? 1ull << 48 : cap;
 
-    if (r->err == NULL && (f > 7 || (f & 2))) {
+    if (r->err == NULL && (f > 7 || ((f & 2) && cap == 0) || (f & 3) == 2)) {
         r->p--;
-        jw_fail(r, f <= 7 ? "shared memory is not supported" : "malformed limits flags");
+        jw_fail(r, f > 7 ? "malformed limits flags" : cap == 0 ? "a table cannot be shared" : "shared memory must have maximum");
         return l;
     }
+    l.threads = f >> 1 & 1;
     l.has_max = f & 1;
     l.wide = f >> 2 & 1;
     min = l.wide ? jw_u64(r) : jw_u32(r);

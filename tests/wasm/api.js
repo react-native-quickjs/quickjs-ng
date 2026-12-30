@@ -111,7 +111,8 @@ const empty = new Mod().bytes();
 
 // descriptors
 {
-  for (const d of [undefined, 1, {}, { initial: -1 }, { initial: 2 ** 32 }, { initial: 'x' }, { initial: 1, shared: true, maximum: 2 }]) throws(() => new Memory(d), TypeError);
+  for (const d of [undefined, 1, {}, { initial: -1 }, { initial: 2 ** 32 }, { initial: 'x' }, { initial: 1, shared: true }]) throws(() => new Memory(d), TypeError);
+  same(new Memory({ initial: 1, shared: true, maximum: 2 }).buffer instanceof SharedArrayBuffer, true);
   for (const d of [{ initial: 65537 }, { initial: 2, maximum: 1 }, { initial: 1, maximum: 65537 }]) throws(() => new Memory(d), RangeError);
   eq(new Memory({ initial: '1' }).buffer.byteLength, 65536);
   eq(new Memory({ initial: 0 }).buffer.byteLength, 0);
