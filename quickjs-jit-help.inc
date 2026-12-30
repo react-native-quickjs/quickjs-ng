@@ -2841,6 +2841,9 @@ static JSValue JJ_CC jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
                     return JS_UNDEFINED;
             } else if (regvm_get_elem_typed(p, i, &r)) {
                 return r;
+            } else if (js_is_bigint_array(p) && i < p->u.array.count) {
+                r = js_bigint_array_get(ctx, p, i);
+                return JS_VALUE_GET_TAG(r) == JS_TAG_SHORT_BIG_INT ? r : jit_out(ctx, r);
             }
         } else if (tk == JS_TAG_STRING || tk == JS_TAG_SYMBOL) {
             JSString *ks = JS_VALUE_GET_PTR(k);
@@ -2916,6 +2919,8 @@ static JSValue JJ_CC jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v
         JSObject *p = JS_VALUE_GET_OBJ(o);
         uint32_t i = (uint32_t)JS_VALUE_GET_INT(k);
 
+        if (js_bigint_array_put(p, i, v))
+            return JS_UNDEFINED;
         if (p->class_id == JS_CLASS_ARRAY && i == p->u.array.count && jit_array_end(ctx, p)) {
             JIT_ENTER(ctx, 3, o, k, v);
 

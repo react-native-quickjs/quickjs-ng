@@ -47008,6 +47008,27 @@ static uint8_t *REGVM_CC regvm_t_set_name(REGVM_ARGS)
     __attribute__((musttail)) return regvm_t_set_name_slow(REGVM_PASS);
 }
 
+/* The arrays of 64-bit BigInts. The value of an element is owned; most need no memory. */
+static inline bool js_is_bigint_array(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_BIG_INT64_ARRAY || p->class_id == JS_CLASS_BIG_UINT64_ARRAY;
+}
+
+static JSValue js_bigint_array_get(JSContext *ctx, JSObject *p, uint32_t idx)
+{
+    return p->class_id == JS_CLASS_BIG_INT64_ARRAY ? JS_NewBigInt64(ctx, p->u.array.u.int64_ptr[idx]) :
+        JS_NewBigUint64(ctx, p->u.array.u.uint64_ptr[idx]);
+}
+
+/* The store of a BigInt held in the value itself to an element that such an array has: whether it was made. */
+static bool js_bigint_array_put(JSObject *p, uint32_t idx, JSValue v)
+{
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_SHORT_BIG_INT || !js_is_bigint_array(p) || idx >= p->u.array.count || typed_array_is_immutable(p))
+        return false;
+    p->u.array.u.int64_ptr[idx] = JS_VALUE_GET_SHORT_BIG_INT(v);
+    return true;
+}
+
 /* Element fast paths: an int index into a typed array, or an in-bounds store
    into a dense array. Returns 1 when it did the whole operation. */
 static inline __attribute__((always_inline)) int
@@ -47167,7 +47188,8 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_rest(REGV
    value is emptied, which a borrowing register has no part in, so they share the rest. */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_typed(REGVM_ARGS)
 {
-    if (likely(regvm_put_elem_typed(JS_VALUE_GET_OBJ(FR(T_REG(1))), JS_VALUE_GET_INT(FR(T_REG(3))), FR(T_REG(5)))))
+    if (likely(regvm_put_elem_typed(JS_VALUE_GET_OBJ(FR(T_REG(1))), JS_VALUE_GET_INT(FR(T_REG(3))), FR(T_REG(5)))) ||
+        js_bigint_array_put(JS_VALUE_GET_OBJ(FR(T_REG(1))), JS_VALUE_GET_INT(FR(T_REG(3))), FR(T_REG(5))))
         T_NEXT(T_SZ_RRR);
     __attribute__((musttail)) return regvm_t_put_element_rest(REGVM_PASS);
 }
@@ -48341,6 +48363,15 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
                 T_SET_NEXT_B(d, tv, T_SZ_RRR);
             }
         }
+    }
+    if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_INT && js_is_bigint_array(JS_VALUE_GET_OBJ(recv)) &&
+        (uint32_t)JS_VALUE_GET_INT(k) < JS_VALUE_GET_OBJ(recv)->u.array.count) {
+        JSValue bv = js_bigint_array_get(ctx, JS_VALUE_GET_OBJ(recv), JS_VALUE_GET_INT(k));
+
+        AOT_PROF_ELEM(f->b, JS_UNDEFINED, 1);
+        if (unlikely(JS_IsException(bv)))
+            T_FAIL();
+        T_SET_NEXT_P(d, bv, T_SZ_RRR);
     }
     if (likely(JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(k) == JS_TAG_STRING)) {
         /* A key that is an atom's own string (what for-in and property-name tables yield) names its
