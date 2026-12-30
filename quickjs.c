@@ -138959,6 +138959,12 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
         JSObject *p = JS_VALUE_GET_OBJ(resolution), *proto = p->shape->proto;
         JSShapeProperty *prs;
         JSProperty *pr;
+#if QJS_REGVM
+        JSLookEntry *le = p->class_id == JS_CLASS_PROMISE ? NULL : js_look(ctx->rt, p, JS_ATOM_then);
+
+        if (le != NULL && le->kind == JS_LOOK_ABSENT)
+            goto done;
+#endif
 
         /* an ordinary promise has the `then` of its prototype */
         if (p->class_id == JS_CLASS_PROMISE && p->shape->prop_count == 0 && proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_PROMISE]) &&
@@ -139316,6 +139322,13 @@ static JSValue js_promise_resolve(JSContext *ctx, JSValueConst this_val,
     JSValue result_promise, resolving_funcs[2], ret;
     bool is_reject = magic;
 
+    if (likely(!is_reject && !JS_IsObject(argv[0]) && JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT &&
+               JS_VALUE_GET_OBJ(this_val) == JS_VALUE_GET_OBJ(ctx->promise_ctor))) {
+        result_promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+        if (!JS_IsException(result_promise))
+            fulfill_or_reject_promise(ctx, result_promise, argv[0], false);
+        return result_promise;
+    }
     if (!JS_IsObject(this_val))
         return JS_THROW_V8(ctx, TYPE, "not an object", "PromiseResolve called on non-object", JS_UNDEFINED, JS_UNDEFINED);
     if (!is_reject && js_promise_of(argv[0]) != NULL) {
