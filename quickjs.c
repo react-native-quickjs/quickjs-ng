@@ -8125,6 +8125,8 @@ static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cel
 } while (0)
 #define Y_CELL_HELD 2           /* JSVarRef.is_lexical of a cell only compiled code held, whose value's nursery cell does not count it now */
 static inline JSContext *js_autoinit_get_realm(JSProperty *pr);
+static inline bool js_is_settle_class(JSClassID id) { return id == JS_CLASS_PROMISE_RESOLVE_FUNCTION || id == JS_CLASS_PROMISE_REJECT_FUNCTION; }
+static inline JSValue js_settle_holds(const JSObject *p);
 static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
 {
     YNursery *yn = Y_NUR_OF(c);
@@ -8181,6 +8183,8 @@ static inline void y_promote_cell(JSObject *p) {
             js_dup(bf->argv[j]);
     } else if (p->class_id == JS_CLASS_PROMISE && p->u.promise.state != JS_PROMISE_PENDING) {
         js_dup(p->u.promise.u.result);
+    } else if (js_is_settle_class(p->class_id)) {
+        js_dup(js_settle_holds(p));
     }
     JS_REF_COUNT(sh)++;
     list_add_tail(&p->header.link, &yn->rt->gc_obj_list);
@@ -8221,7 +8225,7 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION ||
-         ((JSObject *)p)->class_id == JS_CLASS_PROMISE) && Y_IS((void *)p))
+         ((JSObject *)p)->class_id == JS_CLASS_PROMISE || js_is_settle_class(((JSObject *)p)->class_id)) && Y_IS((void *)p))
         y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
@@ -18431,6 +18435,8 @@ static void y_collect(JSRuntime *rt)
                 sp = y_slot_queue(yn, stk, &q, bf->argv[j], sp, stay);
         } else if (p->class_id == JS_CLASS_PROMISE && p->u.promise.state != JS_PROMISE_PENDING) {
             sp = y_slot_queue(yn, stk, &q, p->u.promise.u.result, sp, stay);
+        } else if (js_is_settle_class(p->class_id)) {
+            sp = y_slot_queue(yn, stk, &q, js_settle_holds(p), sp, stay);
         }
         JS_REF_COUNT(sh)++;
         if (stay)
@@ -117381,7 +117387,7 @@ static void js_bound_function_fill(JSContext *ctx, JSObject *p, JSValueConst thi
    path reads runs code. Returns 0 when the cache does not apply (nothing was done), 1 with the function in *out, -1 on an
    exception. `argc` is at least 1. */
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
-/* A bound function or a promise in the nursery, in the cells of function objects. A component's callbacks are bound and dropped with it, and one that is
+/* A bound function, a promise or a function that settles one in the nursery, in the cells of function objects. A component's callbacks are bound and dropped with it, and one that is
    old keeps all it names alive until a collection of cycles; most promises are settled and forgotten soon. The cell counts nothing. NULL when the
    nursery declines. */
 static JSObject *js_young_other(JSContext *ctx, JSShape *sh, uint32_t words, JSClassID class_id)
@@ -138392,6 +138398,14 @@ typedef struct JSPromiseFunctionData {
     bool already_resolved;
 } JSPromiseFunctionData;
 
+/* The one reference of a function that settles a promise: the resolve function has the promise, the reject function that goes with it has the resolve function. */
+static inline JSValue js_settle_holds(const JSObject *p)
+{
+    const JSPromiseFunctionData *d = p->u.promise_function_data;
+
+    return d == NULL ? JS_UNDEFINED : d->resolve == p ? d->promise : JS_MKPTR(JS_TAG_OBJECT, d->resolve);
+}
+
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
 {
     JSObject *p = js_promise_of(promise);
@@ -138756,6 +138770,24 @@ static JSValue js_settle_function(JSContext *ctx, JSValueConst promise, JSObject
         ctx->settle_shape = sh = js_dup_shape(JS_VALUE_GET_OBJ(obj)->shape);
         JS_FreeValue(ctx, obj);
     }
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    p = js_young_other(ctx, sh, words, class_id);
+    if (likely(p != NULL)) {
+        /* it counts nothing it names: neither the name, which is an atom, nor the promise */
+        p->prop[0].u.value = js_int32(1);
+        p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[JS_ATOM_empty_string]);
+        if (resolve != NULL) {
+            d = resolve->u.promise_function_data;
+        } else {
+            d = js_object_record(p);
+            d->promise = unsafe_unconst(promise);
+            d->resolve = p;
+            d->already_resolved = false;
+        }
+        p->u.promise_function_data = d;
+        return js_young_result(JS_MKPTR(JS_TAG_OBJECT, p));
+    }
+#endif
     obj = JS_NewObjectFromShapeCapExtra(ctx, js_dup_shape(sh), class_id, NULL, 0, words);
     if (JS_IsException(obj))
         return obj;
@@ -138791,20 +138823,12 @@ static int js_create_resolving_functions(JSContext *ctx, JSValue *resolving_func
 
 static void js_promise_resolve_function_finalizer(JSRuntime *rt, JSValueConst val)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(val);
-    JSPromiseFunctionData *d = p->u.promise_function_data;
-
-    if (d != NULL)
-        JS_FreeValueRT(rt, d->resolve == p ? d->promise : JS_MKPTR(JS_TAG_OBJECT, d->resolve));
+    JS_FreeValueRT(rt, js_settle_holds(JS_VALUE_GET_OBJ(val)));
 }
 
 static void js_promise_resolve_function_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
 {
-    JSObject *p = JS_VALUE_GET_OBJ(val);
-    JSPromiseFunctionData *d = p->u.promise_function_data;
-
-    if (d != NULL)
-        JS_MarkValue(rt, d->resolve == p ? d->promise : JS_MKPTR(JS_TAG_OBJECT, d->resolve), mark_func);
+    JS_MarkValue(rt, js_settle_holds(JS_VALUE_GET_OBJ(val)), mark_func);
 }
 
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
