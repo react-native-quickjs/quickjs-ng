@@ -2890,6 +2890,63 @@ TEST_F(CDPHostTest, TheTextOfAnExceptionDoesNotRepeatIt) {
 }
 
 /* DevTools forgets the pieces that come before the end of the progress. */
+// With `stops_on_demand` nothing has stops before a session asks for them, and they stay when it goes.
+TEST(CDPOnDemandTest, StopsComeWithTheFirstDebugger) {
+  JSRuntime *rt = JS_NewRuntime();
+  JSContext *ctx = JS_NewContext(rt);
+  std::vector<std::string> sent;
+  QJSCDPClient client = {};
+  client.opaque = &sent;
+  client.send = [](void *opaque, void *, const char *json, size_t len) {
+    static_cast<std::vector<std::string> *>(opaque)->emplace_back(json, len);
+  };
+  client.stops_on_demand = true;
+  QJSCDPAgent *agent = qjs_cdp_new_agent(rt, &client);
+  QJSCDPContextInfo info = {};
+  info.id = info.group = 1;
+  ASSERT_NE(qjs_cdp_context_created(agent, ctx, &info), 0);
+  auto run = [&](const char *name) {
+    const std::string source = "function f() {\n  return 1;\n}\nf()";
+    JSValue v = JS_Eval(ctx, source.c_str(), source.size(), name, JS_EVAL_TYPE_GLOBAL);
+    EXPECT_FALSE(JS_IsException(v));
+    JS_FreeValue(ctx, v);
+  };
+  auto tell = [](QJSCDPSession *s, const char *m) { qjs_cdp_dispatch(s, m, strlen(m)); };
+  // the number of places in the script of that name
+  auto stops = [&](const char *name) {
+    for (const auto &m : sent) {
+      const size_t at = m.find("\"scriptId\":\"");
+      if (m.find("Debugger.scriptParsed") == std::string::npos || m.find(name) == std::string::npos || at == std::string::npos) continue;
+      JSDebugStop *list = nullptr;
+      const int n = JS_GetDebugStops(ctx, (uint32_t)atoi(m.c_str() + at + 12), &list);
+      js_free(ctx, list);
+      return n;
+    }
+    return -1;
+  };
+  run("before.js");
+  QJSCDPSession *s = qjs_cdp_connect(agent, 1, &sent, nullptr, true);
+  tell(s, R"J({"id":1,"method":"Runtime.enable"})J");
+  run("no-debugger.js");
+  tell(s, R"J({"id":2,"method":"Debugger.enable"})J");
+  run("with.js");
+  EXPECT_EQ(stops("before.js"), 0);
+  EXPECT_EQ(stops("no-debugger.js"), 0);
+  EXPECT_GT(stops("with.js"), 0);
+  qjs_cdp_disconnect(s);
+  run("after.js");
+  sent.clear();
+  s = qjs_cdp_connect(agent, 1, &sent, nullptr, true);
+  tell(s, R"J({"id":1,"method":"Debugger.enable"})J");
+  EXPECT_GT(stops("with.js"), 0);
+  EXPECT_GT(stops("after.js"), 0);
+  qjs_cdp_disconnect(s);
+  qjs_cdp_remove_context(agent, ctx);
+  qjs_cdp_free(agent);
+  JS_FreeContext(ctx);
+  JS_FreeRuntime(rt);
+}
+
 TEST_F(CDPHostTest, ASnapshotIsReadyBeforeItsFirstPiece) {
   run("var many = []; for (let i = 0; i < 40000; i++) many.push({ i, name: 'n' + i })");
   ask(R"J({"id":1,"method":"HeapProfiler.enable"})J");

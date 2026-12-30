@@ -817,7 +817,8 @@ static int on_statement(
     int flags, void *opaque);
 
 static void update_tracing(QJSCDPAgent *agent) {
-  bool on = !JS_KeepsScripts(agent->rt);
+  /* a runtime without the texts could not give code its stops back, so they stay */
+  bool on = !JS_KeepsScripts(agent->rt) && (agent->tracing || !agent->client.stops_on_demand);
   for (const Session *s = agent->sessions; s; s = s->next) on |= !s->dead && (s->debugger_enabled || s->coverage);
   if (on == agent->tracing) return;
   agent->tracing = on;

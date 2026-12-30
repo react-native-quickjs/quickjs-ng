@@ -766,7 +766,8 @@ QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
   agent->keep_messages = true;
   agent->max_stacks = MAX_ASYNC_STACKS;
   /* else nothing is done before a frontend asks for something: what the agent needs then the runtime remembers */
-  agent->knows = agent->tracing = !JS_KeepsScripts(rt);
+  agent->knows = !JS_KeepsScripts(rt);
+  agent->tracing = agent->knows && !client->stops_on_demand;
   js_mutex_init(&agent->lock);
   js_cond_init(&agent->cond);
   agent->next_agent = agents;

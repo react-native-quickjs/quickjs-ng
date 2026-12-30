@@ -236,6 +236,11 @@ typedef struct QJSCDPClient {
      own shell sends it. Browsers and node send "Uncaught" and the exception
      beside it, and frontends put the two together. */
   bool message_in_text;
+  /* For a runtime that does not keep its scripts. True: code gets places to
+     stop at only from the first session on that enables the debugger or asks
+     for coverage, and not from the start; until then it is compiled as if there
+     were no agent. The debugger can not stop in what was compiled before. */
+  bool stops_on_demand;
 } QJSCDPClient;
 
 /* To be called before anything is compiled, as qjs_cdp_new(), if the runtime
