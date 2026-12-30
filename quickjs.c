@@ -121221,6 +121221,55 @@ static int js_array_sort_numeric(JSContext *ctx, JSValueConst obj, int64_t len,
     return 1;
 }
 
+#if !QJS_PACKED_ARRAYS
+/* The elements of an ordinary array without holes; NULL for any other value. */
+static const JSValue *js_array_plain_values(JSValueConst v, uint32_t *n)
+{
+    const JSObject *p;
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return NULL;
+    p = JS_VALUE_GET_OBJ(v);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || p->holey || JS_VALUE_GET_TAG(p->prop[0].u.value) != JS_TAG_INT ||
+        (uint32_t)JS_VALUE_GET_INT(p->prop[0].u.value) != p->u.array.count)
+        return NULL;
+    *n = p->u.array.count;
+    return *n != 0 ? JS_ARR_VALS_RD(p) : (const JSValue *)p;
+}
+
+/* `flat()` one level deep with a short result, when no program can take part in it. JS_UNINITIALIZED: it is another case. */
+static JSValue js_array_flat_short(JSContext *ctx, JSValueConst obj)
+{
+    JSValueConst t[64];
+    const JSValue *v, *w;
+    uint32_t n, m, i, k, at = 0;
+
+    v = js_array_plain_values(obj, &n);
+    if (v == NULL || n > countof(t) || !js_array_species_is_default(ctx, obj))
+        return JS_UNINITIALIZED;
+    for (i = 0; i < n; i++) {
+        if (JS_VALUE_GET_TAG(v[i]) != JS_TAG_OBJECT) {
+            if (at == countof(t) || JS_VALUE_GET_TAG(v[i]) == JS_TAG_UNINITIALIZED)
+                return JS_UNINITIALIZED;
+            t[at++] = v[i];
+            continue;
+        }
+        if (JS_VALUE_GET_OBJ(v[i])->class_id == JS_CLASS_PROXY)
+            return JS_UNINITIALIZED;
+        m = 1;
+        w = JS_VALUE_GET_OBJ(v[i])->class_id == JS_CLASS_ARRAY ? js_array_plain_values(v[i], &m) : &v[i];
+        if (w == NULL || m > countof(t) - at)
+            return JS_UNINITIALIZED;
+        for (k = 0; k < m; k++) {
+            if (JS_VALUE_GET_TAG(w[k]) == JS_TAG_UNINITIALIZED)
+                return JS_UNINITIALIZED;
+            t[at++] = w[k];
+        }
+    }
+    return js_create_array(ctx, (int)at, t);
+}
+#endif
+
 static JSValue js_array_flatten(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv, int map)
 {
@@ -121229,6 +121278,13 @@ static JSValue js_array_flatten(JSContext *ctx, JSValueConst this_val,
     int64_t sourceLen;
     int depthNum;
 
+#if !QJS_PACKED_ARRAYS
+    if (!map && (argc == 0 || JS_IsUndefined(argv[0]))) {
+        arr = js_array_flat_short(ctx, this_val);
+        if (!JS_IsUninitialized(arr))
+            return arr;
+    }
+#endif
     arr = JS_UNDEFINED;
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &sourceLen, obj))
