@@ -17448,6 +17448,28 @@ static void free_function_object(JSRuntime *rt, JSObject *p, JSFreeAcc *acc)
         js_free_block_flat(rt, p);
 }
 
+static void js_promise_finalizer(JSRuntime *rt, JSValueConst val);
+
+/* The same for a promise that has no properties and no weak references. */
+static void free_promise_object(JSRuntime *rt, JSObject *p, JSFreeAcc *acc)
+{
+    JSShape *sh = p->shape;
+
+    if (likely(p->u.promise.state != JS_PROMISE_PENDING)) {
+        JSValue v = p->u.promise.u.result;
+
+        if (JS_VALUE_HAS_REF_COUNT(v) && js_drop(v))
+            js_free_value_rt(rt, v);
+    } else {
+        js_promise_finalizer(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+    }
+    if (p->prop_inline_cap == 0)
+        js_free_rt(rt, p->prop);
+    js_free_shape(rt, sh);
+    remove_gc_object(&p->header);
+    js_free_block_acc(rt, p, acc);
+}
+
 static void free_gc_object(JSRuntime *rt, JSGCObjectHeader *gp)
 {
     switch(JS_GC_TYPE(gp)) {
@@ -17654,8 +17676,31 @@ static inline bool js_drc_park_array_class(JSObject *p)
     }
 }
 
+static no_inline void js_drc_zero_other(JSRuntime *rt, JSValue v);
+
 /* Park 'v' after its ref_count has reached zero. */
 static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
+{
+#if !defined(Y_NOFREE) && !defined(QJS_DRC_STATS)
+    if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)) {
+        JSObject *p = JS_VALUE_GET_OBJ(v);
+
+        if (Y_YOUNG(p))
+            return;
+        /* the usual objects stay on their list, see js_drc_zero_other */
+        if (likely(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !JS_GC_ENROLLED(p) && !JS_GC_IN_ZCT(p) && !rt->drc_in_reconcile &&
+                   (p->class_id == JS_CLASS_OBJECT || js_drc_park_array_class(p)) && js_drc_zarray && rt->zpark_len < rt->zpark_cap && !Y_IS(p))) {
+            rt->zpark[rt->zpark_len++] = (JSGCObjectHeader *)p;
+            JS_GC_IN_ZCT(p) = 1;
+            rt->zct_nobj++;
+            return;
+        }
+    }
+#endif
+    js_drc_zero_other(rt, v);
+}
+
+static no_inline void js_drc_zero_other(JSRuntime *rt, JSValue v)
 {
     uint32_t tag = JS_VALUE_GET_TAG(v);
 #ifndef Y_NOFREE
@@ -18745,6 +18790,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
                 free_tree(rt, (JSObject *)p, &facc);
             else if (((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
                 free_function_object(rt, (JSObject *)p, &facc);
+            else if (((JSObject *)p)->class_id == JS_CLASS_PROMISE && !((JSObject *)p)->has_weak_ref && ((JSObject *)p)->shape->prop_count == 0)
+                free_promise_object(rt, (JSObject *)p, &facc);
             else
                 free_gc_object(rt, p);
             GC_TRACE_ONE(t0);
