@@ -445,6 +445,7 @@ static void gcp_start(JSRuntime *rt)
         return;
     gcp_began(rt);
     js_look_release(rt);
+    js_texts_release(rt);
     rt->gcp.searches++;
     rt->gco.seldom = gcp_seldom(rt);
     rt->gco.whole = rt->gco.made + rt->gco.taken;

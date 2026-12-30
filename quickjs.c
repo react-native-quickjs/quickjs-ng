@@ -1369,6 +1369,12 @@ struct JSRuntime {
     JSPutAddEntry *put_add_cache;
     struct JSEvalKept *evals;       /* programs of `eval` and `new Function` that were asked for more than once, or NULL */
     struct JSEvalKept *eval_keep;   /* the entry the next compilation is for, or NULL */
+    struct JSString *sb_spare;      /* a string buffer that begins empty takes this one, of SB_SPARE_LEN characters, and gives it back */
+    struct JSONShapeCache *json_places; /* the shape cache of JSON.parse between two calls, JSON_PLACES of them */
+    JSAtom *json_names;             /* and its names */
+    uint32_t json_serial;           /* of the call */
+    struct JSONWalks *json_walks;   /* what JSON.stringify found about the shapes of objects */
+    struct JSTagText *tag_texts;    /* what Object.prototype.toString makes of a name */
     struct JSLookEntry *look_cache; /* named reads by receiver shape and atom (see js_look) */
     /* Moves when the set of properties of any object used as a prototype changes, or its prototype does: a cached walk of a
        prototype chain holds while it is unchanged. Overwriting a prototype's data property does not move it. */
@@ -4385,6 +4391,8 @@ static bool js_look_release(JSRuntime *rt);
 static inline bool js_look_release(JSRuntime *rt) { return false; }
 #endif
 static void js_free_shape_null(JSRuntime *rt, JSShape *sh);
+static void js_texts_release(JSRuntime *rt);
+static void js_tag_texts_release(JSRuntime *rt);
 static inline JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p,
                                                  JSAtom atom);
 /* The properties of `sh` are about to change where it stands, at the same address: the stub cache's entries that name it retire. */
@@ -8994,6 +9002,9 @@ void JS_FreeRuntime(JSRuntime *rt)
             js_free_rt(rt, p);
         }
     }
+    js_free_rt(rt, rt->sb_spare);
+    js_free_rt(rt, rt->json_walks);
+    js_free_rt(rt, rt->tag_texts);
     js_free_rt(rt, rt->atom_array);
     js_free_rt(rt, rt->atom_hash);
     js_free_rt(rt, rt->weak_tab.key);
@@ -12219,7 +12230,42 @@ typedef struct StringBuffer {
     int size;
     int is_wide_char;
     int error_status;
+    bool spare;         /* `str` is the runtime's */
 } StringBuffer;
+
+#define SB_SPARE_LEN 960
+
+/* Give the runtime its block back, or free the string. */
+static void string_buffer_drop(StringBuffer *s)
+{
+    if (s->spare && s->str != NULL && s->ctx->rt->sb_spare == NULL)
+        s->ctx->rt->sb_spare = s->str;
+    else
+        js_free(s->ctx, s->str);
+    s->spare = false;
+    s->str = NULL;
+}
+
+/* The same characters in a block of their own with room for `size`, twice as wide with `widen`. */
+static JSString *string_buffer_move(StringBuffer *s, int size, bool widen)
+{
+    JSString *str = js_alloc_string(s->ctx, size, widen);
+    int i;
+
+    if (unlikely(!str))
+        return NULL;
+#ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
+    list_del(&str->link);       /* string_buffer_end links it */
+#endif
+    if (widen) {
+        for (i = 0; i < s->len; i++)
+            str16(str)[i] = str8(s->str)[i];
+    } else {
+        memcpy(str8(str), str8(s->str), s->len);
+    }
+    string_buffer_drop(s);
+    return str;
+}
 
 /* It is valid to call string_buffer_end() and all string_buffer functions even
    if string_buffer_init() or another string_buffer function returns an error.
@@ -12233,6 +12279,15 @@ static int string_buffer_init2(JSContext *ctx, StringBuffer *s, int size,
     s->len = 0;
     s->is_wide_char = is_wide;
     s->error_status = 0;
+    s->spare = size == 0 && !is_wide;
+    if (s->spare) {
+        /* nobody knows how long it gets: most fit into the block that is always there, and are copied once */
+        s->size = size = SB_SPARE_LEN;
+        s->str = ctx->rt->sb_spare;
+        ctx->rt->sb_spare = NULL;
+        if (likely(s->str != NULL))
+            return 0;
+    }
     s->str = js_alloc_string(ctx, size, is_wide);
     if (unlikely(!s->str)) {
         s->size = 0;
@@ -12252,14 +12307,12 @@ static inline int string_buffer_init(JSContext *ctx, StringBuffer *s, int size)
 
 static void string_buffer_free(StringBuffer *s)
 {
-    js_free(s->ctx, s->str);
-    s->str = NULL;
+    string_buffer_drop(s);
 }
 
 static int string_buffer_set_error(StringBuffer *s)
 {
-    js_free(s->ctx, s->str);
-    s->str = NULL;
+    string_buffer_drop(s);
     s->size = 0;
     s->len = 0;
     return s->error_status = -1;
@@ -12273,11 +12326,17 @@ static no_inline int string_buffer_widen(StringBuffer *s, int size)
     if (s->error_status)
         return -1;
 
-    str = js_realloc(s->ctx, s->str, sizeof(JSString) + (size << 1));
-    if (!str)
-        return string_buffer_set_error(s);
-    for(i = s->len; i-- > 0;) {
-        str16(str)[i] = str8(str)[i];
+    if (s->spare) {
+        str = string_buffer_move(s, size, true);
+        if (!str)
+            return string_buffer_set_error(s);
+    } else {
+        str = js_realloc(s->ctx, s->str, sizeof(JSString) + (size << 1));
+        if (!str)
+            return string_buffer_set_error(s);
+        for(i = s->len; i-- > 0;) {
+            str16(str)[i] = str8(str)[i];
+        }
     }
     s->is_wide_char = 1;
     s->size = size;
@@ -12303,7 +12362,7 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
         return string_buffer_widen(s, new_size);
     }
     new_size_bytes = sizeof(JSString) + (new_size << s->is_wide_char) + 1 - s->is_wide_char;
-    new_str = js_realloc(s->ctx, s->str, new_size_bytes);
+    new_str = s->spare ? string_buffer_move(s, new_size, false) : js_realloc(s->ctx, s->str, new_size_bytes);
     if (!new_str)
         return string_buffer_set_error(s);
     s->size = new_size;
@@ -12574,9 +12633,18 @@ static JSValue string_buffer_end(StringBuffer *s)
     if (s->error_status)
         return JS_EXCEPTION;
     if (s->len == 0) {
-        js_free(s->ctx, str);
-        s->str = NULL;
+        string_buffer_drop(s);
         return js_empty_string(s->ctx->rt);
+    }
+    if (s->spare) {
+        JSString *r = js_alloc_string(s->ctx, s->len, 0);
+
+        if (likely(r != NULL)) {
+            js_copy_short(str8(r), str8(str), s->len);
+            str8(r)[s->len] = 0;
+        }
+        string_buffer_drop(s);
+        return r != NULL ? JS_MKPTR(JS_TAG_STRING, r) : JS_EXCEPTION;
     }
     if (s->len < s->size) {
         /* smaller size so js_realloc should not fail, but OK if it does */
@@ -14718,6 +14786,7 @@ static void js_putadd_release(JSRuntime *rt)
 {
     uint32_t i;
     js_look_release(rt);
+    js_texts_release(rt);
     if (rt->priv_cache) {
         for (i = 0; i < (1u << JS_PRIV_BITS); i++) {
             JSShape *a = rt->priv_cache[i].shape;
@@ -65830,6 +65899,9 @@ typedef struct JSToken {
    add-transition. */
 #define JSON_KCACHE_N 256
 
+/* The caches are kept from one call to the next when no more places were used than this. */
+#define JSON_PLACES 8
+
 typedef struct JSONShapeCache {
     int n;              /* number of valid transitions (keys) */
     int cap;
@@ -65839,6 +65911,8 @@ typedef struct JSONShapeCache {
     uint8_t (*k16)[16]; /* k16[k]: a plain key of at most 14 bytes, its closing quote, zeros, and its length in byte 15 */
     uint32_t gen;       /* bumped whenever entries below n are dropped, so a reader can tell its entry k still holds */
     uint32_t objs;      /* objects begun */
+    uint32_t serial;    /* the call of the last one */
+    bool first;         /* that one was the first of its call: it can be of another kind than those of the call before */
     JSShape **shapes;   /* shapes[k] = shape after k keys; shapes[n] is valid */
 } JSONShapeCache;
 
@@ -65885,6 +65959,7 @@ typedef struct JSParseState {
     JSAtom *json_kcache;  /* JSON.parse: JSON_KCACHE_N recent keys by a hash of their bytes (each holds a count), allocated at the first key */
 
     /* JSON.parse shape-reuse cache, indexed by object nesting depth */
+    uint32_t json_serial;
     JSONShapeCache *json_shapes;
     int json_shapes_len;
     int json_shapes_cap;
@@ -117044,6 +117119,58 @@ static JSValue js_object_valueOf(JSContext *ctx, JSValueConst this_val,
     return JS_ToObject(ctx, this_val);
 }
 
+typedef struct JSTagText {
+    JSString *tag, *text;       /* each holds a count */
+} JSTagText;
+#define JS_TAG_TEXTS 16
+
+static void js_tag_texts_release(JSRuntime *rt)
+{
+    int i;
+
+    for (i = 0; i < JS_TAG_TEXTS; i++) {
+        JSTagText *t = &rt->tag_texts[i];
+
+        if (t->tag != NULL) {
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, t->tag));
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, t->text));
+            t->tag = t->text = NULL;
+        }
+    }
+}
+
+/* "[object " and the tag and "]"; the tag is taken over. The texts of names are kept, because there are few of them. */
+static JSValue js_tag_text(JSContext *ctx, JSValue tag)
+{
+    JSRuntime *rt = ctx->rt;
+    JSTagText *t;
+    JSString *p;
+    JSValue r;
+
+    if (JS_VALUE_GET_TAG(tag) != JS_TAG_STRING || JS_VALUE_GET_STRING(tag)->atom_type != JS_ATOM_TYPE_STRING ||
+        (rt->tag_texts == NULL && (rt->tag_texts = js_mallocz_rt(rt, JS_TAG_TEXTS * sizeof(*rt->tag_texts))) == NULL))
+        return JS_ConcatString3(ctx, "[object ", tag, "]");
+    p = JS_VALUE_GET_STRING(tag);
+    t = &rt->tag_texts[p->hash % JS_TAG_TEXTS];
+    if (likely(t->tag == p)) {
+        r = js_dup(JS_MKPTR(JS_TAG_STRING, t->text));
+        JS_FreeValue(ctx, tag);
+        return r;
+    }
+    r = JS_ConcatString3(ctx, "[object ", js_dup(tag), "]");
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_STRING || p->len > 100) {
+        JS_FreeValue(ctx, tag);
+        return r;
+    }
+    if (t->tag != NULL) {
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, t->tag));
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, t->text));
+    }
+    t->tag = p;
+    t->text = JS_VALUE_GET_STRING(js_dup(r));
+    return r;
+}
+
 static JSValue js_object_toString(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv)
 {
@@ -117057,6 +117184,31 @@ static JSValue js_object_toString(JSContext *ctx, JSValueConst this_val,
     } else if (JS_IsUndefined(this_val)) {
         tag = js_new_string8(ctx, "Undefined");
     } else {
+#if QJS_REGVM && QJS_REGVM_RECORD
+        /* what is on the prototype of a primitive value is what its object has */
+        switch (JS_VALUE_GET_NORM_TAG(this_val)) {
+        case JS_TAG_OBJECT: p = JS_VALUE_GET_OBJ(this_val); break;
+        case JS_TAG_STRING: p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]); break;
+        case JS_TAG_INT: case JS_TAG_FLOAT64: p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_NUMBER]); break;
+        case JS_TAG_BOOL: p = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_BOOLEAN]); break;
+        default: p = NULL; break;
+        }
+        if (p != NULL && p->class_id != JS_CLASS_PROXY) {
+            JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_Symbol_toStringTag);
+
+            if (e != NULL && e->kind == JS_LOOK_DATA && JS_VALUE_GET_TAG(js_look_prop(e, p)->u.value) == JS_TAG_STRING)
+                return js_tag_text(ctx, js_dup(js_look_prop(e, p)->u.value));
+            if (e != NULL && e->kind != JS_LOOK_GETTER && (e->kind == JS_LOOK_ABSENT || !JS_IsString(js_look_prop(e, p)->u.value))) {
+                switch (p->class_id) {
+                case JS_CLASS_ARRAY: atom = JS_ATOM_Array; break;
+                case JS_CLASS_STRING: case JS_CLASS_ARGUMENTS: case JS_CLASS_MAPPED_ARGUMENTS: case JS_CLASS_ERROR: case JS_CLASS_BOOLEAN:
+                case JS_CLASS_NUMBER: case JS_CLASS_DATE: case JS_CLASS_REGEXP: atom = ctx->rt->class_array[p->class_id].class_name; break;
+                default: atom = JS_IsFunction(ctx, JS_MKPTR(JS_TAG_OBJECT, p)) ? JS_ATOM_Function : JS_ATOM_Object; break;
+                }
+                return js_tag_text(ctx, js_dup(JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[atom])));
+            }
+        }
+#endif
         obj = JS_ToObject(ctx, this_val);
         if (JS_IsException(obj))
             return obj;
@@ -117096,7 +117248,7 @@ static JSValue js_object_toString(JSContext *ctx, JSValueConst this_val,
             tag = JS_AtomToString(ctx, atom);
         }
     }
-    return JS_ConcatString3(ctx, "[object ", tag, "]");
+    return js_tag_text(ctx, tag);
 }
 
 JSValue JS_ToObjectString(JSContext *ctx, JSValueConst val)
@@ -126232,6 +126384,7 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
     }
     b->ctx = ctx;
     b->str = NULL;
+    b->spare = false;
 
     str = JS_ToString(ctx, O);
     if (JS_IsException(str))
@@ -132774,35 +132927,67 @@ static void json_free_parse_record(JSContext *ctx, JSONParseRecord *pr)
 /* JSON.parse shape-reuse cache: per nesting depth, the previous object's key
    sequence and shape chain. */
 
+static void json_place_free(JSRuntime *rt, JSONShapeCache *c)
+{
+    int k;
+
+    if (c->atoms == NULL && c->shapes == NULL)
+        return;                         /* most places never get a chain */
+    if (c->shapes) {
+        for (k = 0; k <= c->n; k++)
+            js_free_shape(rt, c->shapes[k]);
+        js_free_rt(rt, c->shapes);
+    }
+    for (k = 0; k < c->n; k++)
+        JS_FreeAtomRT(rt, c->atoms[k]);
+    js_free_rt(rt, c->atoms);
+    js_free_rt(rt, c->plain);
+    js_free_rt(rt, c->k16);
+}
+
+static void json_caches_free(JSRuntime *rt, JSAtom *names, JSONShapeCache *places, int n)
+{
+    int i;
+
+    for (i = 0; names != NULL && i < JSON_KCACHE_N; i++)
+        if (names[i] != JS_ATOM_NULL)
+            JS_FreeAtomRT(rt, names[i]);
+    js_free_rt(rt, names);
+    for (i = 0; places != NULL && i < n; i++)
+        json_place_free(rt, &places[i]);
+    js_free_rt(rt, places);
+}
+
+/* Go on with the caches of the call before. One that is made meanwhile, by a reviver, starts with none. */
+static void json_shape_cache_take(JSRuntime *rt, JSParseState *s)
+{
+    s->json_serial = ++rt->json_serial;
+    s->json_kcache = rt->json_names;
+    rt->json_names = NULL;
+    s->json_shapes = rt->json_places;
+    if (s->json_shapes != NULL)
+        s->json_shapes_len = s->json_shapes_cap = JSON_PLACES;
+    rt->json_places = NULL;
+}
+
 static void json_shape_cache_free(JSContext *ctx, JSParseState *s)
 {
-    if (s->json_kcache) {
-        int q;
-        for (q = 0; q < JSON_KCACHE_N; q++)
-            if (s->json_kcache[q] != JS_ATOM_NULL)
-                JS_FreeAtom(ctx, s->json_kcache[q]);
-        js_free(ctx, s->json_kcache);
-        s->json_kcache = NULL;
+    JSRuntime *rt = ctx->rt;
+    int i;
+
+    if (rt->json_names == NULL && rt->json_places == NULL && s->json_shapes_cap == JSON_PLACES) {
+        for (i = 0; i < s->json_shapes_len; i++)
+            if (s->json_shapes[i].cap > 32) {
+                /* a table, or an object with very many fields: not worth its memory */
+                json_place_free(rt, &s->json_shapes[i]);
+                memset(&s->json_shapes[i], 0, sizeof(s->json_shapes[i]));
+            }
+        rt->json_names = s->json_kcache;
+        rt->json_places = s->json_shapes;
+    } else {
+        json_caches_free(rt, s->json_kcache, s->json_shapes, s->json_shapes_len);
     }
-    int i, k;
-    if (!s->json_shapes)
-        return;
-    for (i = 0; i < s->json_shapes_len; i++) {
-        JSONShapeCache *c = &s->json_shapes[i];
-        if (c->atoms == NULL && c->shapes == NULL)
-            continue;                   /* most places never get a chain */
-        if (c->shapes) {
-            for (k = 0; k <= c->n; k++)
-                js_free_shape(ctx->rt, c->shapes[k]);
-            js_free(ctx, c->shapes);
-        }
-        for (k = 0; k < c->n; k++)
-            JS_FreeAtom(ctx, c->atoms[k]);
-        js_free(ctx, c->atoms);
-        js_free(ctx, c->plain);
-        js_free(ctx, c->k16);
-    }
-    js_free(ctx, s->json_shapes);
+    s->json_kcache = NULL;
     s->json_shapes = NULL;
     s->json_shapes_len = 0;
     s->json_shapes_cap = 0;
@@ -132812,7 +132997,7 @@ static JSONShapeCache *json_shape_cache_at(JSContext *ctx, JSParseState *s, int 
 {
     JSONShapeCache *c;
     if (depth >= s->json_shapes_cap) {
-        int newcap = s->json_shapes_cap ? s->json_shapes_cap * 2 : 8;
+        int newcap = s->json_shapes_cap ? s->json_shapes_cap * 2 : JSON_PLACES;
         JSONShapeCache *na;
         if (newcap <= depth)
             newcap = depth + 1;
@@ -132922,6 +133107,8 @@ static JSONShapeCache *json_obj_begin(JSContext *ctx, JSParseState *s, int depth
 
     *matched = 0;
     if (jsc) {
+        jsc->first = jsc->serial != s->json_serial;
+        jsc->serial = s->json_serial;
         /* a chain is worth making from the second object on: most often there is no other */
         if (++jsc->objs == 1)
             return NULL;
@@ -132968,9 +133155,9 @@ static int json_obj_add(JSContext *ctx, JSParseState *s, int depth, JSValue val,
         ret = 0;
     } else {
         if (jsc && *matched) {
-            /* diverged: drop the stale tail and rebuild */
+            /* diverged: drop the stale tail and rebuild; but not for the first object of a call, or texts of two kinds would make it anew each time */
             int j;
-            if (k < jsc->n) {
+            if (k < jsc->n && !jsc->first) {
                 for (j = k + 1; j <= jsc->n; j++)
                     js_free_shape(ctx->rt, jsc->shapes[j]);
                 for (j = k; j < jsc->n; j++)
@@ -133543,6 +133730,7 @@ static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, 
 
     js_parse_init(ctx, s, buf, buf_len, "<input>", 1);
     s->json_latin1 = latin1;
+    json_shape_cache_take(ctx->rt, s);
     p = json_fast_ws((const uint8_t *)buf);
     ok = json_fast_value(s, &p, 0, &val) == 0;
     if (ok) {
@@ -133574,6 +133762,7 @@ static JSValue JS_ParseJSON_internal2(JSContext *ctx, const char *buf, size_t bu
 
     js_parse_init(ctx, s, buf, buf_len, filename, 1);
     s->json_latin1 = latin1;
+    json_shape_cache_take(ctx->rt, s);
     if (json_next_token(s))
         goto fail;
     val = json_parse_value(s, pr, 0);
@@ -133894,18 +134083,23 @@ typedef struct JSONStringifyContext {
     JSValue gap;
     JSValue empty;
     StringBuffer *b;
-    /* shapes already found to hold only string, non-index, non-varref keys (the shape walk of js_json_to_str), each held with a count */
-    JSShape *walk_ok[32]; /* by the top 5 bits of a hash of the shape's address */
-    /* for each walk_ok shape, bit i: property i's key is an 8-bit string with nothing to escape (only i < 64) */
-    uint64_t walk_plain[32];
-    /* for each walk_ok shape with plain keys, their `"key":` fragments side by side (see JSONKeyFrags) */
-    struct JSONKeyFrags *walk_frag[32];
+    JSObject *few[8];           /* `stack` as long as it is short */
 } JSONStringifyContext;
 
-/* The `"key":` bytes of a shape's plain keys (bit i of walk_plain), property i at bytes[off[i]] to bytes[off[i + 1]], followed by 16
+/* Kept from one call to the next, until a collection of the whole heap. */
+typedef struct JSONWalks {
+    /* shapes already found to hold only string, non-index, non-varref keys (the shape walk of js_json_to_str), each held with a count */
+    JSShape *ok[32]; /* by the top 5 bits of a hash of the shape's address */
+    /* for each shape of `ok`, bit i: property i's key is an 8-bit string with nothing to escape (only i < 64) */
+    uint64_t plain[32];
+    /* for each shape of `ok` with plain keys, their `"key":` fragments side by side (see JSONKeyFrags) */
+    struct JSONKeyFrags *frag[32];
+} JSONWalks;
+
+/* The `"key":` bytes of a shape's plain keys (bit i of JSONWalks.plain), property i at bytes[off[i]] to bytes[off[i + 1]], followed by 16
    spare bytes so a fragment of up to 16 bytes is copied as one fixed-size block */
 typedef struct JSONKeyFrags {
-    int ref;            /* the walk_frag slot, and each walk using it (a nested object can replace the slot meanwhile) */
+    int ref;            /* the slot of JSONWalks.frag, and each walk using it (a nested object can replace the slot meanwhile) */
     uint16_t off[65];
     uint8_t bytes[];
 } JSONKeyFrags;
@@ -133958,13 +134152,40 @@ static bool json_stack_contains(JSONStringifyContext *jsc, JSObject *p)
     return false;
 }
 
+/* Forget what was found about shapes and names, which holds them. */
+static void js_texts_release(JSRuntime *rt)
+{
+    JSONWalks *w = rt->json_walks;
+    JSAtom *names = rt->json_names;
+    JSONShapeCache *places = rt->json_places;
+    int i;
+
+    rt->json_names = NULL;
+    rt->json_places = NULL;
+    json_caches_free(rt, names, places, JSON_PLACES);
+    if (rt->tag_texts != NULL)
+        js_tag_texts_release(rt);
+    if (w == NULL)
+        return;
+    rt->json_walks = NULL;      /* freeing a shape can run finalizers */
+    for (i = 0; i < (int)countof(w->ok); i++) {
+        if (w->frag[i] != NULL && --w->frag[i]->ref == 0)
+            js_free_rt(rt, w->frag[i]);
+        if (w->ok[i] != NULL)
+            js_free_shape(rt, w->ok[i]);
+    }
+    js_free_rt(rt, w);
+}
+
 static int json_stack_push(JSContext *ctx, JSONStringifyContext *jsc, JSObject *p)
 {
     if (jsc->stack_len >= jsc->stack_size) {
-        int new_size = jsc->stack_size ? jsc->stack_size * 2 : 8;
-        JSObject **ns = js_realloc(ctx, jsc->stack, sizeof(*ns) * new_size);
+        int new_size = jsc->stack_size * 2;
+        JSObject **ns = js_realloc(ctx, jsc->stack == jsc->few ? NULL : jsc->stack, sizeof(*ns) * new_size);
         if (!ns)
             return -1;
+        if (jsc->stack == jsc->few)
+            memcpy(ns, jsc->few, sizeof(jsc->few));
         jsc->stack = ns;
         jsc->stack_size = new_size;
     }
@@ -134202,7 +134423,19 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 if (i > 0)
                     json_putc8(jsc->b, ',');
                 if (has_gap) string_buffer_concat_value(jsc->b, sep);
-                v = JS_GetPropertyInt64(ctx, val, i);
+                p = JS_VALUE_GET_OBJ(val);
+                if (likely(p->fast_array && !p->holey && p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && i < (int64_t)p->u.array.count)) {
+                    v = JS_ARR_VALS_RD(p)[i];
+                    if (JS_IsUndefined(jsc->replacer_func) && json_is_prim(v)) {
+                        /* it stays the array's: nothing runs before it is written */
+                        if (json_put_prim_borrowed(jsc->b, v))
+                            goto exception;
+                        continue;
+                    }
+                    v = js_dup(v);
+                } else {
+                    v = JS_GetPropertyInt64(ctx, val, i);
+                }
                 if (JS_IsException(v))
                     goto exception;
                 if (JS_IsUndefined(jsc->replacer_func) && json_is_prim(v)) {
@@ -134250,9 +134483,14 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                 JSObject *op = JS_VALUE_GET_OBJ(val);
                 JSShape *sh = op->shape;
                 JSShapeProperty *prs = get_shape_prop(sh);
+                JSONWalks *walks = ctx->rt->json_walks;
                 int si, nsp = sh->prop_count, wslot = (int)((uint32_t)((uintptr_t)sh >> 3) * 0x9e3779b1u >> 27);
                 uint32_t idx_;
-                if (jsc->walk_ok[wslot] == sh) {
+                if (walks == NULL)
+                    walks = ctx->rt->json_walks = js_mallocz_rt(ctx->rt, sizeof(*walks));
+                if (walks == NULL) {
+                    si = -1;
+                } else if (walks->ok[wslot] == sh) {
                     si = nsp;
                 } else if (!sh->is_hashed) {
                     /* an unhashed shape belongs to this object alone and is edited in place when a getter adds to it
@@ -134277,20 +134515,22 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
                             if (!ks->is_wide_char && json_scan_plain(json_str8(ks), json_str8(ks) + ks->len, true) == json_str8(ks) + ks->len)
                                 bits |= (uint64_t)1 << bi;
                         }
-                        if (jsc->walk_ok[wslot])
-                            js_free_shape(ctx->rt, jsc->walk_ok[wslot]);
-                        json_key_frags_free(ctx, jsc->walk_frag[wslot]);
-                        jsc->walk_frag[wslot] = bits ? json_key_frags(ctx, prs, nsp, bits) : NULL;
-                        if (!jsc->walk_frag[wslot])
+                        JSShape *was = walks->ok[wslot];
+
+                        json_key_frags_free(ctx, walks->frag[wslot]);
+                        walks->frag[wslot] = bits ? json_key_frags(ctx, prs, nsp, bits) : NULL;
+                        if (!walks->frag[wslot])
                             bits = 0;
-                        jsc->walk_ok[wslot] = js_dup_shape(sh);
-                        jsc->walk_plain[wslot] = bits;
+                        walks->ok[wslot] = js_dup_shape(sh);
+                        walks->plain[wslot] = bits;
+                        if (was)
+                            js_free_shape(ctx->rt, was);
                     }
                 }
                 if (si == nsp) {
-                    /* the cached answer for this shape (walk_ok holds it, so its key atoms stay alive) */
-                    uint64_t plain = jsc->walk_ok[wslot] == sh ? jsc->walk_plain[wslot] : 0;
-                    JSONKeyFrags *kf = plain ? jsc->walk_frag[wslot] : NULL;
+                    /* the cached answer for this shape */
+                    uint64_t plain = ctx->rt->json_walks == walks && walks->ok[wslot] == sh ? walks->plain[wslot] : 0;
+                    JSONKeyFrags *kf = plain ? walks->frag[wslot] : NULL;
                     if (kf)
                         kf->ref++;
                     js_dup_shape(sh);
@@ -134571,12 +134811,9 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     int64_t i, j, n;
 
     jsc->replacer_func = JS_UNDEFINED;
-    jsc->stack = NULL;
-    memset(jsc->walk_ok, 0, sizeof(jsc->walk_ok));
-    memset(jsc->walk_plain, 0, sizeof(jsc->walk_plain));
-    memset(jsc->walk_frag, 0, sizeof(jsc->walk_frag));
+    jsc->stack = jsc->few;
     jsc->stack_len = 0;
-    jsc->stack_size = 0;
+    jsc->stack_size = countof(jsc->few);
     jsc->property_list = JS_UNDEFINED;
     jsc->gap = JS_UNDEFINED;
     jsc->b = &b_s;
@@ -134668,12 +134905,15 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     JS_FreeValue(ctx, space);
     if (JS_IsException(jsc->gap))
         goto exception;
-    wrapper = JS_NewObject(ctx);
-    if (JS_IsException(wrapper))
-        goto exception;
-    if (JS_DefinePropertyValue(ctx, wrapper, JS_ATOM_empty_string,
-                               js_dup(obj), JS_PROP_C_W_E) < 0)
-        goto exception;
+    if (!JS_IsUndefined(jsc->replacer_func)) {
+        /* only the function sees it */
+        wrapper = JS_NewObject(ctx);
+        if (JS_IsException(wrapper))
+            goto exception;
+        if (JS_DefinePropertyValue(ctx, wrapper, JS_ATOM_empty_string,
+                                   js_dup(obj), JS_PROP_C_W_E) < 0)
+            goto exception;
+    }
     val = js_dup(obj);
 
     val = js_json_check(ctx, jsc, wrapper, val, jsc->empty);
@@ -134698,15 +134938,8 @@ done:
     JS_FreeValue(ctx, jsc->empty);
     JS_FreeValue(ctx, jsc->gap);
     JS_FreeValue(ctx, jsc->property_list);
-    js_free(ctx, jsc->stack);
-    {
-        int wi;
-        for (wi = 0; wi < (int)countof(jsc->walk_ok); wi++) {
-            if (jsc->walk_ok[wi])
-                js_free_shape(ctx->rt, jsc->walk_ok[wi]);
-            json_key_frags_free(ctx, jsc->walk_frag[wi]);
-        }
-    }
+    if (jsc->stack != jsc->few)
+        js_free(ctx, jsc->stack);
     return ret;
 }
 
