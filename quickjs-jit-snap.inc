@@ -2948,6 +2948,8 @@ static void js_jit_job_poll(JSJit *J)
 
 /* ---- asking for code ---- */
 
+static void js_jit_start2(JSJit *J);
+
 static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, int framed, JSRegRun *f)
 {
     JSRuntime *rt = ctx->rt;
@@ -3027,12 +3029,16 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
         ctx->interrupt_counter = JIT_SPEED_TICK;
     {
         JSJitJob **p;
+        int waits;
 
         pthread_mutex_lock(&J->lock);
+        waits = J->todo != NULL;
         for (p = &J->todo; *p != NULL; p = &(*p)->next)
             ;
         *p = job;
         pthread_cond_signal(&J->wake);
         pthread_mutex_unlock(&J->lock);
+        if (waits && !J->threaded2 && !J->one_thread)
+            js_jit_start2(J);
     }
 }

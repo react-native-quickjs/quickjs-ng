@@ -244,7 +244,12 @@ static void js_jit_new(JSRuntime *rt)
     pthread_mutex_init(&J->lock, NULL);
     pthread_cond_init(&J->wake, NULL);
 #if defined(_SC_NPROCESSORS_ONLN)
-    J->sync = sysconf(_SC_NPROCESSORS_ONLN) == 1;
+    {
+        long n = sysconf(_SC_NPROCESSORS_ONLN);
+
+        J->sync = n == 1;
+        J->one_thread = n < JIT_CPUS;
+    }
 #endif
     J->stats = jit_env("QJS_JIT_STATS");
 #if QJS_JIT_DEBUG
@@ -324,6 +329,20 @@ static void js_jit_start(JSJit *J)
     pthread_attr_destroy(&a);
 }
 
+/* A job waits although there is a thread. */
+static void js_jit_start2(JSJit *J)
+{
+    pthread_attr_t a;
+
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, (size_t)4 << 20);
+    if (pthread_create(&J->thread2, &a, js_jit_thread, J) == 0)
+        J->threaded2 = 1;
+    else
+        J->one_thread = 1;
+    pthread_attr_destroy(&a);
+}
+
 /* For a runtime that only parses: it compiles nothing, and the file with saved code is for the program's own. Before there is any function. */
 static void js_jit_none(JSRuntime *rt)
 {
@@ -351,10 +370,12 @@ static void js_jit_stop(JSRuntime *rt)
     if (J->threaded) {
         pthread_mutex_lock(&J->lock);
         J->quit = 1;
-        pthread_cond_signal(&J->wake);
+        pthread_cond_broadcast(&J->wake);
         pthread_mutex_unlock(&J->lock);
         pthread_join(J->thread, NULL);
-        J->threaded = 0;
+        if (J->threaded2)
+            pthread_join(J->thread2, NULL);
+        J->threaded = J->threaded2 = 0;
     }
     if (!QJS_JIT_AHEAD && J->save != NULL) {
         im_build_file(rt);

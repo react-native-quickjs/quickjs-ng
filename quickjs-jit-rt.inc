@@ -71,7 +71,8 @@
 #define JIT_WAIT_MAX        64      /* polls a function waits for its code at most, */
 #define JIT_WAIT_FREE       8       /* and those of its form that do not wait after one that was still hot then */
 #define JIT_JOBS            12      /* compiles waiting or running: with a profile, */
-#define JIT_JOBS_ALONE      3       /* and without one */
+#define JIT_JOBS_ALONE      8       /* and without one */
+#define JIT_CPUS            4       /* with so many processors a second thread compiles too */
 #define JIT_SPEED_TICK      250     /* the distance of polls while functions a profile knows are being compiled, or recorded */
 #define JIT_LEVELS          (JJ_INL_DEPTH + 2)
 #define JIT_MEM_LIMIT       ((size_t)48 << 20)
@@ -331,6 +332,8 @@ typedef struct JSJit {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t wake;
+    pthread_t thread2;              /* the second one, which starts when a job waits for the first */
+    uint8_t threaded2, one_thread;
     uint8_t threaded, quit, sync;
     int ndone;                  /* written with the lock held, and read without it to see whether a look is worth it */
     JJArena rx_arena;               /* regexps are compiled on the engine's thread */
