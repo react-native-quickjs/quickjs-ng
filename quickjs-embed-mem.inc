@@ -165,7 +165,7 @@ static void js_buffer_sync(JSRuntime *rt, JSArrayBuffer *abuf)
     if (abuf->counted)
         js_buffer_count(rt, (int64_t)len - abuf->byte_length);
     abuf->byte_length = (int)len;
-    js_array_buffer_update_typed_arrays(abuf);
+    js_array_buffer_update_typed_arrays(rt, abuf);
 }
 
 static void js_array_buffer_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
@@ -298,7 +298,7 @@ QJSStore *JS_GetArrayBufferStore(JSContext *ctx, JSValueConst buffer)
     JSRuntime *rt = ctx->rt;
     QJSStore *s;
 
-    if (abuf == NULL || abuf->detached)
+    if (abuf == NULL || abuf->detached || js_buffer_own_memory(ctx, abuf))
         return NULL;
     s = js_buffer_store(abuf);
     if (s != NULL)
@@ -445,8 +445,13 @@ void JS_SetDetachKey(JSContext *ctx, JSValueConst buffer, JSValueConst key)
 {
     JSArrayBuffer *abuf = js_buffer_of(buffer);
 
-    if (abuf != NULL)
-        set_value(ctx, &abuf->detach_key, js_dup(key));
+    if (abuf == NULL)
+        return;
+#if QJS_REGVM
+    if (Y_YOUNG(JS_VALUE_GET_OBJ(buffer)))
+        y_promote_kept(JS_VALUE_GET_OBJ(buffer));       /* the nursery does not look for what it holds */
+#endif
+    set_value(ctx, &abuf->detach_key, js_dup(key));
 }
 
 int JS_DetachWithKey(JSContext *ctx, JSValueConst buffer, JSValueConst key)

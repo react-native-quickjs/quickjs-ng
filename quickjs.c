@@ -2092,6 +2092,10 @@ struct JSContext {
         uint32_t epoch;
         uint8_t state; /* 0: not known, 1: false, 2: true */
     } iter_facts[4];
+    struct {
+        uint32_t epoch;
+        uint32_t looked, yes;   /* js_typed_species_is_default, one bit for each class of typed arrays */
+    } species_facts;
     /* The original `next` of generators while nothing on their prototypes is changed, else NULL: js_gen_iter_next_pristine's answer, kept
        the same way. The function is a property of the prototype, and replacing it moves the epoch. */
     JSObject *gen_iter_next;
@@ -3098,6 +3102,7 @@ typedef struct JSArrayBuffer {
     uint8_t immutable;
     uint8_t shared; /* if shared, the array buffer cannot be detached */
     uint8_t *data; /* NULL if detached */
+    uint64_t young_at; /* the first view of it in the nursery that YNursery.views has, by the number of its entry; before views_base: none */
     struct list_head array_list;
     void *opaque;
     JSReallocArrayBufferDataFunc *realloc_func;
@@ -4269,6 +4274,12 @@ static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValu
 static JSValue js_typed_view(JSContext *ctx, JSValueConst proto, JSValueConst *argv, int classid);
 static bool js_typed_view_fits(JSValueConst *argv, int classid);
 static bool js_typed_species_is_default(JSContext *ctx, JSObject *p);
+static JSValue js_typed_zeros(JSContext *ctx, JSValueConst proto, uint32_t len, int classid);
+static void js_buffer_old_views(JSRuntime *rt, JSArrayBuffer *abuf);
+static void js_array_buffer_update_typed_arrays(JSRuntime *rt, JSArrayBuffer *abuf);
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+static JSObject *js_young_other(JSContext *ctx, JSShape *sh, uint32_t words, JSClassID class_id);
+#endif
 static bool is_typed_array(JSClassID class_id);
 static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSObject *src_p, const uint8_t *s, uint32_t n);
 static bool typed_array_is_immutable(JSObject *p);
@@ -7446,6 +7457,11 @@ typedef struct YNursery {
     JSObject **waited;          /* the promises in it that something waits for: what waits is memory of its own, and freed when they die (js_reactions_free) */
     uint32_t waited_n, waited_cap;
     struct JSJobEntry *unwaited;    /* what waited for those that the collection found dead */
+    /* The views of buffers in it, in the order they were made. Their buffers do not have them on their lists, and look here for them when their memory
+       goes or moves (js_buffer_old_views). An entry has a number that is never used again: views_base and its place. */
+    JSObject **views;
+    uint32_t views_n, views_cap;
+    uint64_t views_base;
     /* The cells that lived through one collection stay in the nursery until the next real one (Y_KEPT). What they hold outside of it is counted, and all that is
        on a list, with a tag in the low bits (Y_KR_*): what is counted for them then is counted first, and then these counts go back. */
     JSObject **kept, **kept1;
@@ -8036,6 +8052,7 @@ static void y_nursery_free(JSRuntime *rt)
     __builtin_free(yn->mk);
     __builtin_free(yn->dold);
     __builtin_free(yn->waited);
+    __builtin_free(yn->views);
     __builtin_free(yn->kept);
     __builtin_free(yn->kept1);
     __builtin_free(yn->kref);
@@ -8262,6 +8279,9 @@ static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cel
 static inline JSContext *js_autoinit_get_realm(JSProperty *pr);
 static inline bool js_is_settle_class(JSClassID id) { return id == JS_CLASS_PROMISE_RESOLVE_FUNCTION || id == JS_CLASS_PROMISE_REJECT_FUNCTION; }
 static inline JSValue js_settle_holds(const JSObject *p);
+/* A typed array or a DataView. In the nursery it is not on the list of its buffer, which it does not count. */
+static inline bool js_is_view_class(JSClassID id) { return id >= JS_CLASS_UINT8C_ARRAY && id <= JS_CLASS_DATAVIEW; }
+static inline void js_view_link(JSTypedArray *ta) { list_add_tail(&ta->link, &ta->buffer->u.array_buffer->array_list); }
 static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
 {
     YNursery *yn = Y_NUR_OF(c);
@@ -8320,6 +8340,9 @@ static inline void y_promote_cell(JSObject *p) {
         js_dup(p->u.promise.u.result);
     } else if (js_is_settle_class(p->class_id)) {
         js_dup(js_settle_holds(p));
+    } else if (js_is_view_class(p->class_id)) {
+        js_dup(JS_MKPTR(JS_TAG_OBJECT, p->u.typed_array->buffer));
+        js_view_link(p->u.typed_array);
     }
     JS_REF_COUNT(sh)++;
     list_add_tail(&p->header.link, &yn->rt->gc_obj_list);
@@ -8360,7 +8383,8 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
          ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION ||
-         ((JSObject *)p)->class_id == JS_CLASS_PROMISE || js_is_settle_class(((JSObject *)p)->class_id)) && Y_IS((void *)p))
+         ((JSObject *)p)->class_id == JS_CLASS_PROMISE || js_is_settle_class(((JSObject *)p)->class_id) || js_is_view_class(((JSObject *)p)->class_id) ||
+         ((JSObject *)p)->class_id == JS_CLASS_ARRAY_BUFFER) && Y_IS((void *)p))
         y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
@@ -18385,6 +18409,46 @@ static void y_look_waited(YNursery *yn)
     }
     yn->waited_n = n;
 }
+/* The view `p` of the nursery is noted, for the time when the memory of its buffer goes. */
+static inline void y_view_made(YNursery *yn, JSObject *p, JSArrayBuffer *abuf)
+{
+    if (unlikely(yn->views_n >= yn->views_cap) && !y_table_room(&yn->views, &yn->views_cap, yn->views_n + 1, 1024)) {
+        y_promote_kept(p);
+        return;
+    }
+    if (abuf->young_at < yn->views_base)
+        abuf->young_at = yn->views_base + yn->views_n;
+    yn->views[yn->views_n++] = p;
+}
+/* In a collection, with all that lives marked: the views that stay in the nursery are noted anew. */
+static void y_look_views(YNursery *yn)
+{
+    uint32_t i, n = 0, had = yn->views_n;
+    uint64_t base = yn->views_base + had;
+
+    for (i = 0; yn->keep && i < had; i++) {
+        JSObject *p = yn->views[i];
+        JSArrayBuffer *abuf;
+
+        /* the memory of one that was made old and died can be that of another cell now */
+        if (!Y_IS(p) || JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_is_view_class(p->class_id) || !js_rc(p)->mark || !y_stays(yn, p))
+            continue;
+        abuf = p->u.typed_array->buffer->u.array_buffer;
+        if (abuf->young_at < base)
+            abuf->young_at = base + n;
+        yn->views[n++] = p;
+    }
+    yn->views_n = n;
+    yn->views_base = base;
+    if (yn->views_cap > 65536 && had < 8192) {      /* the program made many of them once */
+        JSObject **t = __builtin_realloc(yn->views, 16384 * sizeof(*t));
+
+        if (t != NULL) {
+            yn->views = t;
+            yn->views_cap = 16384;
+        }
+    }
+}
 static no_inline uint32_t y_kept_tag(JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
@@ -18660,6 +18724,10 @@ static void y_collect(JSRuntime *rt)
             sp = y_slot_queue(yn, stk, &q, p->u.promise.u.result, sp, stay);
         } else if (js_is_settle_class(p->class_id)) {
             sp = y_slot_queue(yn, stk, &q, js_settle_holds(p), sp, stay);
+        } else if (js_is_view_class(p->class_id)) {
+            sp = y_slot_queue(yn, stk, &q, JS_MKPTR(JS_TAG_OBJECT, p->u.typed_array->buffer), sp, stay);
+            if (!stay)
+                js_view_link(p->u.typed_array);
         }
         JS_REF_COUNT(sh)++;
         if (stay)
@@ -18679,6 +18747,8 @@ static void y_collect(JSRuntime *rt)
     }
     if (yn->waited_n != 0)
         y_look_waited(yn);
+    if (yn->views_n != 0)
+        y_look_views(yn);
     /* The cells that stayed and are dead now leave room in their chunks. One that was made old in between is none any more. */
     for (i = 0; i < was_n; i++) {
         JSObject *p = yn->kept[i];
@@ -31797,10 +31867,15 @@ static int JS_ToInt32Sat(JSContext *ctx, int *pres, JSValueConst val)
     return JS_ToInt32SatFree(ctx, pres, js_dup(val));
 }
 
-static int JS_ToInt32Clamp(JSContext *ctx, int *pres, JSValueConst val,
-                           int min, int max, int min_offset)
+static inline int JS_ToInt32Clamp(JSContext *ctx, int *pres, JSValueConst val,
+                                  int min, int max, int min_offset)
 {
-    int res = JS_ToInt32SatFree(ctx, pres, js_dup(val));
+    int res = 0;
+
+    if (likely(JS_VALUE_GET_TAG(val) == JS_TAG_INT))
+        *pres = JS_VALUE_GET_INT(val);
+    else
+        res = JS_ToInt32SatFree(ctx, pres, js_dup(val));
     if (res == 0) {
         if (*pres < min) {
             *pres += min_offset;
@@ -117973,6 +118048,47 @@ static void js_bound_function_fill(JSContext *ctx, JSObject *p, JSValueConst thi
    path reads runs code. Returns 0 when the cache does not apply (nothing was done), 1 with the function in *out, -1 on an
    exception. `argc` is at least 1. */
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
+/* The size class of the nursery for an object with `room` words behind it, as js_fn_room_class; 0: there is none. */
+#define JS_OTHER_ROOM_LESS ((uint32_t)((sizeof(JSObject) - offsetof(JSObject, u) + 7) / 8))
+#define JS_OTHER_ROOM_MAX (sizeof(JSValue) == 8 ? 31 - JS_OTHER_ROOM_LESS : 12)
+static inline uint32_t js_other_room_class(uint32_t room)
+{
+    return room <= 4 ? 13 : room <= 8 ? 14 : room <= 12 ? 15 : sizeof(JSValue) != 8 ? 0 : room <= 16 - JS_OTHER_ROOM_LESS ? 21 :
+           room <= 24 - JS_OTHER_ROOM_LESS ? 22 : room <= 31 - JS_OTHER_ROOM_LESS ? 23 : 0;
+}
+
+/* js_young_other for a shape it has seen, whose properties and what is behind them take at most `room` words of 8 bytes, a constant. The object has `refs`
+   references. NULL: js_young_other decides. */
+static inline __attribute__((always_inline)) JSObject *js_young_quick(JSContext *ctx, JSShape *sh, uint32_t room, JSClassID class_id, int refs)
+{
+    YNursery *yn = ctx->rt->nursery;
+    const uint32_t si = sh->y_site;
+    YCls *yk;
+    uint8_t *c;
+    JSObject *p;
+
+    if (unlikely(sizeof(JSValue) != 8 || yn == NULL || si == 0 || sh->prop_size > JS_OBJ_INLINE_PROPS || yn->site[si].pre))
+        return NULL;
+    yk = &yn->cls[js_other_room_class(room)];
+    c = yk->bump;
+    if (unlikely((uintptr_t)c + yk->stride > (uintptr_t)yk->end || !JS_RELAXED_LOAD(y_interp_on) || y_formless || y_gate_want))
+        return NULL;
+    yn->site[si].made++;
+    yk->bump = c + yk->stride;
+    *(uint64_t *)c = yk->hdrw + ((uint64_t)(refs - 1) << 32);
+    p = (JSObject *)(c + 8);
+    *(uint32_t *)p = si;
+    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+    p->extensible = true;
+    p->prop_inline_cap = sh->prop_size;
+    p->class_id = class_id;
+    p->arr_kind = 0x80;
+    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(yn->ep48 >> 48);
+    p->shape = sh;
+    p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(class_id));
+    return p;
+}
+
 /* A bound function, a promise or a function that settles one in the nursery, in the cells of function objects. A component's callbacks are bound and dropped with it, and one that is
    old keeps all it names alive until a collection of cycles; most promises are settled and forgotten soon. The cell counts nothing. NULL when the
    nursery declines. */
@@ -117980,22 +118096,29 @@ static JSObject *js_young_other(JSContext *ctx, JSShape *sh, uint32_t words, JSC
 {
     static uint8_t bsis[3];
     /* the cells are measured in words of 8 bytes, and a value may take two of them */
-    uint32_t room = (uint32_t)((sh->prop_size * sizeof(JSProperty) + words * sizeof(JSValue)) / 8), cls = room <= 4 ? 0 : room <= 8 ? 1 : 2, si;
+    uint32_t room = (uint32_t)((sh->prop_size * sizeof(JSProperty) + words * sizeof(JSValue)) / 8), cls = js_other_room_class(room), si;
     YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     JSObject *p;
     uint8_t *c;
 
-    if (room > 12 || sh->prop_size == 0 || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || y_formless || y_gate_want || !y_mine(ctx))
+    if (cls == 0 || sh->prop_size == 0 || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || y_formless || y_gate_want || !y_mine(ctx))
         return NULL;
-    yk = &yn->cls[13 + cls];
+    yk = &yn->cls[cls];
     si = sh->y_site ? sh->y_site : qjs_y_site_assign(yn, sh);
     if (unlikely(yn->site[si].pre) && (++yn->site[si].tick & 63))
         return NULL;
     if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
-        if (!bsis[cls])
-            bsis[cls] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * cls) * 8) + 1);
-        if (!qjs_y_refill(ctx, 13 + cls, bsis[cls] - 1, JS_PLAIN_GCBYTE()))
+        uint32_t bsi;
+
+        if (cls <= 15) {
+            if (!bsis[cls - 13])
+                bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
+            bsi = bsis[cls - 13] - 1u;
+        } else {
+            bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cls == 21 ? 16 : cls == 22 ? 24 : 31]);
+        }
+        if (!qjs_y_refill(ctx, cls, bsi, JS_PLAIN_GCBYTE()))
             return NULL;
     }
     yn->site[si].made++;
@@ -139808,31 +139931,11 @@ static inline __attribute__((always_inline)) JSObject *js_promise_quick(JSContex
     YNursery *yn = ctx->rt->nursery;
     JSObject *p;
 
-    /* what js_young_other does, for a shape it has seen */
-    if (likely(sizeof(JSValue) == 8 && sh != NULL && yn != NULL && sh->y_site != 0 && sh->prop_size <= 4)) {
-        const uint32_t si = sh->y_site;
-        YCls *yk = &yn->cls[13];
-        uint8_t *c = yk->bump;
-
-        if (likely(!yn->site[si].pre && (uintptr_t)c + yk->stride <= (uintptr_t)yk->end && JS_RELAXED_LOAD(y_interp_on) && !y_formless && !y_gate_want)) {
-            yn->site[si].made++;
-            yk->bump = c + yk->stride;
-            *(uint64_t *)c = yk->hdrw + ((uint64_t)(refs - 1) << 32);
-            p = (JSObject *)(c + 8);
-            *(uint32_t *)p = si;
-            memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
-            p->extensible = true;
-            p->prop_inline_cap = sh->prop_size;
-            p->class_id = JS_CLASS_PROMISE;
-            p->arr_kind = 0x80;
-            *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(yn->ep48 >> 48);
-            p->shape = sh;
-            p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_PROMISE));
-            memset(&p->u.promise, 0, sizeof(p->u.promise));
-            assert(p->u.promise.state == JS_PROMISE_PENDING && (int)JS_REF_COUNT(p) < 0 && Y_RCN(JS_REF_COUNT(p)) == refs);
-            y_note(p);
-            return p;
-        }
+    if (likely(sh != NULL && (p = js_young_quick(ctx, sh, 4, JS_CLASS_PROMISE, refs)) != NULL)) {
+        memset(&p->u.promise, 0, sizeof(p->u.promise));
+        assert(p->u.promise.state == JS_PROMISE_PENDING && (int)JS_REF_COUNT(p) < 0 && Y_RCN(JS_REF_COUNT(p)) == refs);
+        y_note(p);
+        return p;
     }
     /* most of them live long: it is made where it stays, now and then not, to see whether that is still so */
     if (likely(sh != NULL && sh->prop_size <= JS_OBJ_INLINE_PROPS && (yn == NULL || (yn->site[sh->y_site].pre && ((yn->site[sh->y_site].tick + 1) & 63))) &&
@@ -143731,6 +143834,111 @@ static inline QJSStore *js_buffer_store(const JSArrayBuffer *abuf)
 }
 #endif
 
+/* The memory of a small buffer that was made in the nursery is a part of the object, which never moves (js_young_buffer). */
+static void *js_buffer_in_cell(JSRuntime *rt, void *opaque, void *ptr, size_t size)
+{
+    return NULL;
+}
+
+/* Memory of its own for such a buffer, before somebody else gets it. -1: there is none, an exception. */
+static int js_buffer_own_memory(JSContext *ctx, JSArrayBuffer *abuf)
+{
+    JSRuntime *rt = ctx->rt;
+    uint8_t *data;
+    void *opaque = NULL;
+
+    if (likely(abuf->realloc_func != js_buffer_in_cell))
+        return 0;
+#if QJS_EMBED
+    opaque = js_store_alloc(rt, abuf->byte_length, NULL, false);
+    data = opaque ? JS_StoreData(opaque) : NULL;
+#else
+    data = js_malloc_rt(rt, max_int(abuf->byte_length, 1));
+#endif
+    if (data == NULL) {
+        js_throw_no_buffer_memory(ctx);
+        return -1;
+    }
+    memcpy(data, abuf->data, abuf->byte_length);
+    abuf->data = data;
+    abuf->opaque = opaque;
+#if QJS_EMBED
+    abuf->realloc_func = js_store_realloc;
+    abuf->counted = true;
+    js_buffer_count(rt, abuf->byte_length);
+#else
+    abuf->realloc_func = js_array_buffer_realloc;
+#endif
+    js_array_buffer_update_typed_arrays(rt, abuf);
+    return 0;
+}
+
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+#define JS_BUFFER_CELL_MAX (sizeof(JSValue) == 8 ? 128 : 0)     /* bytes; js_young_other refuses what is too large */
+
+/* An ArrayBuffer of `len` bytes in the nursery, with the bytes at `buf` or zeros; JS_UNINITIALIZED when the nursery declines. */
+static JSValue js_young_buffer(JSContext *ctx, uint32_t len, const uint8_t *buf)
+{
+    JSShape *sh;
+    JSObject *p;
+    JSArrayBuffer *abuf;
+
+    const uint32_t words = (uint32_t)((sizeof(JSArrayBuffer) + len + sizeof(JSValue) - 1) / sizeof(JSValue));
+
+    if (len > JS_BUFFER_CELL_MAX || (sh = find_hashed_shape_first(ctx->rt, object_or_null(ctx->class_proto[JS_CLASS_ARRAY_BUFFER]), false)) == NULL)
+        return JS_UNINITIALIZED;
+    p = sh->prop_size + words <= JS_OTHER_ROOM_MAX ? js_young_quick(ctx, sh, sh->prop_size + words, JS_CLASS_ARRAY_BUFFER, 1) : NULL;
+    if (p == NULL && (p = js_young_other(ctx, sh, words, JS_CLASS_ARRAY_BUFFER)) == NULL)
+        return JS_UNINITIALIZED;
+    abuf = js_object_record(p);
+    memset(abuf, 0, sizeof(*abuf));
+    abuf->byte_length = (int)len;
+    abuf->max_byte_length = -1;
+    abuf->data = (uint8_t *)(abuf + 1);
+    abuf->realloc_func = js_buffer_in_cell;
+    init_list_head(&abuf->array_list);
+#if QJS_EMBED
+    abuf->detach_key = JS_UNDEFINED;
+#endif
+    if (buf != NULL)
+        memcpy(abuf->data, buf, len);
+    else
+        memset(abuf->data, 0, len);
+    memset(&p->u, 0, sizeof(p->u));
+    p->u.array_buffer = abuf;
+    return js_young_result(JS_MKPTR(JS_TAG_OBJECT, p));
+}
+
+/* A typed array over `len` elements of a buffer from the byte `offset` on, in the nursery; JS_UNINITIALIZED when the nursery declines. */
+static JSValue js_young_view(JSContext *ctx, JSValueConst proto, JSClassID class_id, JSObject *buffer, uint32_t offset, uint32_t len)
+{
+    JSArrayBuffer *abuf = buffer->u.array_buffer;
+    JSShape *sh = find_hashed_shape_first(ctx->rt, object_or_null(proto), ctx->rt->class_array[class_id].exotic != NULL);
+    JSObject *p;
+    JSTypedArray *ta;
+
+    if (sh == NULL)
+        return JS_UNINITIALIZED;
+    p = likely(sh->prop_size <= 2) ? js_young_quick(ctx, sh, 2 + (uint32_t)((sizeof(JSTypedArray) + sizeof(JSValue) - 1) / sizeof(JSValue)), class_id, 1) : NULL;
+    if (p == NULL && (p = js_young_other(ctx, sh, (uint32_t)((sizeof(JSTypedArray) + sizeof(JSValue) - 1) / sizeof(JSValue)), class_id)) == NULL)
+        return JS_UNINITIALIZED;
+    p->is_exotic = p->fast_array = 1;
+    ta = js_object_record(p);
+    ta->link.next = ta->link.prev = NULL;
+    ta->obj = p;
+    ta->buffer = buffer;
+    ta->offset = offset;
+    ta->length = len << typed_array_size_log2(class_id);
+    ta->track_rab = false;
+    memset(&p->u, 0, sizeof(p->u));
+    p->u.typed_array = ta;
+    p->u.array.count = len;
+    p->u.array.u.ptr = abuf->data + offset;
+    y_view_made(ctx->rt->nursery, p, abuf);
+    return js_young_result(JS_MKPTR(JS_TAG_OBJECT, p));
+}
+#endif
+
 static JSValue js_array_buffer_constructor3(JSContext *ctx,
                                             JSValueConst new_target,
                                             uint64_t len, uint64_t *max_len,
@@ -143743,6 +143951,14 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     JSValue obj;
     JSArrayBuffer *abuf = NULL;
     uint64_t sab_alloc_len;
+
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    if (alloc_flag && len <= JS_BUFFER_CELL_MAX && max_len == NULL && class_id == JS_CLASS_ARRAY_BUFFER && JS_IsUndefined(new_target)) {
+        obj = js_young_buffer(ctx, (uint32_t)len, buf);
+        if (!JS_IsUninitialized(obj))
+            return obj;
+    }
+#endif
 
     // SABs commit their maximum size upfront and are therefore never
     // reallocated; everything else needs a way to resize the backing memory.
@@ -143825,6 +144041,7 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
         }
     }
     init_list_head(&abuf->array_list);
+    abuf->young_at = 0;
     abuf->detached = false;
     abuf->immutable = false;
     abuf->shared = (class_id == JS_CLASS_SHARED_ARRAY_BUFFER);
@@ -144088,6 +144305,26 @@ static JSValue js_array_buffer_get_resizable(JSContext *ctx,
     return js_bool(array_buffer_is_resizable(abuf));
 }
 
+/* Every view of the buffer is on its list after this: those in the nursery are made old. */
+static void js_buffer_old_views(JSRuntime *rt, JSArrayBuffer *abuf)
+{
+#if QJS_REGVM
+    YNursery *yn = rt->nursery;
+    uint64_t i;
+
+    if (yn == NULL || abuf->young_at < yn->views_base)
+        return;
+    for (i = abuf->young_at - yn->views_base; i < yn->views_n; i++) {
+        JSObject *p = yn->views[i];
+
+        /* the memory of one that was made old and died can be that of another cell now */
+        if (Y_IS(p) && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && js_is_view_class(p->class_id) && p->u.typed_array->buffer->u.array_buffer == abuf)
+            y_promote_kept(p);
+    }
+    abuf->young_at = 0;
+#endif
+}
+
 void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 {
     JSArrayBuffer *abuf = JS_GetOpaque(obj, JS_CLASS_ARRAY_BUFFER);
@@ -144095,6 +144332,7 @@ void JS_DetachArrayBuffer(JSContext *ctx, JSValueConst obj)
 
     if (!abuf || abuf->detached)
         return;
+    js_buffer_old_views(ctx->rt, abuf);
 #if QJS_EMBED
     if (abuf->counted)
         js_buffer_count(ctx->rt, -(int64_t)abuf->byte_length);
@@ -144183,7 +144421,7 @@ static bool array_buffer_is_resizable(const JSArrayBuffer *abuf)
     return abuf->max_byte_length >= 0;
 }
 
-static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf)
+static void js_array_buffer_update_typed_arrays(JSRuntime *rt, JSArrayBuffer *abuf)
 {
     uint32_t size_log2, size_elem;
     struct list_head *el;
@@ -144192,6 +144430,7 @@ static void js_array_buffer_update_typed_arrays(JSArrayBuffer *abuf)
     uint8_t *data;
     int64_t len;
 
+    js_buffer_old_views(rt, abuf);
     len = abuf->byte_length;
     data = abuf->data;
     list_for_each(el, &abuf->array_list) {
@@ -144274,6 +144513,8 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
             pmax_len = &max_len;
         }
     }
+    if (js_buffer_own_memory(ctx, abuf))
+        return JS_EXCEPTION;
     /* create an empty AB */
     if (new_len == 0) {
         JS_DetachArrayBuffer(ctx, this_val);
@@ -144317,7 +144558,7 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
     abuf->detached = true;
     abuf->realloc_func = NULL;
     abuf->opaque = NULL;
-    js_array_buffer_update_typed_arrays(abuf);
+    js_array_buffer_update_typed_arrays(ctx->rt, abuf);
     ret = js_array_buffer_constructor3(ctx, JS_UNDEFINED, new_len, pmax_len,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
@@ -144408,7 +144649,7 @@ static JSValue js_array_buffer_resize(JSContext *ctx, JSValueConst this_val,
         abuf->byte_length = len;
         abuf->data = data;
     }
-    js_array_buffer_update_typed_arrays(abuf);
+    js_array_buffer_update_typed_arrays(ctx->rt, abuf);
     return JS_UNDEFINED;
 }
 
@@ -146016,7 +146257,10 @@ static JSValue js_typed_array_slice(JSContext *ctx, JSValueConst this_val,
 
     args[0] = this_val;
     args[1] = js_int32(count);
-    arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, 2, args, true);
+    if (js_typed_species_is_default(ctx, p))
+        arr = js_typed_zeros(ctx, ctx->class_proto[p->class_id], count, p->class_id);
+    else
+        arr = js_typed_array___speciesCreate(ctx, JS_UNDEFINED, 2, args, true);
     if (JS_IsException(arr))
         goto exception;
 
@@ -146758,7 +147002,14 @@ static bool js_typed_view_fits(JSValueConst *argv, int classid)
 /* The typed array of the class `classid` and the prototype `proto` over what js_typed_view_fits accepted. */
 static JSValue js_typed_view(JSContext *ctx, JSValueConst proto, JSValueConst *argv, int classid)
 {
-    JSValue obj = js_new_buffer_object(ctx, proto, classid);
+    JSValue obj;
+
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    obj = js_young_view(ctx, proto, classid, JS_VALUE_GET_OBJ(argv[0]), (uint32_t)JS_VALUE_GET_INT(argv[1]), (uint32_t)JS_VALUE_GET_INT(argv[2]));
+    if (!JS_IsUninitialized(obj))
+        return obj;
+#endif
+    obj = js_new_buffer_object(ctx, proto, classid);
 
     if (JS_IsException(obj))
         return obj;
@@ -146773,6 +147024,13 @@ static JSValue js_typed_zeros(JSContext *ctx, JSValueConst proto, uint32_t len, 
 
     if (JS_IsException(buffer))
         return buffer;
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    obj = js_young_view(ctx, proto, classid, JS_VALUE_GET_OBJ(buffer), 0, len);
+    if (!JS_IsUninitialized(obj)) {
+        JS_FreeValue(ctx, buffer);      /* the view names it, and counts it when it is made old */
+        return obj;
+    }
+#endif
     obj = js_new_buffer_object(ctx, proto, classid);
     if (JS_IsException(obj)) {
         JS_FreeValue(ctx, buffer);
@@ -146823,8 +147081,8 @@ static JSValue js_typed_view_new(JSContext *ctx, JSValueConst new_target, JSValu
 
 /* Whether what TypedArraySpeciesCreate makes for `p` is a typed array of the same class by the engine's own constructor, and nothing that
    the program could see is asked on the way: it has the prototype of its class and no properties, `constructor` there is that constructor, and
-   the getter for the species is the one that gives back the constructor. Looked up each time, so nothing has to be kept up to date. */
-static bool js_typed_species_is_default(JSContext *ctx, JSObject *p)
+   the getter for the species is the one that gives back the constructor. */
+static bool js_typed_species_look(JSContext *ctx, JSObject *p)
 {
     JSValueConst home = ctx->class_proto[p->class_id];
     JSShapeProperty *prs;
@@ -146840,13 +147098,47 @@ static bool js_typed_species_is_default(JSContext *ctx, JSObject *p)
     if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.c_function.constructor_magic != js_typed_array_constructor || f->u.cfunc.magic != p->class_id ||
         f->u.cfunc.realm != ctx)
         return false;
+#if QJS_REGVM
+    js_aot_mark_prototype(ctx->rt, JS_VALUE_GET_OBJ(home));
+#endif
     for (q = f; q != NULL && !q->is_exotic; q = q->shape->proto) {
+#if QJS_REGVM
+        js_aot_mark_prototype(ctx->rt, q);
+#endif
         prs = find_own_property(&pr, q, JS_ATOM_Symbol_species);
         if (prs != NULL)
             return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && JS_PR_GS(pr).getter != NULL && JS_PR_GS(pr).getter->class_id == JS_CLASS_C_FUNCTION &&
                    JS_PR_GS(pr).getter->u.cfunc.cproto == JS_CFUNC_getter && JS_PR_GS(pr).getter->u.cfunc.c_function.getter == js_get_this;
     }
     return false;
+}
+
+static bool js_typed_species_is_default(JSContext *ctx, JSObject *p)
+{
+#if QJS_REGVM
+    const uint32_t bit = 1u << (p->class_id - JS_CLASS_UINT8C_ARRAY);
+    JSValueConst home = ctx->class_proto[p->class_id];
+
+    if (JS_VALUE_GET_TAG(home) != JS_TAG_OBJECT || p->shape->proto != JS_VALUE_GET_OBJ(home) || p->shape->prop_count != 0)
+        return false;
+    /* kept while no prototype changes, and the constructors are watched like one */
+    if (unlikely(ctx->species_facts.epoch != ctx->rt->aot_pic_epoch)) {
+        ctx->species_facts.epoch = ctx->rt->aot_pic_epoch;
+        ctx->species_facts.looked = ctx->species_facts.yes = 0;
+    }
+    if (unlikely(!(ctx->species_facts.looked & bit))) {
+        const bool yes = js_typed_species_look(ctx, p);
+
+        if (ctx->species_facts.epoch == ctx->rt->aot_pic_epoch) {
+            ctx->species_facts.looked |= bit;
+            ctx->species_facts.yes |= yes ? bit : 0;
+        }
+        return yes;
+    }
+    return (ctx->species_facts.yes & bit) != 0;
+#else
+    return js_typed_species_look(ctx, p);
+#endif
 }
 
 static JSValue js_typed_array_constructor(JSContext *ctx,
@@ -150754,11 +151046,11 @@ static JSValue js_clone_buffer(JSCloneState *s, JSValueConst from)
 
 /* The buffer `to` stands for `from`, whose memory it gets when the whole clone is made. Until then it has the address and the length for the
    views that are made of it, and nobody reads through them. */
-static void js_clone_lend(JSArrayBuffer *from, JSArrayBuffer *to)
+static void js_clone_lend(JSRuntime *rt, JSArrayBuffer *from, JSArrayBuffer *to)
 {
     to->data = from->data;
     to->byte_length = from->byte_length;
-    js_array_buffer_update_typed_arrays(to);
+    js_array_buffer_update_typed_arrays(rt, to);
 }
 
 static JSValue js_clone_view(JSCloneState *s, JSValueConst from)
@@ -150780,7 +151072,7 @@ static JSValue js_clone_view(JSCloneState *s, JSValueConst from)
         return buffer;
     abuf = JS_VALUE_GET_OBJ(buffer)->u.array_buffer;
     if (abuf->opaque == old)
-        js_clone_lend(old, abuf);
+        js_clone_lend(ctx->rt, old, abuf);
     args[0] = buffer;
     args[1] = js_uint32(ta->offset);
     args[2] = ta->track_rab ? JS_UNDEFINED : js_uint32(is_data_view ? ta->length : ta->length >> typed_array_size_log2(p->class_id));
@@ -150903,6 +151195,8 @@ static int js_clone_lend_all(JSCloneState *s, JSValueConst list, uint32_t n, uin
             JS_ThrowDOMException(ctx, "DataCloneError", "Cannot transfer object of unsupported type.");
             return -1;
         }
+        if (js_buffer_own_memory(ctx, abuf))
+            return -1;
         max_len = abuf->max_byte_length;
         to = js_array_buffer_constructor3(ctx, JS_UNDEFINED, abuf->byte_length, array_buffer_is_resizable(abuf) ? &max_len : NULL,
                                           JS_CLASS_ARRAY_BUFFER, abuf->data ? abuf->data : (uint8_t *)"", abuf->realloc_func, NULL, false);
@@ -150948,10 +151242,10 @@ static int js_clone_settle(JSCloneState *s, JSValueConst list, uint32_t n, bool 
                 to->data = NULL;
                 to->byte_length = 0;
                 to->detached = true;
-                js_array_buffer_update_typed_arrays(to);
+                js_array_buffer_update_typed_arrays(ctx->rt, to);
                 continue;
             }
-            js_clone_lend(from, to);
+            js_clone_lend(ctx->rt, from, to);
             to->realloc_func = from->realloc_func;
             to->opaque = from->opaque;
 #if QJS_EMBED
@@ -150963,7 +151257,7 @@ static int js_clone_settle(JSCloneState *s, JSValueConst list, uint32_t n, bool 
             from->detached = true;
             from->realloc_func = NULL;
             from->opaque = NULL;
-            js_array_buffer_update_typed_arrays(from);
+            js_array_buffer_update_typed_arrays(ctx->rt, from);
         }
     }
     return ret;
