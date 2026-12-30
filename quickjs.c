@@ -1601,8 +1601,8 @@ static JSStackFrame *js_debug_open_frame(JSContext *ctx, int level, JSStackFrame
 static void js_debug_close_frame(JSContext *ctx, JSDebugFrame *f);
 static int js_debug_frame_line(JSContext *ctx, const JSDebugFrame *f, int *pcol);
 static int js_debug_frame_key(JSContext *ctx, const JSDebugFrame *f, const struct JSFunctionBytecode *b);
-static void close_var_ref(JSRuntime *rt, struct JSVarRef *var_ref);
 #endif
+static void close_var_ref(JSRuntime *rt, struct JSVarRef *var_ref);
 
 #if !QJS_REGVM
 /* The stack-only build has no light frames: the logical stack is the real
