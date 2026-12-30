@@ -4809,6 +4809,7 @@ static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 }
 
 static bool js_gc_admit(JSRuntime *rt);
+static bool gcp_able(JSRuntime *rt);
 
 static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t size)
 {
@@ -4826,6 +4827,12 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
         rt->malloc_gc_threshold += rt->malloc_gc_threshold >> 4;
         js_gc_near_limit(rt, rt->malloc_state.malloc_size);
         rt->gcp.more = true;
+        return;
+    }
+    if (force_gc && rt->gcp.on && gcp_able(rt) && js_memory_limit(rt) == 0 && rt->malloc_state.malloc_size < rt->drc_malloc_mark) {
+        /* gcp_due says when all is looked at, and the next safepoint reconciles once the heap reaches its mark. A reconcile here would come with the nursery half
+           full, and again as soon as the heap has grown by the little that it gave back. This is only for what never comes to a safepoint. */
+        rt->malloc_gc_threshold = rt->drc_malloc_mark + max_int64(rt->malloc_state.malloc_size >> 3, GC_MIN_STEP);
         return;
     }
     if (force_gc) {
