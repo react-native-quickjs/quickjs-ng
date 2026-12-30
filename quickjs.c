@@ -49689,11 +49689,33 @@ static const regvm_handler regvm_cmp_reg_reg_s_sub[256] = T_CMP_TABLE(branch_cmp
             T_CMP_GO((JS_VALUE_GET_FLOAT64(_a) OP_ js_i32_to_f64(IMMEXPR)) != INV_, OFFEXPR, SZ_); \
         __attribute__((musttail)) return regvm_t_##FORM##_slow(REGVM_PASS); \
     }
+/* The cases of a `switch` test one register over and over: where nobody counts or watches the instructions, one handler goes through the
+   whole run. Two instructions with the same HEAD_ bytes have the same operation, sense and register. */
+#if QJS_JIT_TPL || defined(QJS_REGVM_COUNT)
+#define T_CMP_IMM_RUN(HEAD_, IMMEXPR, SZ_) ((void)0)
+#else
+#if QJS_JIT
+#define T_CMP_IMM_PLAIN() (regvm_k == (const void *)regvm_threaded)
+#else
+#define T_CMP_IMM_PLAIN() 1
+#endif
+#define T_CMP_IMM_RUN(HEAD_, IMMEXPR, SZ_) do { \
+        if (ip[SZ_] == ip[0] && T_CMP_IMM_PLAIN()) { \
+            uint32_t _head = regvm_ld_u32(ip) & (HEAD_); \
+            while (_v != (IMMEXPR) && ip[SZ_] == ip[0] && (regvm_ld_u32(ip + (SZ_)) & (HEAD_)) == _head) \
+                ip += (SZ_); \
+        } \
+    } while (0)
+#endif
 #define T_DEF_CMP_IMM_EQ(FORM, NM, WANT_, STRICT_, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
     static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
     { \
-        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT)) \
-            T_CMP_GO((js_int_at(&FR(LAEXPR)) == (IMMEXPR)) == WANT_, OFFEXPR, SZ_); \
+        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT)) { \
+            int32_t _v = js_int_at(&FR(LAEXPR)); \
+            if ((WANT_) && (STRICT_)) \
+                T_CMP_IMM_RUN((SZ_) == T_SZ_BRIT ? 0xffffffffu : 0xffffffu, IMMEXPR, SZ_); \
+            T_CMP_GO((_v == (IMMEXPR)) == WANT_, OFFEXPR, SZ_); \
+        } \
         JSValue _a = FR(LAEXPR); \
         if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(_a))) \
             T_CMP_GO((JS_VALUE_GET_FLOAT64(_a) == js_i32_to_f64(IMMEXPR)) == WANT_, OFFEXPR, SZ_); \
