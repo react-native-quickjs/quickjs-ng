@@ -139176,6 +139176,9 @@ static JSValue js_promise_constructor(JSContext *ctx, JSValueConst new_target,
     ret = JS_Call(ctx, executor, JS_UNDEFINED, 2 - alone, vc(args));
     if (JS_IsException(ret)) {
         JSValue ret2, error;
+        /* what stops the program does not become the reason of a promise */
+        if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+            goto fail;
         error = JS_GetException(ctx);
         if (alone) {
             args[1] = js_settle_function(ctx, obj, JS_VALUE_GET_OBJ(args[0]));
