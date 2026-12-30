@@ -1880,12 +1880,10 @@ JSContext *JS_NewCustomContext(JSRuntime *rt)
         JS_SetPropertyFunctionList(ctx, obj, &qjs_object, 1);
 #if QJS_EMBED
         JS_SetPropertyStr(ctx, obj, "queueMicrotask", JS_NewCFunction(ctx, js_queue_microtask, "queueMicrotask", 1));
-        if (JS_AddIntrinsicAToB(ctx) || JS_AddPerformance(ctx))
+        if (JS_AddIntrinsicAToB(ctx) || JS_AddIntrinsicStructuredClone(ctx) || JS_AddPerformance(ctx))
             fatal(1, "no room for the globals of a host");
 #endif
         JS_FreeValue(ctx, obj);
-        if (JS_AddIntrinsicStructuredClone(ctx))
-            fatal(1, "no room for structuredClone");
     }
     return ctx;
 }

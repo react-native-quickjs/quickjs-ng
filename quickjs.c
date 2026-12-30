@@ -9023,7 +9023,7 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicWebAssembly(ctx) ||
 #endif
         /* the host has its own of these */
-        (!QJS_EMBED && (JS_AddIntrinsicAToB(ctx) || JS_AddPerformance(ctx)))) {
+        (!QJS_EMBED && (JS_AddIntrinsicAToB(ctx) || JS_AddIntrinsicStructuredClone(ctx) || JS_AddPerformance(ctx)))) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
