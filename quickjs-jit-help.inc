@@ -4203,8 +4203,19 @@ static int jh_poll(JSContext *ctx)
         ctx->rt->jit->own = NULL;           /* the handler may run code that reads the variable */
         if (unlikely(__js_poll_interrupts(ctx)))
             return 2;
-        if (unlikely(co->early) && ++co->polls == JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
-            co->b->jit->nearly++;
+        if (unlikely(co->early == JIT_EARLY) && ++co->polls >= JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
+            JSFunctionBytecode *b = co->b;
+
+            if (co->pc == 0) {
+                co->polls = 0;
+                if (ctx->rt->jit->free != NULL) {
+                    b->jit->nearly++;
+                    co->early = JIT_AGAIN;
+                    js_jit_request(b->realm, b, 0, co->framed, NULL);
+                }
+                goto done;
+            }
+            b->jit->nearly++;
 #if QJS_JIT_DEBUG
             ctx->rt->jit->log_why = "early";
 #endif
@@ -4215,6 +4226,7 @@ static int jh_poll(JSContext *ctx)
             js_jit_set_tab(ctx->rt, co->b);
         }
     }
+done:
     js_drc_safepoint(ctx->rt);
     if (unlikely(ctx->rt->gcp.more))
         gcp_poll(ctx->rt);

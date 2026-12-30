@@ -959,7 +959,7 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
         fn->flags |= JFN_AOT;
         /* a getter that only reads is not called by the interpreter: watching it never ends, and what it reads is noted where it is asked for */
         if (!self && (b->jit == NULL || b->jit->ninval < JIT_WARY) && !regvm_trivial_getter(ctx->rt, b))
-            job->co->early = 1;
+            job->co->early = JIT_EARLY;
     }
     return (int32_t)in->nfns++;
 }
@@ -2506,11 +2506,26 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     return 1;
 }
 
+/* The code that `co` is to replace, if any. */
+static JSJitCode *jit_older(const JSJitCode *co)
+{
+    JSJitCode *o;
+
+    for (o = co->b->jit->code; o != NULL; o = o->next)
+        if (o != co && o->early == JIT_AGAIN && !o->dead && o->pc == co->pc && o->framed == co->framed)
+            break;
+    return o;
+}
+
 /* Take a code record that never became code out of its function and free it. */
 static void jit_code_drop(JSRuntime *rt, JSJitCode *co)
 {
-    JSJitCode **p;
+    JSJitCode **p, *o = jit_older(co);
 
+    if (o != NULL) {
+        o->early = JIT_EARLY;               /* it stays, and asks again */
+        o->polls = 0;
+    }
     for (p = &co->b->jit->code; *p != NULL && *p != co; p = &(*p)->next)
         ;
     if (*p == co)
@@ -2548,7 +2563,7 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
 static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 {
     JSJit *J = rt->jit;
-    JSJitCode *co = job->co;
+    JSJitCode *co = job->co, *old;
     JSFunctionBytecode *b;
 
     J->st_ns += job->ns;
@@ -2569,6 +2584,10 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 #if QJS_JIT_DEBUG
         jit_log_close(J, job, co, job->out.ok ? "memory" : job->out.why);
 #endif
+        if (jit_older(co) != NULL) {
+            jit_code_drop(rt, co);
+            return;
+        }
         jit_failed(rt, co, job->out.ok ? "memory" : job->out.why);
         jit_code_drop(rt, co);
         js_jit_set_tab(rt, b);
@@ -2584,6 +2603,11 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
     J->st_bytes += co->len;
     b->jit->code_made += co->len;
     jit_form(rt, b)->made = b->jit->code_made;
+    if ((old = jit_older(co)) != NULL) {
+        old->early = JIT_OLD;
+        old->polls = 0;
+        J->nold++;
+    }
     if (!co->framed) {
         b->jit_opt = co;
         b->jit_nat = co->code;
@@ -2634,6 +2658,28 @@ static void js_jit_job_poll(JSJit *J)
                 js_jit_request(jf->b->realm, jf->b, 0, !jit_unframed(jf->b), NULL);
         }
     }
+    if (J->nold) {
+        struct list_head *el, *el1;
+
+        J->nold = 0;
+        list_for_each_safe(el, el1, &J->codes) {
+            JSJitCode *co = list_entry(el, JSJitCode, link);
+
+            if (co->early != JIT_OLD)
+                continue;
+            if (++co->polls < JIT_OLD_POLLS && jit_live(J->rt, co)) {
+                J->nold++;
+                continue;
+            }
+#if QJS_JIT_DEBUG
+            J->log_why = "old";
+#endif
+            jit_kill(J->rt, co);
+#if QJS_JIT_DEBUG
+            J->log_why = NULL;
+#endif
+        }
+    }
     if (J->ndead)
         jit_sweep(J->rt);
 }
@@ -2651,7 +2697,7 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
     if (QJS_JIT_AHEAD || jf == NULL || jf->state != JIT_READY || J->mode < JS_JIT_FULL || (pc == 0 && jf->no_entry) || im_only(J))
         return;
     for (co = jf->code; co != NULL; co = co->next)
-        if (co->pc == pc && co->framed == framed && !co->dead)
+        if (co->pc == pc && co->framed == framed && !co->dead && co->early != JIT_AGAIN)
             return;                         /* there, or being made */
 #if QJS_JIT_DEBUG
     {
@@ -2695,7 +2741,8 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
     if (!js_jit_take(job, b, pc, framed, f)) {
         co->job = NULL;
         job->co = NULL;
-        jit_failed(rt, co, "snapshot");
+        if (jit_older(co) == NULL)
+            jit_failed(rt, co, "snapshot");
         jit_code_drop(rt, co);
         job->next = J->free;
         J->free = job;

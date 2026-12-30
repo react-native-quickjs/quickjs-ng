@@ -54,6 +54,7 @@
 #define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
 #define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
 #define JIT_MAX_EARLY       3       /* and how often */
+#define JIT_OLD_POLLS       200     /* so long a frame may stay in it when there is better code */
 #define JIT_LITS            64      /* regexp literals whose object is shared */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
@@ -97,7 +98,7 @@ typedef struct JSJitCode {
     uint32_t log_no;                /* its number in the log */
     uint32_t died;                  /* JSJit.ncollect when it was killed */
     uint32_t born;                  /* JSJit.ntaught when its compile started */
-    uint8_t early;                  /* made while a function it could have built in was still being watched for the first time */
+    uint8_t early;                  /* JIT_EARLY: made while a function it could have built in was still being watched for the first time; what became of it: */
     uint8_t polls;                  /* that came while it ran, if so */
     uint8_t mapped;                 /* the code, its table and most of what follows are in a mapped file */
     uint64_t *table;                /* its link table, if it has one */
@@ -145,6 +146,8 @@ enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF,
 #define JIT_SUPER_AT(pc) ((uint32_t)(pc) | 0x80000000u)     /* in JSJitGet.site: `super.name`, which has no cache */
 
 enum { JIT_COLD, JIT_PROF, JIT_READY, JIT_REFUSED };
+/* JSJitCode.early. AGAIN: it runs until the code that is being made for the same place is there. OLD: that is there, and who is still in this one may finish. */
+enum { JIT_EARLY = 1, JIT_AGAIN, JIT_OLD };
 #define JIT_IS_PROF(state) (!QJS_JIT_AHEAD && (state) == JIT_PROF)    /* nothing is watched when nothing will be compiled */
 enum { JIT_LATE = 8, JIT_TEACH = 300, JIT_TEACHERS = 6, JIT_ONLY_EXITS = 2000 };
 
@@ -273,6 +276,7 @@ typedef struct JSJit {
     uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
     struct list_head fns, codes, dead;
     uint32_t ndead;
+    uint32_t nold;                  /* codes that are JIT_OLD */
     JSJitVals *vals;
     JSRegRun none;                  /* stands for the caller of a light frame that has no light caller */
     JSStackFrame none_sf;
@@ -3263,7 +3267,7 @@ static int js_jit_on_poll(JSContext *ctx)
     }
 #endif
     ctx->interrupt_counter = tick - tick / 8 + (int)((J->rnd >> 16) % (tick / 4));
-    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead)
+    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead || J->nold)
         js_jit_job_poll(J);
 #ifdef QJS_GC_STRESS
     return 0;
@@ -3665,7 +3669,7 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
     if (rt->jit->log != NULL)
         fprintf(rt->jit->log, "exit %u %u %u %u %u\n", co->log_no, (uint32_t)(e - co->exits), e->reason, e->blame >> 16, pc);
 #endif
-    if (e->reason >= JX_NREASONS || e->reason == JX_POLL || e->reason == JX_LEAVE || e->reason == JX_INVALID || co->dead)
+    if (e->reason >= JX_NREASONS || e->reason == JX_POLL || e->reason == JX_LEAVE || e->reason == JX_INVALID || co->dead || co->early == JIT_OLD)
         return;
     if (rt->jit->image != NULL && !co->late && b != NULL)
         im_lesson(rt->jit->image, b, pc, e->reason);
@@ -3818,6 +3822,20 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
             /* the second time its shapes were not all: a place many of them reach, where asking the engine is cheaper than learning each */
             qf->fb[at] |= JF_SHAPE;
         qf->fb2[at] |= bit[q->reason];
+    }
+    if (e->reason == JX_COLD && co->pc == 0 && own->state == JIT_READY && !QJS_JIT_AHEAD && !im_only(rt->jit) && !co->late &&
+        (co->early == JIT_AGAIN || (own->ncold + 1) % JIT_COLDS != 0)) {
+        /* What it came to is known by now, and so is what followed (teach_left). The next poll has it made again, and until that is done this code is better than none. */
+        if (co->early != JIT_AGAIN) {
+            own->ncold++;
+            own->nearly = min_int(own->nearly, JIT_MAX_EARLY - 1);
+            co->early = JIT_EARLY;
+            co->polls = JIT_EARLY_POLLS;
+        }
+        co->nexit = 0;
+        for (uint32_t k = 0; k < co->nexits; k++)
+            co->exits[k].count = 0;
+        return;
     }
     jit_kill(rt, co);
     if (!co->late)                          /* else it is put in place again, with what exists by now */
