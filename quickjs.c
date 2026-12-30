@@ -7610,6 +7610,8 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         return 0;
     k = &yn->cls[idx];
     if (!k->ready) {
+        if (bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
+            return 0;                       /* no block is so large: 47 fields with values of two words */
         k->stride = idx < Y_CLS_LONG || idx >= Y_CLS_WIDE ? arena_block_sizes[bsi] : 8 + sizeof(JSObject) + sizeof(JSProperty) + y_long_room[idx - Y_CLS_LONG] * sizeof(JSValue);
         assert(k->stride >= Y_CELL_MIN);
         k->hdrw = (uint64_t)Y_CHUNK_IDX | ((uint64_t)bsi << 16) | (gcw << 24) | ((uint64_t)Y_RCB + 1ull) << 32; k->ready = 1;
@@ -136464,12 +136466,13 @@ static JSValue js_promise_new(JSContext *ctx, JSValueConst new_target,
 /* Whether something in the function's own program depends on how many arguments it got: `arguments`, a rest parameter or an eval */
 static bool js_sees_argc(JSFunctionBytecode *b)
 {
-    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
+    const uint8_t *p = b->regvm_code, *end;
 
     if (b->argc_seen != 0)
         return b->argc_seen == 2;
     if (b->is_lazy || p == NULL)
         return true;                        /* its program is not there yet, or not the final one */
+    end = p + b->regvm_len;
     b->argc_seen = 1;
     while (p < end) {
         const int op = *p, sz = regvm_rop_wsize(b->realm->rt->regvm_rop_info, op);
