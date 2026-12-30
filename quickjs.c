@@ -22537,19 +22537,28 @@ JS_ThrowError2(JSContext *ctx, JSErrorEnum error_num, bool add_backtrace,
     return JS_Throw(ctx, obj);
 }
 
+/* Is it bytecode, or the code compiled from it, that runs, and not a function of C? A frame of the interpreter's arena has no JSStackFrame. */
+static bool js_bytecode_runs(JSRuntime *rt)
+{
+#if QJS_JIT
+    if (rt->jit_act != NULL && js_jit_innermost(rt, NULL) != NULL)
+        return true;
+#endif
+#if QJS_REGVM
+    if (regvm_light_head(rt->regvm_cur))
+        return true;
+#endif
+    return rt->current_stack_frame != NULL && JS_GetFunctionBytecode(rt->current_stack_frame->cur_func) != NULL;
+}
+
 static JSValue JS_PRINTF_FORMAT_ATTR(3, 0)
 JS_ThrowError(JSContext *ctx, JSErrorEnum error_num,
               JS_PRINTF_FORMAT const char *fmt, va_list ap)
 {
     JSRuntime *rt = ctx->rt;
-    JSStackFrame *sf;
-    bool add_backtrace;
 
     /* the backtrace is added later if called from a bytecode function */
-    sf = rt->current_stack_frame;
-    add_backtrace = !rt->in_out_of_memory &&
-        (!sf || (JS_GetFunctionBytecode(sf->cur_func) == NULL));
-    return JS_ThrowError2(ctx, error_num, add_backtrace, fmt, ap);
+    return JS_ThrowError2(ctx, error_num, !rt->in_out_of_memory && !js_bytecode_runs(rt), fmt, ap);
 }
 
 #define JS_ERROR_MAP(X)     \
