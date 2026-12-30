@@ -84,7 +84,14 @@ typedef struct JLate { uint32_t pc; PEdge e; } JLate;
 typedef struct RetEdge { uint32_t from, val; int dirty; } RetEdge;
 
 /* One function being built: the compiled one, or an inlined callee. */
+/* The call of an async function that never waits, while the JS version of it (JJInput.asyncfn) is built in: what its body is given. */
+typedef struct JBody {
+    uint32_t thisv, args[JJ_MAX_CALL_ARGS];
+    int argc, fn, done;             /* the function's number in fns; the body was built */
+} JBody;
+
 typedef struct Inst {
+    JBody *body;                    /* of that JS version; else NULL */
     JJFn *fn;
     uint32_t fni;
     struct Inst *parent;
@@ -174,6 +181,7 @@ typedef struct JB {
     int nfix, matdepth;
     uint32_t *extra[JJ_MAX_CALL_ARGS + 8];  /* nodes held in local variables of the builder */
     int nextra;
+    JBody *body;                    /* for the next function built in */
     uint32_t after;                 /* what follows the join being made, for what is read there; JN_NONE: everything */
     uint8_t selfk;                  /* the function object was found to be JJInput.self_obj */
     struct { uint32_t fn, slot, val, ver, block; } cellfact;    /* the last store to a closure's variable; fn JN_NONE: none */

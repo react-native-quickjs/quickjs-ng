@@ -217,6 +217,8 @@ static uint32_t inline_call(JB *jb, int fni, uint32_t callee, uint32_t thisv, co
     fn->used |= JU_ANY;
     if (jb_vfunc_of(jb, callee) != NULL || jb_fobj_of(jb, callee) != NULL)
         fn->flags |= JFN_MADE;
+    in->body = jb->body;
+    jb->body = NULL;
     in->fn = fn;
     in->fni = (uint32_t)fni;
     in->parent = p;
@@ -904,6 +906,50 @@ static uint32_t fast_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t t
 }
 #endif
 
+/* The call of an async function that never waits: the engine's JS version of such a call, built in here together with the body. JN_NONE: not this time. */
+static uint32_t async_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, const uint32_t *args, int argc, int dst)
+{
+    JGraph *g = jb->g;
+    uint32_t a[2], u, r;
+    JJCallee self;
+    JBody body;
+    int k;
+
+    if (g->in->asyncfn == 0 || (g->in->fns[t->fn].flags & (JFN_ASYNC | JFN_FRAME)) != (JFN_ASYNC | JFN_FRAME) || jb->effect || argc > JJ_MAX_CALL_ARGS ||
+        (jb->inst->fn->fb[jb->pc] & JF_TYPE) || jb->inst->depth + 1 >= JJ_INL_DEPTH || jb->nextra + argc + 1 > (int)(sizeof(jb->extra) / sizeof(jb->extra[0])))
+        return JN_NONE;
+    memset(&self, 0, sizeof(self));
+    self.kind = JC_JS;
+    self.fn = g->in->asyncfn - 1;
+    self.selffn = self.ishape = -1;
+    if (!may_inline(jb, &self, 0))
+        return JN_NONE;
+    self.fn = t->fn;
+    if (!may_inline(jb, &self, 0))
+        return JN_NONE;
+    memset(&body, 0, sizeof(body));
+    body.thisv = thisv;
+    body.argc = argc;
+    body.fn = t->fn;
+    for (k = 0; k < argc; k++) {
+        body.args[k] = args[k];
+        jb->extra[jb->nextra++] = &body.args[k];
+    }
+    jb->extra[jb->nextra++] = &body.thisv;
+    u = jb_undef(jb);
+    a[0] = callee;
+    a[1] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_NEW, R_TAG, JT_OBJ | JT_NULL, 1, &u));
+    if (jb->dead) {
+        jb->nextra -= argc + 1;
+        return a[1];
+    }
+    jb->body = &body;
+    r = inline_call(jb, g->in->asyncfn - 1, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)g->in->asyncobj)), u, a, 2, dst, 0, JN_NONE, NULL);
+    if (!body.done)
+        jb->nextra -= argc + 1;
+    return r;
+}
+
 /* The call of one target whose identity is established. */
 static uint32_t call_target(JB *jb, const JJCallee *t, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
@@ -914,6 +960,12 @@ static uint32_t call_target(JB *jb, const JJCallee *t, uint32_t callee, uint32_t
     if (!ctor && t->nfast != 0 && (r = fast_call(jb, t, callee, thisv, args, argc)) != JN_NONE)
         return r;
 #endif
+    if (t->fn >= 0 && (jb->g->in->fns[t->fn].flags & JFN_GEN)) {
+        /* what the body returns is not what the call gives */
+        if (!ctor && (r = async_call(jb, t, callee, thisv, args, argc, dst)) != JN_NONE)
+            return r;
+        return window_call(jb, ctor ? JH_CONSTRUCT : JH_CALL, callee, ctor ? callee : thisv, args, argc);
+    }
     if (t->kind != JC_JS && (r = native_call(jb, ctor ? t->natnew : t->nat, callee, thisv, args, argc)) != JN_NONE)
         return r;
     if (t->kind != JC_JS)
@@ -1323,6 +1375,8 @@ static uint32_t native_target(JB *jb, const JJCallee *t, uint32_t callee, uint32
 {
     uint32_t r;
 
+    if (t->fn >= 0)
+        return call_target(jb, t, callee, thisv, args, argc, dst, ctor);
     if (!ctor && t->intrin == JI_FNCALL)
         return function_call(jb, t, callee, thisv, args, argc, dst);
     if (!ctor && (t->intrin == JI_FNAPPLY || t->intrin == JI_REFLAPPLY)) {
@@ -1439,6 +1493,20 @@ static int is_settler(JB *jb, uint32_t n)
 
 uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
+    if (jb->inst->body != NULL && argc != 3) {
+        JBody *y = jb->inst->body;
+        uint32_t a[2];
+
+        if (argc == 0) {
+            y->done = 1;
+            jb->nextra -= y->argc + 1;
+            return inline_call(jb, y->fn, callee, y->thisv, y->args, y->argc, dst, 0, JN_NONE, NULL);
+        }
+        a[0] = args[0];
+        a[1] = jb_virt(jb, args[1]) != NULL ? jb_materialise(jb, args[1]) : args[1];
+        jb_call(jb, J_CALL_H, JH_PROMISE_DONE, R_NONE, 0, 2, a);
+        return jb_undef(jb);
+    }
     if (!ctor && jb_virt(jb, callee) == NULL && is_settler(jb, callee)) {
         uint32_t a[2];
 

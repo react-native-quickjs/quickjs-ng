@@ -60,6 +60,7 @@
 #define JIT_MAX_EARLY       3       /* and how often */
 #define JIT_OLD_POLLS       200     /* so long a frame may stay in it when there is better code */
 #define JIT_LITS            64      /* regexp literals whose object is shared */
+#define JIT_SELF_ASYNC      13      /* SELF_ASYNC, the last of JSJit.selfs */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
 #define JIT_WARY            7       /* after so many times nothing is left out because it never ran */
@@ -298,7 +299,7 @@ typedef struct JSJit {
     JSRegRun *br_f;
     JSJitFn *br_fn;
     uint32_t br_pc, br_next;
-    JSValue selfs[13], selfb[13];   /* ... and the builtins they stand for, which a backtrace names */
+    JSValue selfs[14], selfb[14];   /* ... and the builtins they stand for, which a backtrace names */
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;
@@ -1026,8 +1027,8 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
     return nb;
 }
 
-/* The JS version of a builtin shows as the builtin. */
-static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
+/* The JS version of a builtin shows as the builtin, and that of a call not at all. Returns how many frames are left. */
+static int js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
 {
     const JSJit *J = rt->jit;
     int i, k;
@@ -1039,6 +1040,12 @@ static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
             continue;
         for (k = 0; k < (int)countof(J->selfs) && jit_bc_of(J->selfs[k]) != b; k++)
             ;
+        if (k == JIT_SELF_ASYNC) {
+            memmove(&bt[i], &bt[i + 1], sizeof(bt[0]) * (size_t)(nb - i - 1));
+            nb--;
+            i--;
+            continue;
+        }
         if (k == countof(J->selfs) || JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
             continue;
         bt[i].func = J->selfb[k];
@@ -1047,6 +1054,7 @@ static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
         bt[i].cur_pc = NULL;
         bt[i].rpc = -1;
     }
+    return nb;
 }
 
 #if JS_ENABLE_DEBUGGER

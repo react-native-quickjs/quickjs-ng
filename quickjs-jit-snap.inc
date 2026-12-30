@@ -428,10 +428,11 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
 /* ---- the engine's JS versions of builtins ---- */
 
 /* The iterating methods of arrays, for being built into their caller together with the function they are given. The index loop, the holes
-   and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. The last one is `new Promise`:
-   `p` is the promise, `r` the function that resolves it, both made beforehand, and `x` is js_jit_promise_fail. */
+   and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. After those `new Promise`: `p` is
+   the promise, `r` the function that resolves it, both made beforehand, and `x` is js_jit_promise_fail. And the call of an async function `f` that
+   never waits: `f()` stands for its body alone with what the call was given, `p` is the promise, and `y` is js_jit_promise_done. */
 static const char js_jit_self_src[] =
-    "(function(x){return[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
+    "(function(x,y){return[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&f(this[i],i,this))return true;return false},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&!f(this[i],i,this))return false;return true},"
     "function(f){for(var n=this.length,i=0,v;i<n;i++){v=this[i];if(f(v,i,this))return v}},"
@@ -448,9 +449,12 @@ static const char js_jit_self_src[] =
     "function(f,a,k){for(var i=this.length-1-k,r=a;i>=0;i--)if(i in this)r=f(r,this[i],i,this);return r},"
     "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
     "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1},"
-    "function(f,p,r){try{f(r)}catch(e){x(p,r,e)}return p}]})";
+    "function(f,p,r){try{f(r)}catch(e){x(p,r,e)}return p},"
+    "function(f,p){var v;try{v=f()}catch(e){x(p,null,e);return p}y(p,v);return p}]})";
 enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
-       SELF_PROMISE, SELF_COUNT };
+       SELF_PROMISE, SELF_ASYNC, SELF_COUNT };
+
+_Static_assert(SELF_ASYNC == JIT_SELF_ASYNC, "backtraces leave it out");
 
 _Static_assert(SELF_COUNT == countof(((JSJit *)0)->selfs), "JSJit.selfs has a place for each");
 
@@ -465,11 +469,17 @@ static int jit_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
     return !b->is_lazy;
 }
 
-/* What was given to `new Promise` threw `argv[2]`: the promise argv[0] is rejected, unless its resolving function argv[1] was called before. */
+/* What was given to `new Promise` threw `argv[2]`: the promise argv[0] is rejected, unless its resolving function argv[1] was called before.
+   Null: it is the promise of an async function. */
 static JSValue js_jit_promise_fail(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
-    JSValue f = js_settle_function(ctx, argv[0], JS_VALUE_GET_OBJ(argv[1])), r;
+    JSValue f, r;
 
+    if (JS_IsNull(argv[1])) {
+        js_promise_settle(ctx, argv[0], argv[2], true);
+        return JS_UNDEFINED;
+    }
+    f = js_settle_function(ctx, argv[0], JS_VALUE_GET_OBJ(argv[1]));
     if (JS_IsException(f))
         return f;
 #if JS_ENABLE_DEBUGGER
@@ -483,6 +493,12 @@ static JSValue js_jit_promise_fail(JSContext *ctx, JSValueConst this_val, int ar
 #endif
     JS_FreeValue(ctx, f);
     return r;
+}
+
+static JSValue js_jit_promise_done(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    js_promise_settle(ctx, argv[0], argv[1], false);
+    return JS_UNDEFINED;
 }
 
 static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
@@ -519,10 +535,11 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
 #endif
     }
     if (!JS_IsException(arr)) {
-        JSValue make = arr, fail = JS_NewCFunction(ctx, js_jit_promise_fail, "", 3);
+        JSValue make = arr, f[2] = { JS_NewCFunction(ctx, js_jit_promise_fail, "", 3), JS_NewCFunction(ctx, js_jit_promise_done, "", 2) };
 
-        arr = JS_IsException(fail) ? fail : JS_Call(ctx, make, JS_UNDEFINED, 1, vc(&fail));
-        JS_FreeValue(ctx, fail);
+        arr = JS_IsException(f[0]) || JS_IsException(f[1]) ? JS_EXCEPTION : JS_Call(ctx, make, JS_UNDEFINED, 2, vc(f));
+        JS_FreeValue(ctx, f[0]);
+        JS_FreeValue(ctx, f[1]);
         JS_FreeValue(ctx, make);
     }
     if (JS_IsException(arr)) {
@@ -534,7 +551,7 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JSFunctionBytecode *b = jit_bc_of(v);
         JSJitFn *jf;
 
-        if (b != NULL && jit_whole_fn(ctx, b) && (b->regvm_light || (k == SELF_PROMISE && jit_framable(b))) && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
+        if (b != NULL && jit_whole_fn(ctx, b) && (b->regvm_light || (k >= SELF_PROMISE && jit_framable(b))) && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
             /* never compiled by itself; `sup` 4 tells a backtrace that there is no line to show */
             jf->state = JIT_REFUSED;
             jf->sup = 4;
@@ -948,7 +965,7 @@ static void take_atoms(JSRuntime *rt, JSJitJob *job, JJFn *fn)
 static uint32_t jit_fn_flags(JSContext *ctx, JSFunctionBytecode *b, int self)
 {
     return (b->is_strict_mode ? JFN_STRICT : 0) | (jit_class_ctor(ctx->rt, b) ? JFN_CTOR : 0) | (b->is_derived_class_constructor ? JFN_DERIVED : 0) |
-           (js_jit_light(b) ? JFN_LIGHT : 0) | (jit_framable(b) ? JFN_FRAME : 0) | (self ? JFN_SELF : 0) | (b->func_kind != JS_FUNC_NORMAL ? JFN_GEN : 0) | (jit_direct(ctx->rt->jit, b, ctx) ? JFN_DIRECT : 0);
+           (js_jit_light(b) ? JFN_LIGHT : 0) | (jit_framable(b) ? JFN_FRAME : 0) | (self ? JFN_SELF : 0) | (b->func_kind != JS_FUNC_NORMAL ? JFN_GEN : 0) | (b->func_kind == JS_FUNC_ASYNC ? JFN_ASYNC : 0) | (jit_direct(ctx->rt->jit, b, ctx) ? JFN_DIRECT : 0);
 }
 
 /* The number of a function in the snapshot, entering it if it may be built into its caller; -1 when not. */
@@ -967,7 +984,7 @@ static int32_t take_fn(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, int
         return -1;
     if (in->nfns != 0) {
         if (b->has_stops || b->realm != ctx || b->is_lazy || b->regvm_code == NULL || b->regvm_len > (self == 1 ? JJ_INL_SELF : b->jit != NULL && b->jit->watched ? JJ_INL_WATCHED : self == 2 ? JJ_INL_CTOR : JJ_INL_MAX) || (!js_jit_light(b) && !jit_framable(b)) ||
-            b->func_kind != JS_FUNC_NORMAL || b->arg_count > JJ_MAX_CALL_ARGS ||
+            (b->func_kind != JS_FUNC_NORMAL && (b->func_kind != JS_FUNC_ASYNC || !jit_gen_plain(b))) || b->arg_count > JJ_MAX_CALL_ARGS ||
             job->bytes > 10 * JJ_INL_TOTAL)
             return -1;
     }
@@ -1819,6 +1836,19 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
     c->obj = t->fobj;
     if (t->fobj->class_id == JS_CLASS_BOUND_FUNCTION)
         return (c->bound = take_bound(ctx, job, t)) != NULL;
+    if (t->fobj->class_id == JS_CLASS_ASYNC_FUNCTION) {
+        JSFunctionBytecode *b = t->fobj->u.func.function_bytecode;
+
+        if (ctor || !jit_gen_plain(b) || !jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(b)))
+            return 0;
+        c->fn = take_fn(ctx, job, b, 0);
+        if (c->fn >= 0 && job->in.asyncfn == 0 && J->ctx == ctx && jit_bc_of(J->selfs[SELF_ASYNC]) != NULL &&
+            jit_ref(ctx->rt, &job->co->refs, J->selfs[SELF_ASYNC])) {
+            job->in.asyncfn = take_fn(ctx, job, jit_bc_of(J->selfs[SELF_ASYNC]), 1) + 1;
+            job->in.asyncobj = JS_VALUE_GET_OBJ(J->selfs[SELF_ASYNC]);
+        }
+        return c->fn >= 0;
+    }
     c->nat = native_of(ctx, t->fobj);
     c->natnew = native_new_of(ctx, t->fobj);
 #if QJS_EMBED
@@ -2434,6 +2464,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
     memset(in->ta_shape, 0xff, sizeof(in->ta_shape));
     in->result_shape = -1;
+    in->asyncfn = 0;
     in->inline_total = J->inl != 0 ? J->inl : JJ_INL_TOTAL;
     in->inline_floor = -in->inline_total;
     in->count = J->count;

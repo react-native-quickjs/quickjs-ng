@@ -1069,6 +1069,7 @@ typedef struct JSJitBound { JSObject *to; JSValue thisv, v[JJ_BOUND_ARGS]; int f
 static int jit_calls_class(JSRuntime *rt, const JSObject *p, int ctor)
 {
     return p->class_id == JS_CLASS_BYTECODE_FUNCTION || p->class_id == JS_CLASS_C_FUNCTION ||
+           (p->class_id == JS_CLASS_ASYNC_FUNCTION && !ctor && jit_gen_plain(p->u.func.function_bytecode)) ||
 #if QJS_EMBED
            (p->class_id == JS_CLASS_HOST_FUNCTION && !ctor) ||
 #endif
@@ -1199,6 +1200,8 @@ static int prof_target(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee,
         prof_watch(ctx, bc);            /* one with a template of its constants does not run */
     if (extra != NULL)
         prof_watch(ctx, extra);
+    if (bc == NULL && p->class_id == JS_CLASS_ASYNC_FUNCTION)
+        prof_watch(ctx, p->u.func.function_bytecode);
     return 1;
 many:
     for (k = 0; k < JC_WAYS; k++)

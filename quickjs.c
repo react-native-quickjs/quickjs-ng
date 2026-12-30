@@ -42197,7 +42197,7 @@ static bool js_jit_act_at(struct JSJitAct *act, JSRegRun *light, JSStackFrame *s
 static struct JSJitAct *js_jit_act_prev(struct JSJitAct *act);
 static bool js_jit_is_return(const uint8_t *ip);
 static int js_jit_bt_frames(JSRuntime *rt, struct JSJitAct *act, JSRegBtFrame *bt, uintptr_t *anc, int nb, int max);
-static void js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb);
+static int js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb);
 #endif
 #if QJS_WASM && !QJS_JIT_TPL
 static const struct JWOut *js_wasm_bt_outs(JSRuntime *rt);
@@ -42340,7 +42340,7 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max,
 #endif
 #if QJS_JIT
     if (rt->jit != NULL)
-        js_jit_bt_builtins(rt, bt, nb);
+        nb = js_jit_bt_builtins(rt, bt, nb);
 #endif
 #if QJS_EMBED
     for (int i = 0; i < nb; i++) {
