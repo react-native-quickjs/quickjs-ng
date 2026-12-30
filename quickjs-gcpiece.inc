@@ -1264,12 +1264,62 @@ static bool gcp_worth(JSRuntime *rt)
         (!(yn->longer && gco_short(rt)) && js_cycles() - rt->gcp.rec_t > 300000000) ||
         js_old_size(rt) > rt->gcp.clean + max_int64(rt->gcp.clean / 8, 2 << 20);
 }
-/* The nursery is nearly full and there is time to empty it: later that would be done in the middle of something, with more in use. */
+/* How far it is to each of the limits at which a safepoint reconciles: the room of the nursery, the values parked at zero, and what the heap has grown by. */
+static size_t gcp_fill(const JSRuntime *rt, int i, size_t *limit)
+{
+    size_t size = rt->malloc_state.malloc_size;
+
+    switch (i) {
+    case 0:
+        *limit = (size_t)rt->nursery->max * (y_chunk_sz - 64);
+        return rt->nursery->budget;
+    case 1:
+        *limit = JS_DRC_LIM_PIECES;
+        return rt->zct_len + rt->zct_nobj;
+    default:
+        *limit = rt->drc_malloc_mark - rt->drc_malloc_base;
+        return size > rt->drc_malloc_base ? size - rt->drc_malloc_base : 0;
+    }
+}
+/* At the begin of an idle time: how much of each was filled since the end of the last one. A frame that makes little is not taken for the next one at once. */
+static void gcp_fill_look(JSRuntime *rt)
+{
+    size_t limit;
+
+    for (int i = 0; i < 3 && rt->nursery != NULL; i++) {
+        size_t n = gcp_fill(rt, i, &limit), step = rt->gcp.fill[i].step;
+
+        step -= step / 8;
+        rt->gcp.fill[i].step = n > rt->gcp.fill[i].at && n - rt->gcp.fill[i].at > step ? n - rt->gcp.fill[i].at : step;
+    }
+}
+static void gcp_fill_note(JSRuntime *rt)
+{
+    size_t limit;
+
+    for (int i = 0; i < 3 && rt->nursery != NULL; i++)
+        rt->gcp.fill[i].at = gcp_fill(rt, i, &limit);
+}
+/* The next frame may reach one of the limits, or is not far from it, and there is time to reconcile: later that would be done in the middle of something, with
+   more in use. Where the nursery alone would take a little longer than there is time, the next frame begins late by that little instead of being stopped for all of it. */
 static bool gcp_ripe(JSRuntime *rt, uint64_t left)
 {
     YNursery *yn = rt->nursery;
+    size_t limit;
 
-    return yn != NULL && yn->budget >= (uint64_t)yn->max * (y_chunk_sz - 64) / 4 * 3 && left > rt->gcp.young_t;
+    if (yn == NULL || left <= rt->gcp.young_t / 2)
+        return false;
+    /* A few frames fill it: with a collection after each of them nearly all would live, and be made old. It gets the room that it may have (y_room_try), as long as a
+       collection of that fits between two frames. */
+    while (!y_nursery_fixed && yn->max < yn->own && rt->gcp.fill[0].step > (size_t)yn->max * (y_chunk_sz - 64) / 4 && rt->gcp.young_t * 2 < left)
+        yn->max = min_uint32(yn->own, yn->max * 2);
+    for (int i = 0; i < 3; i++) {
+        size_t n = gcp_fill(rt, i, &limit), step = rt->gcp.fill[i].step;
+
+        if (n >= limit / 4 * 3 || (n >= limit / 4 && n + step + step / 4 >= limit))
+            return true;
+    }
+    return false;
 }
 
 #define GCP_RESTS 1500000000    /* half a second without anything new: the program waits for the user */
@@ -1354,6 +1404,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         return rt->gcp.on ? 1 : -1;
     gcp_look(rt);
     gcp_note(rt);
+    gcp_fill_look(rt);
     for (;;) {
         uint64_t left = (t = js_cycles()) < end ? end - t : 0;
         bool empty;
@@ -1387,6 +1438,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         js_arena_rest(rt);
         y_pool_rest(rt);
     }
+    gcp_fill_note(rt);
     rt->gcp.still_spent += t - t0;
     return over && rt->gcp.still_spent <= 30000000000 ? 0 : gcp_when(rt);
 }

@@ -963,6 +963,7 @@ struct JSRuntime {
     /* malloc_size at which allocation pressure forces a reconcile, so a few
        very large parked values cannot ratchet the heap up. */
     size_t drc_malloc_mark;
+    size_t drc_malloc_base;         /* what was in use when it was set */
     uint8_t drc_in_reconcile;
     /* Memory work in pieces: see quickjs-gcpiece.inc */
     struct {
@@ -986,6 +987,7 @@ struct JSRuntime {
         uint64_t began_t, took;         /* when the last search began, and how long it took */
         uint64_t still_spent;           /* what the host's time was used for since then */
         uint32_t still_kept;            /* what a reconcile since then left on the list of objects with a count of zero: registers hold it */
+        struct { size_t at, step; } fill[3];    /* what a safepoint reconciles for, see gcp_fill: at the end of the last idle time, and how much more in one frame */
         bool rests, rested;             /* that is half a second: garbage is looked for sooner (gcp_rest_at); and its spare memory is given back */
         size_t fresh;                   /* bytes in the chunks that the nursery has taken since it was last empty (js_old_size) */
         size_t size_last, goal;         /* in use at the end of the last reconcile; what this one has to come down to before it leaves the rest (gcp_freed) */
@@ -18233,6 +18235,7 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;
+    rt->drc_malloc_base = m;
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
 
