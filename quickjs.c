@@ -37491,7 +37491,7 @@ static inline JSObject *js_closcyc_method(const JSObject *o, const JSShapeProper
 
 /* The number of references that the cell's own value holds to the cell: a function that captured the variable it is in, or a plain object with
    methods that did. `sole` counts those only that are freed with the value: `o` has the cell as its only owner, and a method has `o`. The counts
-   must be exact then. Without it the search ends at the first. */
+   must be exact then. Without it the search ends at the first: 2 when that and the value are in the nursery. */
 static int js_closcyc_holds(JSVarRef *vr, JSObject *o, bool sole)
 {
     JSShapeProperty *prs;
@@ -37511,7 +37511,7 @@ static int js_closcyc_holds(JSVarRef *vr, JSObject *o, bool sole)
         if (m && (!sole || (JS_REF_COUNT(m) == 1 && !JS_GC_ENROLLED(m)))) {
             k += js_closcyc_refs(m, vr);
             if (k && !sole)
-                break;
+                return 1 + (Y_IS(o) && Y_IS(m));
         }
     }
     return k;
@@ -37576,12 +37576,17 @@ js_closcyc_frame(JSRuntime *rt, JSStackFrame *sf, bool guarded)
                 /* the look at the properties of an object is worth it in some functions only */
                 if (o->class_id != JS_CLASS_OBJECT || fb->cycle_misses == JS_CLOSCYC_MISSES)
                     continue;
-                if (!js_closcyc_holds(vr, o, false)) {
+                int holds = js_closcyc_holds(vr, o, false);
+
+                if (!holds) {
                     fb->cycle_misses++;
                     continue;
                 }
                 fb->cycle_misses = 0;
-            } else if (!js_closcyc_refs(o, vr)) {
+                /* The nursery finds the cycle itself when it is collected. A cell on the list would keep it alive till then. */
+                if (holds == 2)
+                    continue;
+            } else if (Y_IS(o) || !js_closcyc_refs(o, vr)) {
                 continue;
             }
             if (rt->closcyc_n == (int)countof(rt->closcyc_cand)) {
