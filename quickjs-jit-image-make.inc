@@ -385,7 +385,7 @@ static void im_scan(JSImSave *K)
         if (b == NULL || b->realm != ctx)
             continue;
         no = im_name(K, b, IE_FN, 0, 0, i, 0);
-        if (b->jit_self != NULL && b->jit_clos == 1 && no != 0 &&
+        if (js_jit_only(ctx->rt, b) != NULL && b->jit_clos == 1 && no != 0 &&
             (im_is_alive(K, &b->jit_self->header) || (lives != NULL && !lives[im_script_of(K, i)])))
             im_reach(K, JIT_OBJVAL(b->jit_self), IE_ONLY, no, 0, 1);
     }
@@ -472,7 +472,7 @@ static uint32_t im_ent(JSImSave *K, const void *p)
     if (no == 0)
         return 0;
     n = &K->name[no - 1];
-    if (n->op == IE_CELL && K->own != NULL && K->own->jit_clos == 1 && K->own->jit_self != NULL && K->own->jit_self->u.func.var_refs != NULL) {
+    if (n->op == IE_CELL && K->own != NULL && K->own->jit_clos == 1 && js_jit_only(K->ctx->rt, K->own) != NULL && K->own->jit_self->u.func.var_refs != NULL) {
         /* the function's own variables are there whenever it runs; others that share them may only be made by it */
         const JSObject *f = K->own->jit_self;
 
