@@ -1083,6 +1083,11 @@ struct JSRuntime {
 #if QJS_WASM
     struct JWStore *wasm;           /* NULL until a context has WebAssembly */
 #endif
+#if QJS_REGVM
+    /* Captured variables that nothing counts, but function objects in the nursery or compiled code may name: a reference is held for each. The first
+       `seen` are named by compiled code that runs. */
+    struct { struct JSVarRef **v; uint32_t n, cap, seen; } cells;
+#endif
 #if QJS_JIT
     struct JSJit *jit;              /* NULL when there is none */
     int jit_none;                   /* and why, JS_JIT_NO_... */
@@ -1705,16 +1710,21 @@ static void regvm_record_this(struct JSRegRun *rec, JSRegRootFn fn, void *opaque
 static int ss_src; static void regvm_fl_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
 #endif
 
+#if QJS_REGVM
+/* Function objects in the nursery (quickjs-young-fn.inc). */
+static void js_cells_look(JSRuntime *rt);
+static void js_cells_hold(JSRuntime *rt);
+static void js_cells_sweep(JSRuntime *rt);
+static void js_cells_end(JSRuntime *rt);
+static void js_cell_listed(JSRuntime *rt, JSVarRef *c);
+static JSObject *js_young_closure(JSContext *ctx, struct JSFunctionBytecode *b, struct JSVarRef **cur_var_refs, struct JSStackFrame *sf);
+#endif
 #if QJS_JIT
 /* The slots of optimized code's frames that hold values. */
 static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque);
-static void js_jit_cells_look(JSRuntime *rt);
 static void js_jit_forin_rest(JSRuntime *rt);
+static void js_jit_cells_look(JSRuntime *rt);
 static JSValue js_jit_map_iterator(JSContext *ctx, int set);
-static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c);
-static void js_jit_cells_hold(JSRuntime *rt);
-static void js_jit_cells_sweep(JSRuntime *rt);
-static JSObject *js_jit_young_closure(JSContext *ctx, struct JSFunctionBytecode *b, struct JSVarRef **cur_var_refs, struct JSStackFrame *sf);
 #endif
 static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
                                       void *opaque)
@@ -7060,7 +7070,7 @@ typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready
 _Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the prelude");
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
    13..15 function objects with room for 4, 8 and 12 words behind them: properties and captured variables, or what a bound function binds,
-   20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 21..23 also function objects with more words (jit_room_class), 24..27 match results with room for 2, 4, 6 and 8 captures */
+   20..23 plain objects of up to 12, 16, 24 and 31 fields (y_plain_cls), 21..23 also function objects with more words (js_fn_room_class), 24..27 match results with room for 2, 4, 6 and 8 captures */
 #define Y_NCLS 41
 #define Y_CLS_CELL 28          /* the cells of captured variables that compiled code makes */
 #define Y_CLS_LONG 29          /* arrays of up to 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512 and 1024 elements (y_long_room): larger than the blocks of the arena */
@@ -8205,6 +8215,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_jit_stop(rt);
 #endif
 #if QJS_REGVM
+    js_cells_end(rt);
     js_free_rt(rt, rt->lower_block);
     rt->lower_block = NULL;
 #endif
@@ -17132,9 +17143,9 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
         gcp_touch(rt, JS_VALUE_GET_PTR(v));
         return;
     }
-#if QJS_JIT
+#if QJS_REGVM
     if (tag == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_VAR_REF) {
-        js_jit_cell_listed(rt, JS_VALUE_GET_PTR(v));    /* only compiled frames may name it */
+        js_cell_listed(rt, JS_VALUE_GET_PTR(v));    /* only compiled frames may name it */
         return;
     }
 #endif
@@ -18017,14 +18028,16 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 
 #if QJS_JIT
     js_jit_forin_rest(rt);
-    js_jit_cells_look(rt);
+#endif
+#if QJS_REGVM
+    js_cells_look(rt);
 #endif
     rt->drc_in_reconcile = 1;
 
     if (rt->nursery != NULL && rt->nursery->nurs_n != 0 && !(rt->nursery->still && rt->nursery->budget == 0 && rt->nursery->may_keep)) {
         JS_RELAXED_STORE(qjs_y_force, 0);
-#if QJS_JIT
-        js_jit_cells_hold(rt);
+#if QJS_REGVM
+        js_cells_hold(rt);
 #endif
         y_collect(rt);
         collected = true;
@@ -18051,8 +18064,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         gcp_late_free(rt);
     if (collected)
         y_kept_let_go(rt);
-#if QJS_JIT
-    js_jit_cells_sweep(rt);
+#if QJS_REGVM
+    js_cells_sweep(rt);
 #endif
     rt->drc_in_reconcile = 1;
 
@@ -36305,12 +36318,10 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
 /* js_closure for a register, of the function `bfunc`, which stays the caller's: in the nursery where that is possible. */
 static JSValue js_closure_reg(JSContext *ctx, JSValue bfunc, JSVarRef **cur_var_refs, JSStackFrame *sf)
 {
-#if QJS_JIT
-    JSObject *p = js_jit_young_closure(ctx, JS_VALUE_GET_PTR(bfunc), cur_var_refs, sf);
+    JSObject *p = js_young_closure(ctx, JS_VALUE_GET_PTR(bfunc), cur_var_refs, sf);
 
     if (p != NULL)
         return JS_MKPTR(JS_TAG_OBJECT, p);
-#endif
     return js_closure(ctx, js_dup(bfunc), cur_var_refs, sf);
 }
 #endif
@@ -143897,6 +143908,9 @@ uintptr_t js_std_cmd(int cmd, ...) {
 #undef free
 #undef realloc
 
+#if QJS_REGVM
+#include "quickjs-young-fn.inc"
+#endif
 #if QJS_JIT
 #include "quickjs-jit-rt.inc"
 #endif

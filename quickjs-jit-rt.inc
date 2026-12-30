@@ -291,8 +291,6 @@ typedef struct JSJit {
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;
-    JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
-    uint32_t ncells, ccells, nseen;
     JSValue mapit_spare[2];         /* the iterator of a for-of over a Map and over a Set that has ended, or undefined: it holds nothing */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
@@ -558,85 +556,32 @@ static void jit_drop_held(JSRuntime *rt)
 /* The engine is about to free what nobody names. The cells compiled frames still name go to the front of the list. */
 static void js_jit_cells_look(JSRuntime *rt)
 {
-    JSJit *J = rt->jit;
     uint32_t i, n = 0;
 
-    if (J == NULL)
+    if (rt->jit == NULL)
         return;
-    J->ncollect++;
-    J->nseen = 0;
-    if (J->ncells == 0)
+    rt->jit->ncollect++;
+    if (rt->cells.n == 0)
         return;
     js_jit_roots(rt, jit_cell_seen, NULL);
-    for (i = 0; i < J->ncells; i++) {
-        JSVarRef *c = J->cells[i];
+    for (i = 0; i < rt->cells.n; i++) {
+        JSVarRef *c = rt->cells.v[i];
 
         if (c->is_lexical) {
             c->is_lexical = 0;
-            J->cells[i] = J->cells[n];
-            J->cells[n++] = c;
+            rt->cells.v[i] = rt->cells.v[n];
+            rt->cells.v[n++] = c;
         }
     }
-    J->nseen = n;
+    rt->cells.seen = n;
 }
 
-/* A young collection is about to start. A cell only the list has, and nursery function objects, which count nothing, does not keep the
-   nursery object it holds: the collection counts that again when it finds one of those functions alive. */
-static void js_jit_cells_hold(JSRuntime *rt)
-{
-    JSJit *J = rt->jit;
-    uint32_t i;
-
-    if (J == NULL)
-        return;
-    for (i = J->nseen; i < J->ncells; i++) {
-        JSVarRef *c = J->cells[i];
-
-        if (JS_REF_COUNT(c) == 1 && !JS_GC_ENROLLED(c) && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value)) &&
-            !JS_GC_ENROLLED(JS_VALUE_GET_OBJ(c->value))) {
-            JS_REF_COUNT(JS_VALUE_GET_OBJ(c->value))--;
-            c->is_lexical = Y_CELL_HELD;
-        }
-    }
-}
-
-/* Give up the cells no compiled frame names any more. Their closures, which all count them now, keep those they have. */
-static void js_jit_cells_sweep(JSRuntime *rt)
-{
-    JSJit *J = rt->jit;
-    uint32_t i, m;
-
-    if (J == NULL)
-        return;
-    m = J->ncells;
-    J->ncells = J->nseen;
-    for (i = J->nseen; i < m; i++) {
-        JSVarRef *c = J->cells[i];
-
-        if (c->is_lexical == Y_CELL_HELD) {
-            c->is_lexical = 0;
-            c->value = JS_UNDEFINED;        /* it died with the nursery */
-        }
-        free_var_ref(rt, c);
-    }
-}
-
-/* Nothing counts the cell but compiled frames may name it: it goes on the list of cells, which has a reference to each. */
-static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c)
-{
-    JSJit *J = rt->jit;
-
-    JS_REF_COUNT(c) = 1;
-    if (jit_room(rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1))
-        J->cells[J->ncells++] = c;          /* without room it stays until the runtime goes */
-}
-
-/* ... besides those that count it. */
+/* A cell for the list, besides those that count it. */
 static void js_jit_cell_kept(JSRuntime *rt, JSVarRef *c)
 {
     int n = JS_REF_COUNT(c);
 
-    js_jit_cell_listed(rt, c);
+    js_cell_listed(rt, c);
     JS_REF_COUNT(c) = n + 1;
 }
 
@@ -653,7 +598,6 @@ static inline unsigned long long jit_cell_gcbyte(void)
 /* A new cell, held for the compiled code that asked for it. NULL: an exception. `v` is borrowed. */
 static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
 {
-    JSJit *J = ctx->rt->jit;
     YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     JSVarRef *c;
@@ -676,7 +620,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
             return c;
         }
     }
-    if (!jit_room(ctx->rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1)) {
+    if (!js_cells_room(ctx->rt)) {
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
@@ -685,7 +629,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
         return NULL;
     c->is_lexical = c->is_const = 0;        /* only variables of modules and of the global scope use these; the first is the sweep's mark */
     c->value = js_dup(v);
-    J->cells[J->ncells++] = c;
+    ctx->rt->cells.v[ctx->rt->cells.n++] = c;
     return c;
 }
 
@@ -711,144 +655,6 @@ static int jit_own_index(const JSFunctionBytecode *c, int i)
     return -1;
 }
 
-/*
- * The size class of the nursery whose cells hold a function object with `room` words of properties and captured variables. Above 12 words these
- * are the cells of plain objects with 16, 24 and 31 fields, which begin inside what a function object is without its properties, and then those
- * of arrays with 32 elements and one property.
- */
-#define JIT_FN_ROOM_MAX 33
-#define JIT_FN_ROOM_LESS ((uint32_t)((sizeof(JSObject) - offsetof(JSObject, u) + 7) / 8))
-#define JIT_FN_CLS_LONG (Y_CLS_LONG + 3)
-static_assert(JS_CLOSURE_INLINE_REFS + 3 <= JIT_FN_ROOM_MAX, "a function with its variables in one block fits");
-static inline __attribute__((always_inline)) uint32_t jit_room_class(uint32_t room)
-{
-    return room <= 4 ? 13 : room <= 8 ? 14 : room <= 12 ? 15 : room <= 16 - JIT_FN_ROOM_LESS ? 21 : room <= 24 - JIT_FN_ROOM_LESS ? 22 :
-           room <= 31 - JIT_FN_ROOM_LESS ? 23 : JIT_FN_CLS_LONG;
-}
-
-/* The nursery's size class for function objects of `c`; 0: they are ordinary ones. */
-static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
-{
-    uint32_t room = sh->prop_size + c->closure_var_count;
-    JSAtomStruct *name = ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : __JS_AtomIsTaggedInt(c->func_name) ? JS_ATOM_NULL :
-                                             c->func_name];
-
-    if (c->jit_clos < 2 || c->need_home_object || c->closure_var_count > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
-        name == NULL || name->atom_type != JS_ATOM_TYPE_STRING || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)
-        return 0;
-    return jit_room_class(room);
-}
-
-/* Write the function object of `c` into a cell of the nursery, whose first word is `head`. */
-static inline __attribute__((always_inline)) JSObject *jit_fill_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh, uint8_t *cell, uint64_t head, uint32_t si)
-{
-    JSObject *p = (JSObject *)(cell + 8);
-
-    *(uint64_t *)cell = head;
-    *(uint32_t *)p = si;
-    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
-    p->extensible = true;
-    p->is_constructor = c->has_prototype;
-    p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
-    p->values_inline = c->closure_var_count != 0;
-    p->arr_kind = 0x80;
-    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
-    p->shape = sh;
-    p->prop = (JSProperty *)(p + 1);
-    p->prop[0].u.value = js_int32(c->defined_arg_count);
-    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
-    if (c->has_prototype)
-        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
-    p->u.func.function_bytecode = c;
-    p->u.func.home_object = NULL;
-    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
-    return p;
-}
-
-/* A function object in the nursery, whose variables the caller fills in. It counts nothing it names: its bytecode belongs to the maker's, its cells to
-   the maker or to the list of cells, and what those let go is freed by a collection at the earliest, which begins with the nursery. The first
-   two of a function are ordinary objects, since compiled code may know the only one there is. NULL: make an ordinary one. */
-static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
-{
-    static uint8_t bsis[3];
-    uint32_t cls = jit_young_class(ctx, c, sh), si;
-    YNursery *yn = ctx->rt->nursery;
-    YCls *yk;
-    YSite *ys;
-    uint8_t *cell;
-
-    if (cls == 0)
-        return NULL;
-    yk = &yn->cls[cls];
-    si = c->y_site;
-    if (unlikely(si == 0) && yn->site_n < countof(yn->site))
-        si = c->y_site = (uint16_t)yn->site_n++;
-    ys = &yn->site[si];
-    if (unlikely(ys->pre) && (++ys->tick & 63))
-        return NULL;
-    if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
-        uint32_t bsi;
-
-        if (cls <= 15) {
-            if (!bsis[cls - 13])
-                bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
-            bsi = bsis[cls - 13] - 1u;
-        } else if (cls == JIT_FN_CLS_LONG) {
-            assert(y_long_room[JIT_FN_CLS_LONG - Y_CLS_LONG] == 32);
-            bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + JIT_FN_ROOM_MAX * 8);
-        } else {
-            bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cls == 21 ? 16 : cls == 22 ? 24 : 31]);
-        }
-        if (bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
-            return NULL;
-        if (!qjs_y_refill(ctx, cls, bsi, JS_PLAIN_GCBYTE()))
-            return NULL;
-    }
-    ys->made++;
-    cell = yk->bump;
-    yk->bump = cell + yk->stride;
-    assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
-    return jit_fill_function(ctx, c, sh, cell, yk->hdrw, si);
-}
-
-/* The interpreter's function object in the nursery. Its variables are ordinary ones: a new one is on the list of cells until a collection has seen which
-   functions live. NULL: make an ordinary one, nothing was done that matters. */
-static JSObject *js_jit_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRef **cur_var_refs, JSStackFrame *sf)
-{
-    JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + b->has_prototype];
-    JSVarRef *refs[JS_CLOSURE_INLINE_REFS], *vr;
-    JSObject *p;
-    int i;
-
-    /* the variables of a coroutine count it */
-    if (ctx->rt->jit == NULL || b->jit_clos < 2 || b->func_kind != JS_FUNC_NORMAL || b->is_lazy || sf == NULL || sf->cur_gc_obj != NULL || sh == NULL ||
-        sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || jit_young_class(ctx, b, sh) == 0)
-        return NULL;
-    for (i = 0; i < b->closure_var_count; i++) {
-        const JSClosureVar *cv = &b->closure_var[i];
-
-        if (cv->closure_type != JS_CLOSURE_LOCAL && cv->closure_type != JS_CLOSURE_ARG) {
-            refs[i] = cur_var_refs[cv->var_idx];
-            continue;
-        }
-        vr = get_var_ref(ctx, sf, cv->var_idx, cv->closure_type == JS_CLOSURE_ARG);
-        if (vr == NULL) {
-            JS_FreeValue(ctx, JS_GetException(ctx));    /* the ordinary one fails again, or does not */
-            return NULL;
-        }
-        if (JS_REF_COUNT(vr) == 1)
-            js_jit_cell_listed(ctx->rt, vr);
-        else
-            JS_REF_COUNT(vr)--;
-        refs[i] = vr;
-    }
-    p = jit_young_function(ctx, b, sh);
-    if (p != NULL && b->closure_var_count != 0)
-        memcpy(p->u.func.var_refs, refs, b->closure_var_count * sizeof(refs[0]));
-    return p;
-}
-
 /* The frequent case of jit_make_closure: a function that was made in the nursery before, whose class still has room. `cells` are the `n` variables of
    the maker it captures, one each. Nothing here can fail or start a collection. The object is a register's, which owns nothing. NULL: not such a case. */
 static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSContext *ctx, const JSObject *m, JSFunctionBytecode *c, const JSValue *cells, uint32_t n)
@@ -862,14 +668,14 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
     YCls *yk;
     uint8_t *cell;
 
-    /* it has a number once jit_young_class said yes, for reasons that stay, apart from these */
+    /* it has a number once js_young_fn_class said yes, for reasons that stay, apart from these */
     if (unlikely(si == 0 || yn == NULL || yn->site[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) ||
                  sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
         return NULL;
     room = (uint32_t)sh->prop_size + nref;
-    if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX))
+    if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JS_FN_ROOM_MAX))
         return NULL;
-    yk = &yn->cls[jit_room_class(room)];
+    yk = &yn->cls[js_fn_room_class(room)];
     cell = yk->bump;
     if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
         return NULL;
@@ -886,7 +692,7 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
         return NULL;
     yn->site[si].made++;
     yk->bump = cell + yk->stride;
-    return jit_fill_function(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
+    return js_young_fn_fill(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
 }
 
 /* Make the function `c` of `maker`, whose variables that `c` captures are in `cells`. Owned, or an exception. */
@@ -914,7 +720,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
         JSValue r;
         int j;
 
-        p = jit_young_function(realm, c, sh);
+        p = js_young_fn(realm, c, sh);
         if (p != NULL) {
             to = p->u.func.var_refs;
             for (i = 0; i < (int)nref; i++) {

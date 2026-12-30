@@ -1743,12 +1743,12 @@ static void take_calls(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *j
     }
 }
 
-/* What jit_young_function writes for a function object of `c`, for compiled code to do it in place. */
+/* What js_young_fn writes for a function object of `c`, for compiled code to do it in place. */
 static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
 {
     YNursery *yn = ctx->rt->nursery;
     JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
-    uint32_t cls = sh != NULL ? jit_young_class(ctx, c, sh) : 0;
+    uint32_t cls = sh != NULL ? js_young_fn_class(ctx, c, sh) : 0;
     JSObject p;
 
 #if QJS_AOT

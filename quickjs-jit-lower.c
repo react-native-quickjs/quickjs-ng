@@ -1080,7 +1080,7 @@ static int emit_new_cell(L *l, uint32_t n, uint32_t slow)
     return 1;
 }
 
-/* A function object: what jit_young_function makes. */
+/* A function object: what js_young_fn makes. */
 static int emit_new_func(L *l, uint32_t n, uint32_t slow)
 {
     JNode *x = jj_at(l->g, n);
