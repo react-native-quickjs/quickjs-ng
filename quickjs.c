@@ -91254,18 +91254,30 @@ static int regvm_lower_insn(JSContext *ctx, JSRegIR *ir, const uint8_t *bc,
     case OP_set_loc_uninitialized:
         ADD(ROP_local_uninit, get_u16(bc + pos + 1)); return 0;
     case OP_get_loc_check:
+        if (ir->aw_depths) {
+            ADD(ROP_get_local_check, dst, get_u16(bc + pos + 1)); return 0;
+        }
         ADD(ROP_local_check, get_u16(bc + pos + 1));
         ADD(ROP_get_local, dst, get_u16(bc + pos + 1)); return 0;
     case OP_put_loc_check:
+        if (ir->aw_depths) {
+            ADD(ROP_put_local_check, get_u16(bc + pos + 1), pop[0]); return 0;
+        }
         ADD(ROP_local_check, get_u16(bc + pos + 1));
         ADD(ROP_put_local, get_u16(bc + pos + 1), pop[0]); return 0;
     case OP_put_loc_check_init:
         ADD(ROP_local_check_init, get_u16(bc + pos + 1));
         ADD(ROP_put_local, get_u16(bc + pos + 1), pop[0]); return 0;
     case OP_get_var_ref_check:
+        if (ir->aw_depths) {
+            ADD(ROP_get_var_ref_check, dst, get_u16(bc + pos + 1)); return 0;
+        }
         ADD(ROP_var_ref_check, get_u16(bc + pos + 1));
         ADD(ROP_get_var_ref, dst, get_u16(bc + pos + 1)); return 0;
     case OP_put_var_ref_check:
+        if (ir->aw_depths) {
+            ADD(ROP_put_var_ref_check, get_u16(bc + pos + 1), pop[0]); return 0;
+        }
         ADD(ROP_var_ref_check, get_u16(bc + pos + 1));
         ADD(ROP_put_var_ref, get_u16(bc + pos + 1), pop[0]); return 0;
     case OP_put_var_ref_check_init:
