@@ -1375,14 +1375,16 @@ static bool gcp_leave_now(JSRuntime *rt)
 }
 
 static bool gco_wants(JSRuntime *rt);
-/* What only a reconcile can do is worth one now. It empties the nursery, and what had no time to die there is made old: so not in the middle of its time,
-   unless nothing has happened for a tenth of a second or the heap has grown by an eighth since nothing was left to be freed. */
+#define GCP_LATEST 3000000000   /* a second */
+/* Whether what a search has left to do is worth a reconcile of its own. Another one comes when the nursery is full, and does it then. One in between makes old what
+   had no time to die; that is counted and freed one by one, and is itself a reason to search again. So only when hardly anything is in the nursery, when the heap has
+   grown by an eighth since nothing was left to be freed, or when none has come for a second: a program that makes little may never fill it. */
 static bool gcp_worth(JSRuntime *rt)
 {
     YNursery *yn = rt->nursery;
 
     return yn == NULL || yn->budget + (uint64_t)yn->kept_n * 64 <= (uint64_t)yn->max * (y_chunk_sz - 64) / 16 ||
-        (!(yn->longer && gco_short(rt)) && js_cycles() - rt->gcp.rec_t > 300000000) ||
+        js_cycles() - rt->gcp.rec_t > GCP_LATEST ||
         js_old_size(rt) > rt->gcp.clean + max_int64(rt->gcp.clean / 8, 2 << 20);
 }
 /* How far it is to each of the limits at which a safepoint reconciles: the room of the nursery, the values parked at zero, and what the heap has grown by. */
@@ -1478,7 +1480,7 @@ static int gcp_when(JSRuntime *rt)
     if (gcp_waste(rt))
         at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
     if (rt->gcp.more || rt->gcp.fell || rt->gcp.leaving)
-        at = min_int64(at, rt->gcp.rec_t + 300000000);
+        at = min_int64(at, rt->gcp.rec_t + GCP_LATEST);
     if (!rt->gcp.rested)
         at = min_int64(at, rt->gcp.still_t + GCP_RESTS);
     if (rt->gcp.phase == GCP_IDLE)
