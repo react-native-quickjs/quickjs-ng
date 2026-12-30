@@ -296,7 +296,7 @@ static JSObject *js_awaiting(JSObject *promise, JSWaiter *w)
                 return NULL;
             w->index = JS_VALUE_GET_INT(at);
             w->method = methods[r->magic & 3];
-            return js_settled_by(r->data[3]);
+            return js_promise_of(r->data[3]) ? js_promise_of(r->data[3]) : js_settled_by(r->data[3]);
         }
     }
     p = js_settled_by(e->argv[JR_HANDLER]);

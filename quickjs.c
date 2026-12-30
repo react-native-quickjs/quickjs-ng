@@ -3336,7 +3336,8 @@ enum {
 /* JR_RESOLVE of a reaction that the engine runs itself, without a function: an async generator, which is in JR_REJECT, goes on after an `await`, or
    learns what the operand of a return() became; or the promise in JR_REJECT gets the value of a synchronous iterator in a result object. The iterator is
    the handler of a rejection there: it is closed. */
-enum { JR_GEN_AWAIT = -4, JR_GEN_RETURN = -3, JR_UNWRAP_MORE = -2, JR_UNWRAP_LAST = -1 };
+/* JR_SETTLE: the promise in JR_REJECT is fulfilled with JR_VALUE. */
+enum { JR_SETTLE = -5, JR_GEN_AWAIT = -4, JR_GEN_RETURN = -3, JR_UNWRAP_MORE = -2, JR_UNWRAP_LAST = -1 };
 
 #if QJS_NAN_BOXING64
 /* The two functions of an accessor property. Properties can share a pair (`ref_count` of them), which is then not written to. The
@@ -138540,6 +138541,22 @@ static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e);
 
 static JSValue js_direct_reaction_run(JSContext *ctx, JSJobEntry *e);
 
+/* Settles by `by`: a promise nobody has a resolving function of, or one of the functions of a capability. */
+static JSValue js_settle_by(JSContext *ctx, JSValueConst by, JSValueConst v, bool is_reject)
+{
+    JSObject *p = js_promise_of(by);
+
+    if (p == NULL)
+        return JS_Call(ctx, by, JS_UNDEFINED, 1, &v);
+    if (p->u.promise.state == JS_PROMISE_PENDING)
+        js_promise_settle(ctx, by, v, is_reject);
+#if QJS_EMBED
+    else if (ctx->rt->embed.reject_hook)
+        js_reject_event(ctx, by, is_reject ? QJS_REJECT_AFTER_RESOLVED : QJS_RESOLVE_AFTER_RESOLVED, v);
+#endif
+    return JS_UNDEFINED;
+}
+
 static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
 {
     JSValueConst handler = e->argv[JR_HANDLER], arg = e->argv[JR_VALUE], func;
@@ -138554,6 +138571,8 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e)
             return js_direct_reaction_run(ctx, e);
         if (!is_reject)
             return js_promise_all_reaction(ctx, e);
+        if (js_promise_of(handler) != NULL)
+            return js_settle_by(ctx, handler, arg, true);
     }
     if (JS_IsUndefined(handler)) {
         if (is_reject) {
@@ -139477,7 +139496,7 @@ static JSValue js_promise_all_element(JSContext *ctx, int magic, int32_t index, 
             ret = JS_Call(ctx, resolve, JS_UNDEFINED, 1, vc(&error));
             JS_FreeValue(ctx, error);
         } else {
-            ret = JS_Call(ctx, resolve, JS_UNDEFINED, 1, &values);
+            ret = js_settle_by(ctx, resolve, values, false);
         }
         return ret;
     }
@@ -139488,7 +139507,7 @@ static JSValue js_promise_all_element(JSContext *ctx, int magic, int32_t index, 
     if (JS_IsUncatchableError(ctx->rt->current_exception))
         return JS_EXCEPTION;
     error = JS_GetException(ctx);
-    ret = JS_Call(ctx, reject, JS_UNDEFINED, 1, vc(&error));
+    ret = js_settle_by(ctx, reject, error, true);
     JS_FreeValue(ctx, error);
     return ret;
 }
@@ -139567,6 +139586,118 @@ static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e)
                                   vc(JS_VALUE_GET_OBJ(e->argv[JR_HANDLER])->u.c_function_data_record->data));
 }
 
+/*
+ * Promise.all of an array whose elements ask nothing of the program: values and ordinary promises, while the iteration of arrays and the promises are the
+ * original ones. JS_UNINITIALIZED: it is another case, and nothing was done.
+ *
+ * Nobody has the array of the results before the promise is fulfilled with it. So what is there already goes into it now, and no reaction does that. The
+ * reactions of these elements would be next to each other in the queue: when nothing else is waited for, one job in their place settles the promise. The
+ * reaction of an element that is waited for is queued behind that place, and the last of them settles it.
+ */
+static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
+{
+    JSObject *p, *q, *c = JS_VALUE_GET_OBJ(ctx->promise_ctor);
+    JSValue result, values = JS_UNDEFINED, env = JS_UNDEFINED, shared = JS_UNDEFINED, error;
+    JSValueConst data[6], args[JR_COUNT];
+    JSShapeProperty *prs;
+    JSProperty *pr;
+    JSJobEntry *e;
+    uint32_t n, i, waits = 0;
+
+    if (JS_PROMISES_WATCHED(ctx->rt) || JS_VALUE_GET_TAG(list) != JS_TAG_OBJECT)
+        return JS_UNINITIALIZED;
+#if JS_ENABLE_DEBUGGER
+    if (ctx->debug_exception != NULL)
+        return JS_UNINITIALIZED;
+#endif
+    p = JS_VALUE_GET_OBJ(list);
+    if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || !JS_ARR_GENERIC(p) || !js_array_iteration_pristine(ctx, p))
+        return JS_UNINITIALIZED;
+    prs = find_own_property(&pr, c, JS_ATOM_resolve);
+    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !JS_IsCFunction(ctx, pr->u.value, (JSCFunction *)js_promise_resolve, 0) ||
+        JS_VALUE_GET_OBJ(pr->u.value)->u.cfunc.realm != ctx)
+        return JS_UNINITIALIZED;
+    n = p->u.array.count;
+    for (i = 0; i < n; i++) {
+        JSValueConst x = JS_ARR_VALS(p)[i];
+
+        if (js_settles_at_once(ctx, x))
+            continue;
+        if (!js_promise_is_itself(ctx, x))
+            return JS_UNINITIALIZED;
+        waits += JS_VALUE_GET_OBJ(x)->u.promise.state != JS_PROMISE_FULFILLED;
+    }
+    result = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (JS_IsException(result))
+        return result;
+    if (!js_promise_then_is_plain(ctx, result)) {
+        JS_FreeValue(ctx, result);
+        return JS_UNINITIALIZED;
+    }
+    values = n == 0 ? JS_NewArray(ctx) : js_create_array(ctx, (int)n, vc(JS_ARR_VALS(p)));
+    if (JS_IsException(values))
+        goto fail;
+    if (waits != 0) {
+        JSValueConst left = js_int32((int32_t)waits);
+
+        env = js_create_array(ctx, 1, &left);
+        if (JS_IsException(env))
+            goto fail;
+        data[0] = JS_FALSE;
+        data[1] = js_int32(0);
+        data[2] = values;
+        data[3] = data[5] = result;
+        data[4] = env;
+        shared = js_new_c_function_data_bare(ctx, js_promise_all_resolve_element, 1, PROMISE_MAGIC_all, 6, data);
+        if (JS_IsException(shared))
+            goto fail;
+    }
+    for (i = 0; i < n; i++) {
+        JSValueConst x = JS_ARR_VALS(p)[i];
+        bool there;
+
+        if ((q = js_promise_of(x)) == NULL)
+            continue;
+        there = q->u.promise.state == JS_PROMISE_FULFILLED;
+        if (JS_DefinePropertyValueUint32(ctx, values, i, there ? js_dup(q->u.promise.u.result) : JS_UNDEFINED, JS_PROP_C_W_E) < 0)
+            goto fail;
+        if (there) {
+            q->u.promise.is_handled = true;
+            continue;
+        }
+        args[JR_RESOLVE] = js_int32((int32_t)i);
+        args[JR_REJECT] = JS_UNDEFINED;
+        args[JR_HANDLER] = shared;
+        args[JR_VALUE] = result;
+        if ((e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, args)) == NULL)
+            goto no_memory;
+        promise_reaction_add(ctx, q, e);
+    }
+    if (n == 0) {
+        js_promise_settle(ctx, result, values, false);
+    } else if (waits == 0) {
+        args[JR_RESOLVE] = js_int32(JR_SETTLE);
+        args[JR_REJECT] = result;
+        args[JR_HANDLER] = JS_UNDEFINED;
+        args[JR_VALUE] = values;
+        if ((e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, args)) == NULL)
+            goto no_memory;
+        js_job_queue(ctx->rt, e);
+    }
+ done:
+    JS_FreeValue(ctx, shared);
+    JS_FreeValue(ctx, env);
+    JS_FreeValue(ctx, values);
+    return result;
+ no_memory:
+    JS_ThrowOutOfMemory(ctx);
+ fail:
+    error = JS_GetException(ctx);
+    js_promise_settle(ctx, result, error, true);
+    JS_FreeValue(ctx, error);
+    goto done;
+}
+
 static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
                               int argc, JSValueConst *argv, int magic)
 {
@@ -139580,6 +139711,11 @@ static JSValue js_promise_all(JSContext *ctx, JSValueConst this_val,
 
     if (!JS_IsObject(this_val))
         return JS_THROW_V8(ctx, TYPE, "not an object", "{m} called on non-object", JS_UNDEFINED, JS_UNDEFINED);
+    if (magic == PROMISE_MAGIC_all && JS_VALUE_GET_OBJ(this_val) == JS_VALUE_GET_OBJ(ctx->promise_ctor)) {
+        result_promise = js_promise_all_own(ctx, argv[0]);
+        if (JS_VALUE_GET_TAG(result_promise) != JS_TAG_UNINITIALIZED)
+            return result_promise;
+    }
     result_promise = js_new_promise_capability(ctx, resolving_funcs, this_val);
     if (JS_IsException(result_promise))
         return result_promise;
@@ -140142,6 +140278,10 @@ static JSValue js_direct_reaction_run(JSContext *ctx, JSJobEntry *e)
 
     ctx->rt->debug_job = e;
 #endif
+    if (what == JR_SETTLE) {
+        js_promise_settle(ctx, target, arg, false);
+        goto done;
+    }
     if (what <= JR_GEN_RETURN) {
         js_async_generator_go_on(ctx, target, what, is_reject, arg);
         goto done;
