@@ -593,6 +593,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         if (id == JI_REPLACE)
             return JN_NONE;
     }
+    if (id == JI_BOOLEAN)
+        return argc < 1 ? jb_bool(jb, 0) : jb_virt(jb, args[0]) != NULL ? jb_bool(jb, 1) : jb_truth(jb, args[0]);
     if (id == JI_SLICE || id == JI_CONCAT || (id == JI_SPLICE && argc == 2))
         return window_call(jb, id == JI_SLICE ? JH_SLICE : id == JI_CONCAT ? JH_CONCAT : JH_SPLICE, callee, thisv, args, argc);
     if (id == JI_INDEXOF && argc == 1)
@@ -647,7 +649,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         if (!(jj_at(g, a)->type & JT_OBJ))
             return jb_bool(jb, 0);
         if (fb & JF_SHAPE)
-            return JN_NONE;
+            return jb_call(jb, J_CALL_H, JH_IS_ARRAY, R_TAG, JT_BOOL, 1, &a);
         a = jb_obj(jb, a);
         if (jb->dead)
             return a;

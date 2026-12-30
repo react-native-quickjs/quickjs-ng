@@ -1743,6 +1743,23 @@ static JSValue JJ_CC jh_map_has(JSContext *ctx, JSValue m, JSValue key, JSValue 
 
 /* The character at `i`, which is inside `s`, together with the other half of a pair. */
 /* Number.isInteger and the like of a value that is no int: `what` is the builtin's JI_ number. Runs nothing. */
+static JSValue JJ_CC jh_is_array(JSContext *ctx, JSValue v)
+{
+    int r;
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return JS_FALSE;
+    if (likely(JS_VALUE_GET_OBJ(v)->class_id != JS_CLASS_PROXY))
+        return js_bool(JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_ARRAY);
+    {
+        JIT_ENTER(ctx, 1, v);
+
+        r = js_is_array(ctx, v);
+        JIT_LEAVE(ctx);
+    }
+    return r < 0 ? JS_EXCEPTION : js_bool(r);
+}
+
 static JSValue JJ_CC jh_num_is(JSContext *ctx, JSValue v, JSValue which)
 {
     int what = JS_VALUE_GET_INT(which);
@@ -5407,7 +5424,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
 #if QJS_EMBED
     H(FAST_BOX, jh_fast_box);
 #endif
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_map_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_map_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IS_ARRAY, jh_is_array); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);

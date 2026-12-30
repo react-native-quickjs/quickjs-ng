@@ -695,6 +695,8 @@ static int intrin_of(const JSObject *p)
 
     if (f == (const void *)js_array_constructor)
         return JI_ARRAY;
+    if (f == (const void *)js_boolean_constructor)
+        return JI_BOOLEAN;
     switch (p->u.cfunc.cproto) {
     case JS_CFUNC_f_f:
         return f == (const void *)js_math_floor ? JI_FLOOR : f == (const void *)js_math_ceil ? JI_CEIL : f == (const void *)js_math_trunc ? JI_TRUNC :
