@@ -8179,6 +8179,8 @@ static inline void y_promote_cell(JSObject *p) {
         js_dup(bf->this_val);
         for (j = 0; j < bf->argc; j++)
             js_dup(bf->argv[j]);
+    } else if (p->class_id == JS_CLASS_PROMISE && p->u.promise.state != JS_PROMISE_PENDING) {
+        js_dup(p->u.promise.u.result);
     }
     JS_REF_COUNT(sh)++;
     list_add_tail(&p->header.link, &yn->rt->gc_obj_list);
@@ -8218,7 +8220,8 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
     if ((uintptr_t)pval < p + offsetof(JSObject, u))
         return;
     if ((*(JSProperty **)(p + offsetof(JSObject, prop)) == (JSProperty *)(p + offsetof(JSObject, u)) ||
-         ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION) && Y_IS((void *)p))
+         ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION || ((JSObject *)p)->class_id == JS_CLASS_BOUND_FUNCTION ||
+         ((JSObject *)p)->class_id == JS_CLASS_PROMISE) && Y_IS((void *)p))
         y_slot_promote(p);
 }
 static inline void y_slot_touch(JSValue *pval) { if (unlikely(Y_REG(pval))) y_slot_touch_slow(pval); }
@@ -18426,6 +18429,8 @@ static void y_collect(JSRuntime *rt)
             sp = y_slot_queue(yn, stk, &q, bf->this_val, sp, stay);
             for (j = 0; j < (uint32_t)bf->argc; j++)
                 sp = y_slot_queue(yn, stk, &q, bf->argv[j], sp, stay);
+        } else if (p->class_id == JS_CLASS_PROMISE && p->u.promise.state != JS_PROMISE_PENDING) {
+            sp = y_slot_queue(yn, stk, &q, p->u.promise.u.result, sp, stay);
         }
         JS_REF_COUNT(sh)++;
         if (stay)
@@ -117376,9 +117381,10 @@ static void js_bound_function_fill(JSContext *ctx, JSObject *p, JSValueConst thi
    path reads runs code. Returns 0 when the cache does not apply (nothing was done), 1 with the function in *out, -1 on an
    exception. `argc` is at least 1. */
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
-/* A bound function in the nursery, in the cells of function objects: a component's callbacks are bound and dropped with it, and one that is old keeps
-   all it names alive until a collection of cycles. It counts nothing. NULL when the nursery declines. */
-static JSObject *js_young_bound(JSContext *ctx, JSShape *sh, uint32_t words)
+/* A bound function or a promise in the nursery, in the cells of function objects. A component's callbacks are bound and dropped with it, and one that is
+   old keeps all it names alive until a collection of cycles; most promises are settled and forgotten soon. The cell counts nothing. NULL when the
+   nursery declines. */
+static JSObject *js_young_other(JSContext *ctx, JSShape *sh, uint32_t words, JSClassID class_id)
 {
     static uint8_t bsis[3];
     /* the cells are measured in words of 8 bytes, and a value may take two of them */
@@ -117409,11 +117415,11 @@ static JSObject *js_young_bound(JSContext *ctx, JSShape *sh, uint32_t words)
     memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
     p->extensible = true;
     p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BOUND_FUNCTION;
+    p->class_id = class_id;
     p->arr_kind = 0x80;
     *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(yn->ep48 >> 48);
     p->shape = sh;
-    p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_BOUND_FUNCTION));
+    p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(class_id));
     return p;
 }
 #endif
@@ -117450,7 +117456,7 @@ static int js_function_bind_shaped(JSContext *ctx, JSValueConst this_val, int ar
     props[0].u.value = js_int32(len1 <= arg_count ? 0 : len1 - arg_count);
     props[1].u.value = ctx->bind_name_val;
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
-    p = js_young_bound(ctx, ctx->bind_shape, bf_words);
+    p = js_young_other(ctx, ctx->bind_shape, bf_words, JS_CLASS_BOUND_FUNCTION);
     if (p != NULL) {
         JSBoundFunction *bf = (JSBoundFunction *)(p->prop + p->prop_inline_cap);
         int i;
@@ -138588,6 +138594,8 @@ static void promise_reaction_add(JSContext *ctx, JSObject *p, JSJobEntry *e)
     if (p->u.promise.state == JS_PROMISE_PENDING) {
         JSJobEntry *last = p->u.promise.u.reactions;
 
+        if (Y_YOUNG(p))
+            y_promote_now(p);           /* what waits is freed with it, and nothing is freed with a cell of the nursery */
         if (last == NULL) {
             e->next = e;
         } else {
@@ -138615,7 +138623,10 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
     last = p->u.promise.u.reactions;
     p->u.promise.u.result = JS_UNDEFINED;
     p->u.promise.state = JS_PROMISE_FULFILLED + is_reject;
-    set_value(ctx, &p->u.promise.u.result, js_dup(value));
+    if (Y_YOUNG(p))
+        p->u.promise.u.result = unsafe_unconst(value);      /* a cell of the nursery counts nothing it names */
+    else
+        set_value(ctx, &p->u.promise.u.result, js_dup(value));
 
     promise_trace(ctx, "fulfill_or_reject_promise: is_reject=%d\n", is_reject);
 
@@ -138961,10 +138972,16 @@ static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
     /* the constructor's own `prototype` cannot be changed */
     if (likely(ctx->promise_shape != NULL &&
                (JS_IsUndefined(new_target) || (JS_VALUE_GET_TAG(new_target) == JS_TAG_OBJECT &&
-                                               JS_VALUE_GET_OBJ(new_target) == JS_VALUE_GET_OBJ(ctx->promise_ctor)))))
+                                               JS_VALUE_GET_OBJ(new_target) == JS_VALUE_GET_OBJ(ctx->promise_ctor))))) {
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+        if (likely(!JS_PROMISES_WATCHED(ctx->rt) && (p = js_young_other(ctx, ctx->promise_shape, 0, JS_CLASS_PROMISE)) != NULL))
+            obj = js_young_result(JS_MKPTR(JS_TAG_OBJECT, p));
+        else
+#endif
         obj = JS_NewObjectFromShape(ctx, js_dup_shape(ctx->promise_shape), JS_CLASS_PROMISE, NULL);
-    else
+    } else {
         obj = js_create_from_ctor(ctx, new_target, JS_CLASS_PROMISE);
+    }
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(obj);
