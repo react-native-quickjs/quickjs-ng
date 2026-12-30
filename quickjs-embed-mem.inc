@@ -636,3 +636,311 @@ bool JS_GetWasmMemoryInfo(JSValueConst memory, int64_t *maximum_pages, bool *mem
 #endif
     return false;
 }
+
+/* ---- registers of suspended functions ---- */
+
+#if QJS_REGVM && QJS_DRC
+/*
+ * A function that waits at an `await` or `yield` keeps all its registers, also those whose value no instruction reads again: temporaries of the
+ * statement before. A full collection looks what the program can still read from there and empties the others, so that a function that waits for
+ * long does not hold what it is done with. Nothing is done for this while the program runs.
+ */
+#define JS_LIVE_SITES 256   /* of these the answer is remembered during a collection */
+#define JS_LIVE_PATHS 256   /* a program with more open paths keeps everything */
+
+typedef struct JSLiveSite {
+    const uint8_t *pc;
+    uint32_t handlers;
+    uint64_t live;
+} JSLiveSite;
+
+typedef struct JSLiveWalk {
+    JSRuntime *rt;
+    JSLiveSite *sites;
+    uint64_t *seen;         /* for each byte of the program: the registers that were not yet written to on some path that comes there */
+    size_t seen_size;
+    JSValue *freed;
+    size_t freed_count, freed_size;
+} JSLiveWalk;
+
+/* Instructions that write their destination and do nothing else with it. Of the others every register counts as read. */
+static bool js_writes_only(int op)
+{
+    switch (op) {
+    case ROP_load_const: case ROP_load_i8: case ROP_load_i8_s: case ROP_load_i32: case ROP_load_undefined: case ROP_load_null:
+    case ROP_load_true: case ROP_load_false: case ROP_load_this: case ROP_load_bigint_i32: case ROP_new_object: case ROP_object_template:
+    case ROP_move: case ROP_move_s: case ROP_move_xfer:
+    case ROP_get_local: case ROP_get_local_s0: case ROP_get_local_s1: case ROP_get_local_s2: case ROP_get_local_s3:
+    case ROP_get_arg: case ROP_get_var_ref: case ROP_get_var_ref_check: case ROP_get_local_check: case ROP_get_global:
+    case ROP_make_closure: case ROP_unary: case ROP_binary: case ROP_mul: case ROP_add: case ROP_sub: case ROP_div: case ROP_mod: case ROP_pow:
+    case ROP_bitand: case ROP_bitor: case ROP_bitxor: case ROP_shl: case ROP_sar: case ROP_shr:
+    case ROP_lt: case ROP_lte: case ROP_gt: case ROP_gte: case ROP_eq: case ROP_neq: case ROP_strict_eq: case ROP_strict_neq:
+    case ROP_neg: case ROP_inc: case ROP_dec: case ROP_not:
+    case ROP_get_field: case ROP_get_local_field: case ROP_get_local_field_0: case ROP_get_local_field_1: case ROP_get_local_field_2:
+    case ROP_get_local_field_3: case ROP_get_arg_field: case ROP_get_field2: case ROP_get_element: case ROP_get_length:
+    case ROP_array_const: case ROP_array_from: case ROP_call: case ROP_call_method: case ROP_construct:
+    case ROP_await: case ROP_yield: case ROP_typeof:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* The registers that the program `b` can read from `pc` on, or from the handlers that are open there */
+static uint64_t js_live_regs(JSLiveWalk *w, JSFunctionBytecode *b, const uint8_t *pc, const JSRegCtl *ctl, int nctl)
+{
+    const JSRegRopInfo *ri = w->rt->regvm_rop_info;
+    const uint8_t *code = b->regvm_code;
+    struct { uint32_t pc; uint64_t kept; } todo[JS_LIVE_PATHS];
+    uint64_t live = 0;
+    int n = 0, i;
+
+    if (b->regvm_len > w->seen_size) {
+        uint64_t *seen = w->rt->mf.js_realloc(w->rt->malloc_state.opaque, w->seen, sizeof(*seen) * b->regvm_len);
+
+        if (!seen)
+            return UINT64_MAX;
+        w->seen = seen;
+        w->seen_size = b->regvm_len;
+    }
+    memset(w->seen, 0, sizeof(*w->seen) * b->regvm_len);
+    todo[n].pc = pc - code;
+    todo[n++].kept = UINT64_MAX;
+    for (i = 0; i < nctl; i++) {
+        if (ctl[i].kind == REG_CTL_ITER)
+            continue;
+        if (n == JS_LIVE_PATHS)
+            return UINT64_MAX;
+        todo[n].pc = ctl[i].pc;
+        todo[n++].kept = UINT64_MAX;
+    }
+    while (n > 0) {
+        uint32_t at = todo[--n].pc;
+        uint64_t kept = todo[n].kept;
+
+        for (;;) {
+            const char *fmt;
+            const uint8_t *p;
+            uint32_t next;
+            int64_t target = -1;
+            uint64_t written = 0, base = 0;
+            int op, k, last = -1, count = 0;
+
+            if (at >= b->regvm_len)
+                return UINT64_MAX;
+            if ((kept & ~w->seen[at]) == 0)
+                break; /* a path with no less came here before */
+            kept |= w->seen[at];
+            w->seen[at] = kept;
+            op = code[at];
+            if (op >= ROP_COUNT || (fmt = regvm_rop_fmt[op]) == NULL || regvm_rop_wsize(ri, op) < 0)
+                return UINT64_MAX;
+            next = at + 1 + regvm_rop_wsize(ri, op);
+            switch (op) {
+            case ROP_slot_get: case ROP_slot_put: case ROP_yield_star:
+            case ROP_using_init: case ROP_using_dispose: case ROP_using_dispose_async: case ROP_using_merge: case ROP_using_end: case ROP_using_check:
+                return UINT64_MAX; /* they name registers in another way */
+            }
+            for (k = 0, p = code + at + 1; fmt[k]; k++) {
+                switch (fmt[k]) {
+                case 'r': {
+                    int r = (ri[op].narrow ? *p : regvm_ld_u16(p)) / (int)sizeof(JSValue);
+
+                    p += ri[op].narrow ? 1 : 2;
+                    last = r;
+                    live |= base;
+                    base = 0;
+                    if (r > 63)
+                        break;
+                    if (js_writes_only(op) && (k == ri[op].dst || k == ri[op].dst2))
+                        written |= (uint64_t)1 << r;
+                    else
+                        base = kept & (uint64_t)1 << r; /* of a window with a count it is only read when there is something in it */
+                    break;
+                }
+                case 'i':
+                    p += 1;
+                    break;
+                case 'b':
+                    count = *p;
+                    p += 1;
+                    break;
+                case 'u': case 's':
+                    p += 2;
+                    break;
+                case 't':
+                    target = (int64_t)next + (ri[op].narrow ? (int8_t)*p : (int32_t)regvm_ld_u32(p));
+                    p += ri[op].narrow ? 1 : 4;
+                    break;
+                default:
+                    p += 4;
+                }
+            }
+            if (ri[op].flags & REGVM_INFO_WINDOW) {
+                /* the last register is the first of a window. A call says how many of it are read. */
+                bool counted = op == ROP_call || op == ROP_call_method || op == ROP_construct || op == ROP_array_from || op == ROP_tail_call ||
+                    op == ROP_tail_call_method || op == ROP_init_fields;
+
+                if (last < 0)
+                    return UINT64_MAX;
+                if (!counted)
+                    live |= base;
+                for (k = last; k < 64 && (!counted || k < last + count); k++)
+                    live |= kept & (uint64_t)1 << k;
+            }
+            else {
+                live |= base;
+            }
+            kept &= ~written;
+            if (kept == 0)
+                break;
+            if (target >= 0) {
+                if (target >= b->regvm_len || n == JS_LIVE_PATHS)
+                    return UINT64_MAX;
+                todo[n].pc = (uint32_t)target;
+                todo[n++].kept = kept;
+            }
+            if (op == ROP_branch || op == ROP_branch_s || op == ROP_return || op == ROP_return_undefined || op == ROP_return_async ||
+                op == ROP_throw || op == ROP_throw_error || op == ROP_finally_leave || op == ROP_tail_call || op == ROP_tail_call_method)
+                break; /* where a finally block goes on is after its finally_enter, or in an entry that is open */
+            at = next;
+        }
+    }
+    return live;
+}
+
+static void js_empty_dead_regs(JSLiveWalk *w, JSAsyncFunctionState *s)
+{
+    JSStackFrame *sf = &s->frame;
+    JSFunctionBytecode *b;
+    JSLiveSite *site;
+    const JSRegCtl *ctl;
+    uint32_t handlers = 0, i, nregs;
+    uint64_t dead;
+    int nctl, op;
+
+    if (!sf->cur_sp || !sf->rv_owns_regs || !sf->rv_regs || !sf->cur_pc || !s->regvm_depth_slot || !JS_IsObject(sf->cur_func))
+        return;
+#if QJS_JIT
+    if (s->jit_co != NULL || sf->rv_live != 0)
+        return; /* compiled code has another plan of them */
+#endif
+    if (!js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+        return;
+    b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
+    if (!b->regvm_code || sf->cur_pc < b->regvm_code || sf->cur_pc >= b->regvm_code + b->regvm_len)
+        return;
+    op = *sf->cur_pc;
+    if (op != ROP_await && op != ROP_yield)
+        return;
+    ctl = (const JSRegCtl *)(sf->var_refs + sf->var_ref_count);
+    nctl = min_int(JS_VALUE_GET_INT(*s->regvm_depth_slot), s->regvm_ctl_cap);
+    nregs = min_int(regvm_frame_regs(b), 64);
+    for (i = 0; (int)i < nctl; i++)
+        handlers = handlers * 31 + (ctl[i].kind == REG_CTL_ITER ? 1 : ctl[i].pc + 2);
+    site = &w->sites[((uintptr_t)sf->cur_pc * 0x9e3779b1u ^ handlers) % JS_LIVE_SITES];
+    if (site->pc != sf->cur_pc || site->handlers != handlers) {
+        site->live = js_live_regs(w, b, sf->cur_pc, ctl, nctl);
+        site->pc = sf->cur_pc;
+        site->handlers = handlers;
+    }
+    for (i = 0, dead = ~site->live; i < nregs; i++) {
+        if (!(dead >> i & 1) || !JS_IsObject(sf->rv_regs[i]))
+            continue;
+        if (w->freed_count == w->freed_size) {
+            size_t size = w->freed_size ? w->freed_size * 2 : 256;
+            JSValue *freed = w->rt->mf.js_realloc(w->rt->malloc_state.opaque, w->freed, sizeof(*freed) * size);
+
+            if (!freed)
+                return;
+            w->freed = freed;
+            w->freed_size = size;
+        }
+        w->freed[w->freed_count++] = sf->rv_regs[i];
+        sf->rv_regs[i] = JS_UNDEFINED;
+    }
+}
+
+/* The same for the interpreted function that called the builtin which runs now, mostly the host's gc(). Its registers only borrow. The place
+   is exact there: a call notes it before it leaves. */
+static void js_empty_dead_caller_regs(JSLiveWalk *w)
+{
+    JSRuntime *rt = w->rt;
+    JSStackFrame *sf = rt->current_stack_frame;
+    JSFunctionBytecode *b;
+    JSRegRun *rec;
+    uint64_t live;
+    uint32_t i, nregs;
+    int pc, op;
+
+    if (!sf || !JS_IsObject(sf->cur_func) || js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+        return;
+    if (regvm_light_head(sf->rv_light) != NULL || !(sf = sf->prev_frame) || !JS_IsObject(sf->cur_func) || !sf->rv_regs)
+        return;
+#if QJS_JIT
+    if (rt->jit_act != NULL)
+        return;
+#endif
+    if (!js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+        return;
+    b = regvm_sf_program(sf, JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode);
+    rec = sf->rv_rec ? sf->rv_rec : regvm_rec_of_sf(rt, sf);
+    if (!b || !b->regvm_code || js_has_baseline(b) || !rec || rec->b != b || rec->fr != sf->rv_regs || (rec->nctl != 0 && rec->ctl == NULL))
+        return;
+    if (rec->ctl == NULL && b->regvm_ctl_count != 0)
+        return; /* its handlers are not known */
+    pc = regvm_frame_pc(rt, sf, b);
+    if (pc < 0)
+        return;
+    op = b->regvm_code[pc];
+    if (op != ROP_call && op != ROP_call_method)
+        return;
+    live = js_live_regs(w, b, b->regvm_code + pc, rec->ctl, rec->nctl);
+    nregs = min_int(regvm_frame_regs(b), 64);
+    for (i = 0; i < nregs; i++) {
+        if (!(live >> i & 1) && JS_IsObject(sf->rv_regs[i]))
+            sf->rv_regs[i] = JS_UNDEFINED;
+    }
+}
+
+static void js_gc_empty_dead_regs(JSRuntime *rt)
+{
+    JSLiveWalk w = { .rt = rt };
+    struct list_head *el;
+    size_t i;
+
+    w.sites = rt->mf.js_calloc(rt->malloc_state.opaque, JS_LIVE_SITES, sizeof(*w.sites));
+    if (!w.sites)
+        return;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *h = list_entry(el, JSGCObjectHeader, link);
+
+        if (JS_GC_TYPE(h) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
+            if (((JSAsyncFunctionData *)h)->is_active)
+                js_empty_dead_regs(&w, &((JSAsyncFunctionData *)h)->func_state);
+        } else if (JS_GC_TYPE(h) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+            JSObject *p = (JSObject *)h;
+
+            if (p->class_id == JS_CLASS_GENERATOR) {
+                if (p->u.generator_data && p->u.generator_data->state == JS_GENERATOR_STATE_SUSPENDED_YIELD)
+                    js_empty_dead_regs(&w, &p->u.generator_data->func_state);
+            } else if (p->class_id == JS_CLASS_ASYNC_GENERATOR) {
+                if (p->u.async_generator_data && (p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD ||
+                                                  p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING))
+                    js_empty_dead_regs(&w, &p->u.async_generator_data->func_state);
+            }
+        }
+    }
+    js_empty_dead_caller_regs(&w);
+    /* only now: an object that goes takes others off the list */
+    for (i = 0; i < w.freed_count; i++)
+        JS_FreeValueRT(rt, w.freed[i]);
+    rt->mf.js_free(rt->malloc_state.opaque, w.freed);
+    rt->mf.js_free(rt->malloc_state.opaque, w.seen);
+    rt->mf.js_free(rt->malloc_state.opaque, w.sites);
+}
+#else
+static void js_gc_empty_dead_regs(JSRuntime *rt)
+{
+}
+#endif

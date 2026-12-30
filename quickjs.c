@@ -20220,6 +20220,9 @@ static void js_unshare_source_texts(JSRuntime *rt)
 }
 
 static void js_run_gc1(JSRuntime *rt, bool young);
+#if QJS_EMBED
+static void js_gc_empty_dead_regs(JSRuntime *rt);
+#endif
 static void js_run_gc(JSRuntime *rt, bool young)
 {
 #if JS_ENABLE_DEBUGGER
@@ -20253,6 +20256,10 @@ static void js_run_gc1(JSRuntime *rt, bool young)
             gco_stats(rt);
         }
         gcp_finish(rt);
+#if QJS_EMBED
+        gco_whole(rt);
+        js_gc_empty_dead_regs(rt);
+#endif
     }
     gc_stat_init();
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on)))

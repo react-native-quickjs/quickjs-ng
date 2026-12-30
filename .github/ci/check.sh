@@ -128,6 +128,7 @@ for name in "$@"; do
             basic -x tests/embed-excluded.txt
             run "interface for hosts" "$b/embed-host-test$exe"
             run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe"
+            run "registers of suspended functions" "$b/qjs$exe" --std -m tests/suspended-registers.js host
             run "texts of errors" "$b/embed-texts-test$exe"
             run "weak cells and hooks of hosts" "$b/embed-gc-test$exe"
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
