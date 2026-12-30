@@ -2113,6 +2113,7 @@ struct JSContext {
     JSValue function_proto;
     JSValue function_ctor;
     JSValue array_ctor;
+    uint32_t array_ctor_at, array_species_at;   /* where js_array_species_is_default found its two properties */
     JSValue regexp_ctor;
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
@@ -118512,13 +118513,14 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
 
 #if QJS_REGVM
     if (likely(p->shape == ctx->array_shape)) {
-        /* it has nothing but a length: the two places are where the last lookups found them */
-        JSLookEntry *e = js_look(ctx->rt, p, JS_ATOM_constructor);
+        /* it has nothing but a length, and the two properties are most likely where they were the last time */
+        uint32_t i = ctx->array_ctor_at, k = ctx->array_species_at;
+        const JSShapeProperty *pi = get_shape_prop(proto->shape) + i, *pk = get_shape_prop(ac->shape) + k;
 
-        if (likely(e != NULL && e->kind == JS_LOOK_DATA && e->holder == proto) && JS_IsObject(js_look_prop(e, p)->u.value) &&
-            JS_VALUE_GET_OBJ(js_look_prop(e, p)->u.value) == ac &&
-            (e = js_look(ctx->rt, ac, JS_ATOM_Symbol_species)) != NULL && e->kind == JS_LOOK_GETTER && e->holder == NULL &&
-            (getter = JS_PR_GS(js_look_prop(e, ac)).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
+        if (likely(i < (uint32_t)proto->shape->prop_count && pi->atom == JS_ATOM_constructor && (pi->flags & JS_PROP_TMASK) == JS_PROP_NORMAL &&
+                   JS_VALUE_GET_TAG(proto->prop[i].u.value) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(proto->prop[i].u.value) == ac &&
+                   k < (uint32_t)ac->shape->prop_count && pk->atom == JS_ATOM_Symbol_species && (pk->flags & JS_PROP_TMASK) == JS_PROP_GETSET) &&
+            (getter = JS_PR_GS(&ac->prop[k]).getter) != NULL && getter->class_id == JS_CLASS_C_FUNCTION &&
             getter->u.cfunc.cproto == JS_CFUNC_getter && getter->u.cfunc.c_function.getter == js_get_this)
             return true;
     }
@@ -118536,6 +118538,7 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
     if (JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT ||
         JS_VALUE_GET_OBJ(pr->u.value) != ac)
         return false;
+    ctx->array_ctor_at = (uint32_t)(pr - proto->prop);
     /* (3) */
     prs = find_own_property(&pr, ac, JS_ATOM_Symbol_species);
     if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET)
@@ -118545,6 +118548,7 @@ static bool js_array_species_is_default(JSContext *ctx, JSValueConst obj)
         getter->u.cfunc.cproto != JS_CFUNC_getter ||
         getter->u.cfunc.c_function.getter != js_get_this)
         return false;
+    ctx->array_species_at = (uint32_t)(pr - ac->prop);
     return true;
 }
 
