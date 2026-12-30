@@ -119,10 +119,13 @@ void qjs_cdp_poll(QJSCDPAgent *agent);
    for the duration of the call. JS thread only. */
 void qjs_cdp_console_message(
     QJSCDPAgent *agent, const char *type, const JSValue *args, int count);
-/* The same for a call in `ctx`. */
+/* The same for a call in `ctx`. The agent keeps `type` itself, not a copy: it is never freed. */
 void qjs_cdp_console_message_in(
     QJSCDPAgent *agent, JSContext *ctx, const char *type, const JSValue *args,
     int count);
+
+/* What the function `method` of a console does, for a host with a console of its own: also those that count, take times or profiles. */
+JSValue qjs_cdp_console_call(JSContext *ctx, const char *method, int argc, JSValueConst *argv);
 
 /* Tells the agent a script was loaded, so it can answer Debugger.scriptParsed
    and resolve breakpoints set against `url`. Call after evaluating each script.
@@ -255,6 +258,11 @@ typedef struct QJSCDPContextInfo {
 } QJSCDPContextInfo;
 /* Returns the context's id, or 0. The end is qjs_cdp_remove_context(). */
 int qjs_cdp_context_created(QJSCDPAgent *agent, JSContext *ctx, const QJSCDPContextInfo *info);
+/* A context can go in a collection of garbage, without qjs_cdp_remove_context(): the agent notices, and tells the sessions of it here. To be
+   called when code may run again. */
+void qjs_cdp_contexts_collected(QJSCDPAgent *agent);
+/* The debugger can stop in what is compiled from now on, for a client with `stops_on_demand`. */
+void qjs_cdp_make_stops(QJSCDPAgent *agent);
 /* The page goes: all contexts and scripts of the group are forgotten. */
 void qjs_cdp_reset_group(QJSCDPAgent *agent, int group);
 

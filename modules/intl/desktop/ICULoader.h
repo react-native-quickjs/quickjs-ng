@@ -353,6 +353,7 @@ constexpr int32_t UBRK_WORD_NONE_LIMIT = 100;
 
 /* Entry points newer than ICU 64. Null when the system ICU predates them. */
 #define QJS_ICU_OPTIONAL(X)                                               \
+  X(ucal_getHostTimeZone, int32_t, (UChar *, int32_t, UErrorCode *))         \
   X(ulistfmt_openForType, UListFormatter *,                                 \
     (const char *, int32_t, int32_t, UErrorCode *))
 

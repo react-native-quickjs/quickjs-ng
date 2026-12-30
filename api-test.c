@@ -10,6 +10,10 @@
 #include "quickjs-libc.h"
 #include "cutils.h"
 
+#ifndef QJS_EMBED
+#define QJS_EMBED 0
+#endif
+
 static JSRuntime *new_runtime(void)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -52,7 +56,7 @@ static void cclosure_opaque_finalize(void *opaque)
         closure_finalized = true;
 }
 
-#ifdef QJS_EMBED // as V8 writes it, with the error in front
+#if QJS_EMBED // as V8 writes it, with the error in front
 #define NATIVE_STACK(name) "TypeError: from " name "\n    at " name " (<anonymous>)\n    at <input>:1:1"
 #else
 #define NATIVE_STACK(name) "    at " name " (native)\n    at <eval> (<input>:1:1)\n"
@@ -1006,6 +1010,9 @@ static void dom_exception_added_twice(void)
     JSRuntime *rt = new_runtime();
     JSContext *ctx = JS_NewContext(rt);
 
+#if QJS_EMBED
+    assert(JS_AddIntrinsicAToB(ctx) == 0); // left to the host
+#endif
     // the implicit install left a working DOMException behind
     ret = eval(ctx, "DOMException.prototype === "
                     "Object.getPrototypeOf(new DOMException)");
@@ -4675,8 +4682,10 @@ static void buffers_after_garbage(void)
     }
 }
 
-static void waits_woken(JSRuntime *rt, void *opaque)
+static void waits_woken(JSRuntime *rt, int64_t delay_ns, void *opaque)
 {
+    if (delay_ns > 0)
+        return; /* the loop asks JS_NextAsyncWait itself */
     ++*(int *)opaque;
 }
 

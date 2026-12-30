@@ -1564,7 +1564,7 @@ static JSValue run_console(
     if (here)
       console_profile(
           agent, ctx, which == CON_PROFILE,
-          argc > 0 && !JS_IsUndefined(argv[0]) ? json_text_of(label) : "");
+          argc > 0 && !JS_IsUndefined(argv[0]) ? json_text_of(label) : "default");
     json_free(here);
     goto done;
   }
@@ -1655,6 +1655,12 @@ static JSValue console_call(
     int which) {
   (void)this_val;
   return run_console(ctx, argc, argv, which, 0, NULL);
+}
+
+JSValue qjs_cdp_console_call(JSContext *ctx, const char *method, int argc, JSValueConst *argv) {
+  for (int i = 0; i < countof(kConsole); i++)
+    if (kConsole[i].name && strcmp(kConsole[i].name, method) == 0) return run_console(ctx, argc, argv, i, 0, NULL);
+  return JS_UNDEFINED;
 }
 
 /* The functions of a console that console.context() made. data: [number, name] */

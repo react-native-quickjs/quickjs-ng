@@ -1360,8 +1360,8 @@ static JSValue jit_typed_from(JSContext *ctx, JSValue callee, JSValue arg)
         case JS_CLASS_INT8_ARRAY: case JS_CLASS_UINT8_ARRAY: q->u.array.u.uint8_ptr[i] = (uint8_t)k; break;
         case JS_CLASS_INT16_ARRAY: case JS_CLASS_UINT16_ARRAY: q->u.array.u.uint16_ptr[i] = (uint16_t)k; break;
         case JS_CLASS_INT32_ARRAY: case JS_CLASS_UINT32_ARRAY: q->u.array.u.uint32_ptr[i] = (uint32_t)k; break;
-        case JS_CLASS_FLOAT32_ARRAY: q->u.array.u.float_ptr[i] = (float)(is_int ? k : JS_VALUE_GET_FLOAT64(v[i])); break;
-        case JS_CLASS_FLOAT64_ARRAY: q->u.array.u.double_ptr[i] = is_int ? k : JS_VALUE_GET_FLOAT64(v[i]); break;
+        case JS_CLASS_FLOAT32_ARRAY: q->u.array.u.float_ptr[i] = (float)(is_int ? k : js_stored_nan(JS_VALUE_GET_FLOAT64(v[i]))); break;
+        case JS_CLASS_FLOAT64_ARRAY: q->u.array.u.double_ptr[i] = is_int ? k : js_stored_nan(JS_VALUE_GET_FLOAT64(v[i])); break;
         default:
             if (JS_SetPropertyUint32(ctx, r, i, js_dup(v[i])) < 0) {
                 JS_FreeValue(ctx, r);

@@ -25,6 +25,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <map>
@@ -302,6 +303,14 @@ PartType datePartOf(int32_t field) {
   }
 }
 
+/* ICU 72 began to put U+202F between the time and AM or PM. V8 takes it back, since programs did not expect it. */
+int32_t plainSpaces(UChar *text, int32_t length, int32_t capacity) {
+  for (int32_t i = 0; i < length && i < capacity; i++) {
+    if (text[i] == 0x202F) text[i] = ' ';
+  }
+  return length;
+}
+
 class ICUDateTimeFormatter final : public DateTimeFormatter {
  public:
   ICUDateTimeFormatter(
@@ -317,7 +326,7 @@ class ICUDateTimeFormatter final : public DateTimeFormatter {
 
   bool format(double epochMs, std::u16string &out) override {
     return fillBuffer(out, [&](UChar *b, int32_t n, UErrorCode *s) {
-      return F->udat_format(fmt_, epochMs, b, n, nullptr, s);
+      return plainSpaces(b, F->udat_format(fmt_, epochMs, b, n, nullptr, s), n);
     });
   }
 
@@ -329,7 +338,7 @@ class ICUDateTimeFormatter final : public DateTimeFormatter {
     UFieldPositionIterator *it = F->ufieldpositer_open(&status);
     if (failed(status) || it == nullptr) return false;
     const bool ok = fillBuffer(out.text, [&](UChar *b, int32_t n, UErrorCode *s) {
-      return F->udat_formatForFields(fmt_, epochMs, b, n, it, s);
+      return plainSpaces(b, F->udat_formatForFields(fmt_, epochMs, b, n, it, s), n);
     });
     if (!ok) {
       F->ufieldpositer_close(it);
@@ -886,7 +895,10 @@ class ICUPlatform final : public PlatformDefaults {
 
   std::string defaultTimeZone() override {
     std::u16string tz = u16Result([](UChar *b, int32_t n, UErrorCode *s) {
-      return F->ucal_getDefaultTimeZone(b, n, s);
+      /* ICU keeps its default when TZ changes */
+      return F->ucal_getHostTimeZone != nullptr
+          ? F->ucal_getHostTimeZone(b, n, s)
+          : F->ucal_getDefaultTimeZone(b, n, s);
     });
     std::string id = toUtf8(tz);
     if (id.empty() || id == "Etc/Unknown") return "UTC";
@@ -1277,7 +1289,7 @@ class ICUPlatform final : public PlatformDefaults {
   std::vector<std::string> currencies() override {
     UErrorCode status = U_ZERO_ERROR;
     std::set<std::string> seen;
-    for (std::string &c : drain(F->ucurr_openISOCurrencies(UCURR_ALL, &status))) {
+    for (std::string &c : drain(F->ucurr_openISOCurrencies(1 | 8 /* common, not deprecated */, &status))) {
       if (c.size() == 3 && !displayName("en", "currency", "long", c, "").empty()) {
         seen.insert(c);
       }
@@ -1402,4 +1414,50 @@ extern "C" void qjs_intl_install_desktop_platform() {
     return F != nullptr ? new ICUPlatform() : nullptr;
   }();
   if (platform != nullptr) setPlatform(platform);
+}
+
+extern "C" void qjs_intl_install_desktop_platform_lazily() {
+  qjs::intl::setPlatformInstaller(qjs_intl_install_desktop_platform);
+}
+
+namespace {
+std::atomic<uint32_t> zoneChanges{1};
+}
+
+extern "C" void qjs_intl_time_zone_changed() {
+  zoneChanges++;
+}
+
+extern "C" size_t qjs_intl_time_zone_name(double ms, char *out, size_t size) {
+  using namespace qjs::intl;
+  struct Cache {
+    UDateFormat *format = nullptr;
+    uint32_t changes = 0;
+    ~Cache() {
+      if (format != nullptr) F->udat_close(format);
+    }
+  };
+  thread_local Cache cache;
+  Platform *const p = platform();
+  if (F == nullptr) return 0;
+  const uint32_t changes = zoneChanges;
+  if (cache.changes != changes) {
+    if (cache.format != nullptr) F->udat_close(cache.format);
+    cache.changes = changes;
+    const std::u16string zone = toU16(p->defaultTimeZone());
+    UErrorCode status = U_ZERO_ERROR;
+    cache.format = F->udat_open(
+        UDAT_PATTERN, UDAT_PATTERN, "en_US", zone.data(),
+        static_cast<int32_t>(zone.size()), u"zzzz", 4, &status);
+    if (failed(status)) cache.format = nullptr;
+  }
+  if (cache.format == nullptr) return 0;
+  UChar text[128];
+  UErrorCode status = U_ZERO_ERROR;
+  const int32_t n = F->udat_format(cache.format, ms, text, 128, nullptr, &status);
+  if (failed(status) || n <= 0 || n > 128) return 0;
+  const std::string name = toUtf8(std::u16string(text, n));
+  if (name.size() > size) return 0;
+  std::memcpy(out, name.data(), name.size());
+  return name.size();
 }

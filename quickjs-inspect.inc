@@ -850,6 +850,8 @@ static void prof_write_cpu(JSRuntime *rt, InspOut *o, CPUProfile *c, uint64_t en
     insp_puts(o, "]}");
 }
 
+JSContext *JS_GetFirstContext(JSRuntime *rt) { return list_empty(&rt->context_list) ? NULL : list_entry(rt->context_list.next, JSContext, link); }
+
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen)
 {
     JSRuntime *rt = ctx->rt;
@@ -1257,7 +1259,7 @@ enum { HN_HIDDEN, HN_ARRAY, HN_STRING, HN_OBJECT, HN_CODE, HN_CLOSURE, HN_REGEXP
 enum { HE_CONTEXT, HE_ELEMENT, HE_PROPERTY, HE_INTERNAL, HE_HIDDEN, HE_SHORTCUT, HE_WEAK };
 enum { HT_NONE, HT_GC, HT_STRING, HT_ROPE, HT_BIGINT, HT_NUMBER, HT_WEAK_CELL };  /* what the pointer of a node is */
 
-typedef struct HSNode { uint8_t type, what; uint32_t name, edges; uint64_t id, size; void *ptr; } HSNode;
+typedef struct HSNode { uint8_t type, what, detached; uint32_t name, edges; uint64_t id, size; void *ptr; } HSNode;
 typedef struct HSEdge { uint32_t from, to, name; uint8_t type; } HSEdge;    /* `name` is an index of a string, or a number */
 
 typedef struct HeapSnap {
@@ -1374,6 +1376,7 @@ static uint32_t hs_new_node(HeapSnap *h, int type, uint32_t name, uint64_t id, u
     n = &h->nodes[h->nnodes];
     n->type = (uint8_t)type;
     n->what = (uint8_t)what;
+    n->detached = 0;
     n->name = name;
     n->edges = 0;
     n->id = id ? id : (h->next_extra += 2);
@@ -1487,6 +1490,10 @@ static uint32_t hs_gc_node(HeapSnap *h, JSGCObjectHeader *gp, uint32_t *slot)
             len = insp_string(p->u.regexp.pattern, tmp, sizeof(tmp));
         } else {
             len = insp_class_name(rt, p, tmp, sizeof(tmp));
+#if QJS_EMBED
+            if (p->class_id == JS_CLASS_SCRIPT)
+                len = snprintf(tmp, sizeof(tmp), "system / Script");
+#endif
             /* a frontend puts all functions into a group of this name, which an object that only inherits from them would take the place of */
             if (len == 8 && memcmp(tmp, "Function", 8) == 0)
                 len = snprintf(tmp, sizeof(tmp), "Object");
@@ -1611,12 +1618,21 @@ static void hs_value(HeapSnap *h, int type, uint32_t name, JSValue v)
     case JS_TAG_INT:
     case JS_TAG_FLOAT64: {
         char tmp[40];
-        double d = JS_VALUE_GET_TAG(v) == JS_TAG_INT ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v);
+        const bool whole = JS_VALUE_GET_TAG(v) == JS_TAG_INT;
+        double d = whole ? JS_VALUE_GET_INT(v) : JS_VALUE_GET_FLOAT64(v);
+        uint32_t cur;
 
         if (h->opt == NULL || !h->opt->numbers)
             return;
         snprintf(tmp, sizeof(tmp), "%.17g", d);
-        to = hs_new_node(h, HN_NUMBER, hs_cstr(h, tmp), 0, 0, HT_NUMBER, NULL);
+        /* as in V8 the number itself is a text below it */
+        to = hs_new_node(h, HN_NUMBER, hs_cstr(h, whole ? "smi number" : "heap number"), 0, 0, HT_NUMBER, NULL);
+        cur = h->cur;
+        if (!h->failed) {
+            h->cur = to;
+            hs_edge(h, HE_INTERNAL, hs_cstr(h, "value"), hs_new_node(h, HN_STRING, hs_cstr(h, tmp), 0, 0, HT_NUMBER, NULL));
+            h->cur = cur;
+        }
         break;
     }
     default:
@@ -1706,6 +1722,19 @@ static void hs_object(HeapSnap *h, JSObject *p)
 
     if (sh->proto != NULL)
         hs_edge(h, HE_PROPERTY, hs_cstr(h, "__proto__"), hs_gc(h, &sh->proto->header));
+#if QJS_EMBED
+    if ((p->class_id == JS_CLASS_HOST || p->class_id == JS_CLASS_HOST_EXOTIC || p->class_id == JS_CLASS_HOST_DATA) && h->opt != NULL && h->opt->host_object != NULL)
+        h->opt->host_object(h->opt->opaque, (JSHeapSnapshotSink *)h, JS_MKPTR(JS_TAG_OBJECT, p), h->cur);
+    if (p->class_id == JS_CLASS_SCRIPT && p->u.opaque != NULL && ((JSScript *)p->u.opaque)->text != NULL) {
+        const JSSourceText *t = ((JSScript *)p->u.opaque)->text;
+        size_t len = t->len;
+
+        if (len > 1024)
+            for (len = 1024; len > 0 && ((uint8_t)t->buf[len] & 0xc0) == 0x80;)
+                len--;
+        hs_edge(h, HE_INTERNAL, hs_cstr(h, "source"), hs_new_node(h, HN_STRING, hs_str(h, t->buf, len), 0, t->len, HT_NONE, NULL));
+    }
+#endif
     hs_named_gc(h, HE_INTERNAL, "map", &sh->header);
     for (i = 0; i < sh->prop_count; i++, prs++) {
         JSProperty *pr = &p->prop[i];
@@ -1899,6 +1928,68 @@ static void hs_held(JSHeapSnapshotSink *sink, JSValueConst v, const char *name)
 }
 void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name) { hs_held(sink, v, name); }
 
+/* Number 0 is the root, which nobody outside asks for. */
+uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    return h->failed ? 0 : hs_new_node(h, HN_NATIVE, hs_cstr(h, name), 0, size, HT_NONE, NULL);
+}
+
+uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    if (h->failed || (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT && JS_VALUE_GET_TAG(v) != JS_TAG_FUNCTION_BYTECODE))
+        return 0;
+    return hs_gc(h, JS_VALUE_GET_PTR(v));
+}
+
+#if QJS_EMBED
+static JSFunctionBytecode *js_code_of(JSValueConst v);
+#endif
+uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code)
+{
+#if QJS_EMBED
+    HeapSnap *h = (HeapSnap *)sink;
+    const JSFunctionBytecode *b = js_code_of(code);
+
+    return h->failed || b == NULL || b->script == NULL ? 0 : hs_gc(h, &b->script->header);
+#else
+    (void)sink; (void)code;
+    return 0;
+#endif
+}
+
+void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+    const uint32_t cur = h->cur;
+
+    if (h->failed || to == 0)
+        return;
+    if (from != 0)
+        h->cur = from;
+    if (name != NULL)
+        hs_edge(h, HE_INTERNAL, hs_cstr(h, name), to);
+    else
+        hs_edge(h, HE_ELEMENT, h->nodes[h->cur].edges + 1, to);
+    h->cur = cur;
+}
+
+void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached)
+{
+    HeapSnap *h = (HeapSnap *)sink;
+
+    if (h->failed || node == 0)
+        return;
+    if (name != NULL)
+        h->nodes[node].name = hs_cstr(h, name);
+    h->nodes[node].size += size;
+    h->counted += size;
+    h->nodes[node].detached = (uint8_t)detached;
+}
+
 static void hs_build(HeapSnap *h)
 {
     JSRuntime *rt = h->rt;
@@ -2049,7 +2140,7 @@ static void hs_write(HeapSnap *h, InspOut *o)
         insp_num(o, n->size);
         insp_puts(o, ",");
         insp_num(o, n->edges);
-        insp_puts(o, ",0\n");
+        insp_puts(o, n->detached == 0 ? ",0\n" : n->detached == 1 ? ",1\n" : ",2\n");
     }
     insp_puts(o, "],\n\"edges\":[");
     for (i = 0; i < h->nedges && !o->failed; i++) {
@@ -3042,6 +3133,7 @@ typedef struct JSDebugFnInfo {
     /* what a coverage report needs */
     struct JSDebugFnInfo *next_gone;
     int start, end;                 /* in the script's text; both 0 for code that has none */
+    int pos;                        /* JSFunctionBytecode.script_pos */
     uint32_t calls;
     bool ran, told;                 /* since the counting started; `told`: a report of 0 and 1 had it */
     struct InspPlace *caught_calls; /* see JSFunctionDef */
@@ -3225,6 +3317,7 @@ static int insp_text_unit(const JSRuntime *rt, size_t at)
     const uint8_t *p = rt->debug_text.text;
     uint32_t n;
 
+    at = at > rt->debug_text.skip ? at - rt->debug_text.skip : 0;
     if (at > rt->debug_text.len)
         at = rt->debug_text.len;
     if (rt->debug_text.units == NULL)
@@ -3254,10 +3347,16 @@ static void insp_keep_parts(JSRuntime *rt, const JSFunctionDef *fd, JSDebugFnInf
     if (rt->debug_text.text == NULL)
         return;
     if (fd->is_eval) {
-        f->end = insp_text_unit(rt, rt->debug_text.len);
+        /* the function in a wrapper stands for the whole text, and the code around it for nothing */
+        f->end = rt->debug_text.skip ? 0 : insp_text_unit(rt, rt->debug_text.len);
+    } else if (fd->no_text) {
+        f->end = 0; /* it is not reported */
+    } else if (fd->own_text != NULL) {
+        f->start = insp_text_unit(rt, fd->own_text - (rt->debug_text.text - rt->debug_text.skip));
+        f->end = insp_text_unit(rt, fd->own_end - (rt->debug_text.text - rt->debug_text.skip));
     } else if (fd->source != NULL) {
-        f->start = insp_text_unit(rt, (const uint8_t *)fd->source - rt->debug_text.text);
-        f->end = insp_text_unit(rt, (const uint8_t *)fd->source - rt->debug_text.text + fd->source_len);
+        f->start = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip));
+        f->end = insp_text_unit(rt, (const uint8_t *)fd->source - (rt->debug_text.text - rt->debug_text.skip) + fd->source_len);
     }
     if (rt->debug_coverage < 2 || fd->cover_full)
         return;
@@ -3269,7 +3368,7 @@ static void insp_keep_parts(JSRuntime *rt, const JSFunctionDef *fd, JSDebugFnInf
             const JSCoverSlot *c = &fd->cover[i];
 
             f->parts[i] = (struct InspPart){ insp_text_unit(rt, c->start), c->end < 0 ? -1 : insp_text_unit(rt, c->end), 0, c->dropped };
-            if (c->end < 0 && !c->dropped)
+            if (c->end < 0) /* also one that is dropped: what is in it goes on nowhere else */
                 rest[n++] = (InspRest){ c->start, c->order, i };
         }
         qsort(rest, n, sizeof(*rest), insp_cmp_rest);
@@ -3471,6 +3570,10 @@ static int insp_cmp_infos(const void *a, const void *b)
     return x->calls != y->calls ? (x->calls > y->calls ? -1 : 1) : 0;
 }
 
+#if QJS_EMBED
+static JSAtom js_inferred_name_in(JSContext *ctx, uint32_t script_id, int pos);
+#endif
+
 int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **pfunctions, int flags)
 {
     JSRuntime *rt = ctx->rt;
@@ -3522,6 +3625,10 @@ int JS_GetDebugCoverage(JSContext *ctx, JSDebugCoverage **pfunctions, int flags)
             continue;
         }
         c->name = JS_DupAtom(ctx, f->name);
+#if QJS_EMBED
+        if ((c->name == JS_ATOM_NULL || c->name == JS_ATOM_empty_string) && f->kind < INSP_FN_SCRIPT && f->pos >= 0)
+            c->name = JS_DupAtom(ctx, js_inferred_name_in(ctx, f->script_id, f->pos));
+#endif
         up[depth++] = m++;
     }
     if (flags & JS_DEBUG_COVERAGE_RESET) {
@@ -3624,6 +3731,9 @@ static void js_debug_keep_scopes(JSContext *ctx, const JSFunctionDef *fd, JSFunc
     }
     f->nargs = b->arg_count;
     f->dynamic = fd->is_dynamic;
+#if QJS_EMBED
+    f->pos = fd->source && fd->script_start ? (int)(fd->source - fd->script_start) : -1;
+#endif
     f->static_block = fd->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT;
     if (fd->closure_var_count > 0 && (f->closures = insp_calloc(fd->closure_var_count, sizeof(*f->closures))) != NULL)
         for (i = 0; i < fd->closure_var_count; i++) {

@@ -1344,6 +1344,7 @@ void jw_module_free(JWModule *m)
 
     if (m == NULL || --m->refs != 0)
         return;
+    free(m->consts);
     for (i = 0; i < m->ntypes; i++) {
         free(m->types[i].v);
         free(m->types[i].off);

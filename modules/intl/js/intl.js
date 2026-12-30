@@ -966,16 +966,20 @@
     }
 
     var components = {};
-    var anyComponent = false;
+    /* An era or the name of a zone alone still gets the default fields. */
+    var anyComponent = false, anyShown = false;
     for (var i = 0; i < DATE_FIELDS.length; i++) {
       var f = DATE_FIELDS[i];
       var v = getOption(options, f[0], f[1], undefined);
       components[f[0]] = v;
-      if (v !== undefined) anyComponent = true;
+      if (v !== undefined) {
+        anyComponent = true;
+        if (f[0] !== 'era') anyShown = true;
+      }
     }
     var fsd = getNumberOption(options, 'fractionalSecondDigits', 1, 3, undefined);
     components.fractionalSecondDigits = fsd;
-    if (fsd !== undefined) anyComponent = true;
+    if (fsd !== undefined) anyComponent = anyShown = true;
     var tzName = getOption(options, 'timeZoneName',
       ['short', 'long', 'shortOffset', 'longOffset', 'shortGeneric', 'longGeneric'],
       undefined);
@@ -1552,6 +1556,10 @@
   function dateToLocale(kind) {
     var memo = newMemo();
     var required = DATE_REQUIRED[kind];
+    /* the options without which the required fields are added */
+    var relevant = (kind === 'time' ? [] : ['weekday', 'year', 'month', 'day'])
+      .concat(kind === 'date' ? []
+        : ['dayPeriod', 'hour', 'minute', 'second', 'fractionalSecondDigits']);
     /* Method shorthand: these are installed on Date.prototype as built-ins and
        must not carry a `prototype` own property. */
     return ({ m(locales, options) {

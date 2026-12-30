@@ -11,7 +11,8 @@ static JSContext *any_context(const Session *s) {
   for (int i = 0; i < s->agent->ncontexts; i++)
     if (s->shared || s->agent->contexts[i]->group == s->group)
       return s->agent->contexts[i]->ctx;
-  return s->agent->ncontexts ? s->agent->contexts[0]->ctx : NULL;
+  /* a profile can be asked for when the program is over */
+  return s->agent->ncontexts ? s->agent->contexts[0]->ctx : JS_GetFirstContext(s->agent->rt);
 }
 
 /* The number of the engine's recording, 0 for none. */
@@ -20,9 +21,9 @@ static uint32_t start_recording(Session *s) {
   return ctx ? JS_StartCPUProfile(ctx, (uint32_t)s->sampling_interval) : 0;
 }
 
-/* The engine does not know what modules of WebAssembly are called here: it leaves their `url` empty. */
-static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
-  static const char mark[] = "\"scriptId\":\"", empty[] = "\",\"url\":\"";
+/* The engine does not know what scripts are called here: it gives the name they came with, and none for modules of WebAssembly. */
+static char *with_urls(const Session *s, const char *text, size_t *len) {
+  static const char mark[] = "\"scriptId\":\"", mark2[] = "\",\"url\":\"";
   DynBuf b;
   dbuf_init(&b);
   /* no name looks like the mark, as its quotes have a backslash */
@@ -34,13 +35,15 @@ static char *with_wasm_urls(const Session *s, const char *text, size_t *len) {
     }
     char *end;
     const uint32_t id = (uint32_t)strtoul(at + sizeof(mark) - 1, &end, 10);
-    const Script *k = id && strncmp(end, empty, sizeof(empty) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
+    const Script *k = id && strncmp(end, mark2, sizeof(mark2) - 1) == 0 ? script_by_id(s->agent, id) : NULL;
     at = end;
-    if (k && k->wasm && k->url) at += sizeof(empty) - 2;
+    if (k && !k->internal && k->url) at += sizeof(mark2) - 2;
     dbuf_put(&b, p, (size_t)(at - p));
     if (at != end) {
       json_write_string(&b, k->url, strlen(k->url));
-      at += 2;
+      for (at++; *at && *at != '"'; at++)
+        if (*at == '\\' && at[1]) at++;
+      if (*at) at++;
     }
   }
   if (dbuf_error(&b)) {
@@ -56,7 +59,7 @@ static Json *stop_recording(Session *s, uint32_t recording) {
   size_t len = 0;
   JSContext *ctx = any_context(s);
   char *text = ctx && recording ? JS_StopCPUProfile(ctx, recording, &len) : NULL;
-  char *named = text ? with_wasm_urls(s, text, &len) : NULL;
+  char *named = text ? with_urls(s, text, &len) : NULL;
   Json *j = named ? json_text(J_RAW, named, len) : NULL;
   free(named);
   JS_FreeInspectText(text);
@@ -147,11 +150,10 @@ static void console_profile(
   EACH_SESSION(s, agent, c->group) {
     if (!s->profiler_enabled) continue;
     int at = -1;
-    for (int i = 0; i < s->nprofiles; i++)
-      if (start ? strcmp(json_text_of(s->profiles[i].title), title) == 0
-                : !*title || strcmp(json_text_of(s->profiles[i].title), title) == 0)
-        at = i;
-    if (start == (at >= 0)) continue;
+    /* a title can be used more than once, and the empty one ends what started last */
+    for (int i = 0; !start && i < s->nprofiles && (at < 0 || !*title); i++)
+      if (!*title || strcmp(json_text_of(s->profiles[i].title), title) == 0) at = i;
+    if (!start && at < 0) continue;
     Json *p = json_object(), *profile = NULL, *name = NULL;
     if (start) {
       if (!grow(&s->profiles, s->nprofiles, sizeof(Profile))) {
@@ -163,7 +165,7 @@ static void console_profile(
       n->title = json_string(title);
       n->recording = start_recording(s);
       json_set(p, "id", json_copy(n->id));
-      if (*title) name = json_copy(n->title);
+      name = json_copy(n->title);
     } else {
       Profile old = s->profiles[at];
       memmove(s->profiles + at, s->profiles + at + 1,
@@ -175,10 +177,9 @@ static void console_profile(
         continue;
       }
       json_set(p, "id", old.id);
-      if (json_text_of(old.title)[0]) name = old.title;
-      else json_free(old.title);
+      name = old.title;
     }
-    json_set(p, "location", placed ? location((int)f.script_id, f.line, f.col) : location(0, 1, 1));
+    json_set(p, "location", placed ? location((int)f.script_id, f.line + 1, f.col + 1) : location(0, 1, 1)); /* V8 counts from 1 here */
     json_set(p, "profile", profile);
     json_set(p, "title", name);
     send_event(s, start ? "Profiler.consoleProfileStarted" : "Profiler.consoleProfileFinished", p);
@@ -214,7 +215,7 @@ static Json *coverage(Session *s, bool detailed, bool counts, bool reset) {
       const JSDebugCoverage *c = &all[i];
       Json *f = json_object(), *ranges = json_array();
       const char *name = c->name != JS_ATOM_NULL ? JS_AtomToCString(ctx, c->name) : NULL;
-      json_set_string(f, "functionName", name && *name != '<' ? name : "");
+      json_set_string(f, "functionName", name && (*name != '<' || strstr(name, "_initializer>")) ? name : "");
       JS_FreeCString(ctx, name);
       const bool blocks = detailed && c->nranges > 0;
       for (int j = 0; j < (blocks ? c->nranges : 1); j++) {
@@ -249,6 +250,7 @@ static void profiler_start_coverage(Session *s, int id, const Json *params) {
   s->coverage = true;
   s->coverage_counts = json_get_bool(params, "callCount", false);
   s->coverage_blocks = json_get_bool(params, "detailed", false);
+  qjs_cdp_make_stops(s->agent);
   if (ctx) JS_SetDebugCoverage(ctx, s->coverage_blocks ? 2 : 1);
   update_tracing(s->agent);
   need_all_stops(s->agent, s->group);

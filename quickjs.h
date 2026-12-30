@@ -1147,6 +1147,9 @@ typedef struct JSDebugScript {
 } JSDebugScript;
 typedef void JSDebugScriptFunc(const JSDebugScript *script, void *opaque);
 JS_EXTERN void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque);
+/* Called when a context is about to be freed, perhaps by a collection: it may not be used any more, and nothing of the engine may be called. */
+typedef void JSDebugContextFunc(const JSContext *ctx, void *opaque);
+JS_EXTERN void JS_SetDebugContextHandler(JSRuntime *rt, JSDebugContextFunc *cb, void *opaque);
 /* For a debugger that can come at any time: from then on the runtime remembers its scripts, each with its whole text, which it shares with
    Function.prototype.toString. To be set before the first script; off by default. Scripts that no function is left of are forgotten when there are
    many, or when they are large. */
@@ -1173,6 +1176,8 @@ JS_EXTERN void JS_FreeInspectText(char *text);
    profile's number, or 0. More than one can run. */
 JS_EXTERN uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us);
 /* Ends it. The text is the JSON of a `.cpuprofile` file, the type Profile of the DevTools protocol; NULL: no such profile, or no memory. */
+/* The oldest context that is left, for a caller that has none of its own to pass; NULL: there is none. */
+JS_EXTERN JSContext *JS_GetFirstContext(JSRuntime *rt);
 JS_EXTERN char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen);
 
 /* Records where the program allocates memory: a sample every `interval` bytes (0: 32768) with at most `depth` frames (0: 128). What is
@@ -1193,9 +1198,20 @@ typedef struct JSHeapSnapshotOptions {
     bool no_gc;             /* do not collect first */
     const char *(*context_name)(void *opaque, JSContext *ctx);  /* or NULL */
     void (*holds)(void *opaque, JSHeapSnapshotSink *sink);      /* or NULL: calls JS_HeapSnapshotHold() for what the embedder holds */
+    /* Told of each object of a host class when its edges are written: it can describe the node and add edges to it. */
+    void (*host_object)(void *opaque, JSHeapSnapshotSink *sink, JSValueConst object, uint32_t node);
 } JSHeapSnapshotOptions;
 JS_EXTERN int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInspectWriteFunc *write, void *opaque);
 JS_EXTERN void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name);
+/* The embedder's own objects, while `holds` or `host_object` runs. The first makes a node for one, the second gives that of an object of the program; 0: there is
+   none. An edge from 0 comes from the embedder itself, and one without a name has a number. The last one changes a node: its name, unless that is
+   NULL, `size` more bytes, and 1: it is attached, 2: detached. */
+JS_EXTERN uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size);
+JS_EXTERN uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v);
+JS_EXTERN void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name);
+JS_EXTERN void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached);
+/* The node of the script that a function or compiled code is from; 0: none. Its text is the edge "source". */
+JS_EXTERN uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code);
 /* The number an object has in snapshots (0: it has none), and the object with a number: undefined if there is none. */
 JS_EXTERN uint64_t JS_GetHeapObjectId(JSValueConst v);
 JS_EXTERN JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id);
@@ -1351,6 +1367,9 @@ JS_EXTERN void JS_RestoreMemoryLimit(JSRuntime *rt);
 /* Until it is taken back, code that is compiled may use a private name that no class around it declares: `object.#name` then asks the object. */
 JS_EXTERN void JS_SetDebugPrivateNames(JSRuntime *rt, bool allowed);
 JS_EXTERN JSValue JS_GetDebugEntries(JSContext *ctx, JSValueConst v, bool *pairs);
+
+/* The function that runs in the frame, or JS_UNDEFINED. */
+JS_EXTERN JSValue JS_GetFrameFunctionAtLevel(JSContext *ctx, int level);
 
 /* the following functions are used to select the intrinsic object to
    save memory */
@@ -1833,6 +1852,8 @@ JS_EXTERN int JS_FreezeObject(JSContext *ctx, JSValueConst obj);
 #define JS_GPN_ENUM_ONLY    (1 << 4)
 /* set theJSPropertyEnum.is_enumerable field */
 #define JS_GPN_SET_ENUM     (1 << 5)
+/* leave array indices out, without looking at the elements of an array, typed array or String object */
+#define JS_GPN_SKIP_INDEX   (1 << 6)
 
 JS_EXTERN int JS_GetOwnPropertyNames(JSContext *ctx, JSPropertyEnum **ptab,
                                      uint32_t *plen, JSValueConst obj,
@@ -2039,7 +2060,9 @@ JS_EXTERN void JS_SetCanBlock(JSRuntime *rt, bool can_block);
    not call the engine or wait for a thread that does. It is not called after
    JS_SetAsyncWaitWake with another function, or JS_FreeRuntime, has returned. What
    was notified before it was set is only told by JS_NextAsyncWait. */
-typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, void *opaque);
+/* `delay_ns` is 0 then. It is above 0 when a wait with a timeout has begun, on the
+   runtime's thread and without the lock: the time until it ends. */
+typedef void JSAsyncWaitWakeFunc(JSRuntime *rt, int64_t delay_ns, void *opaque);
 JS_EXTERN void JS_SetAsyncWaitWake(JSRuntime *rt, JSAsyncWaitWakeFunc *func, void *opaque);
 /* Settles the promises that were notified, in that order, and then those whose
    timeout is over. Runs no JS, but there can be jobs afterwards. Returns how many. */

@@ -52,6 +52,9 @@ QJSKind JS_GetKind(JSValueConst v)
         [JS_CLASS_PROXY] = QJS_KIND_PROXY,
         [JS_CLASS_PROMISE] = QJS_KIND_PROMISE,
         [JS_CLASS_WEAK_REF] = QJS_KIND_WEAK_REF,
+#if QJS_WASM
+        [JS_CLASS_WASM_MEMORY] = QJS_KIND_WASM_MEMORY,
+#endif
         [JS_CLASS_HOST] = QJS_KIND_HOST,
         [JS_CLASS_HOST_EXOTIC] = QJS_KIND_HOST,
         [JS_CLASS_HOST_CALLABLE] = QJS_KIND_HOST,
@@ -90,6 +93,17 @@ bool JS_IsDenseArray(JSValueConst v)
         return false;
     len = p->prop[0].u.value;
     return JS_VALUE_GET_TAG(len) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(len) == js_array_held(p);
+}
+
+bool JS_HasOwnClass(JSValueConst v)
+{
+    unsigned id;
+
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        return false;
+    id = JS_VALUE_GET_OBJ(v)->class_id;
+    return id != JS_CLASS_OBJECT && id != JS_CLASS_HOST && id != JS_CLASS_HOST_EXOTIC && id != JS_CLASS_HOST_CALLABLE &&
+        id != JS_CLASS_HOST_CALLABLE_EXOTIC;
 }
 
 /* The function that `constructor` names in the first object of the chain that has such a property; no user code runs. */
@@ -192,15 +206,61 @@ int JS_GetIdentityHash(JSContext *ctx, JSValueConst v)
     return h ? (int)h : 1;
 }
 
+/* The object is about to lose its prototype, the only way to the name of the class that made it. V8 still knows that name, and hosts show it:
+   it goes under a private symbol. */
+static void js_keep_constructor_name(JSContext *ctx, JSObject *p)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    JSValue name;
+
+    if (!p->extensible || p->is_exotic || p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+        return;
+    name = get_func_name_value(ctx, js_known_constructor(p));
+    if (!JS_IsString(name) || js_string_length(name) == 0) {
+        JS_FreeValue(ctx, name);
+        return;
+    }
+    if (!js_own_key(ctx, &e->kept_name))
+        JS_FreeValue(ctx, name);
+    else if (JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, p), e->kept_name, name, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) < 0) {
+        js_drop_exception(ctx);
+    }
+}
+
+/* `proto` is the prototype of an object that the function `ctor` makes. When no object of the chain says who made it, `proto` keeps the name:
+   V8 knows an object's constructor also then. */
+static void js_note_maker(JSContext *ctx, JSObject *proto, JSObject *ctor)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    JSValue name;
+
+    if (proto->is_exotic || !proto->extensible || !JS_IsUndefined(js_known_constructor(proto)))
+        return;
+    name = get_func_name_value(ctx, JS_MKPTR(JS_TAG_OBJECT, ctor));
+    if (!JS_IsString(name) || js_string_length(name) == 0 || !js_own_key(ctx, &e->maker_name))
+        JS_FreeValue(ctx, name);
+    else if (JS_DefinePropertyValue(ctx, JS_MKPTR(JS_TAG_OBJECT, proto), e->maker_name, name, JS_PROP_CONFIGURABLE | JS_PROP_WRITABLE) < 0)
+        js_drop_exception(ctx);
+}
+
 JSValue JS_GetConstructorName(JSContext *ctx, JSValueConst obj)
 {
     JSValue name = JS_NULL;
 
     if (JS_IsObject(obj)) {
+        JSObject *p = JS_VALUE_GET_OBJ(obj);
+        JSProperty *pr;
+
+        if (!p->shape->proto && ctx->rt->embed.kept_name != JS_ATOM_NULL && find_own_property(&pr, p, ctx->rt->embed.kept_name))
+            return js_dup(pr->u.value);
         name = get_func_name_value(ctx, js_known_constructor(JS_VALUE_GET_OBJ(obj)));
         if (JS_IsString(name) && js_string_length(name) != 0)
             return name;
         JS_FreeValue(ctx, name);
+        if (p->shape->proto && ctx->rt->embed.maker_name != JS_ATOM_NULL && find_own_property(&pr, p->shape->proto, ctx->rt->embed.maker_name))
+            return js_dup(pr->u.value);
+        if (p->class_id == JS_CLASS_ARRAY)
+            return JS_AtomToString(ctx, JS_ATOM_Array);
     }
     return JS_AtomToString(ctx, JS_ATOM_Object);
 }

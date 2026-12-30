@@ -268,7 +268,22 @@ static void need_stops(QJSCDPAgent *agent, Script *k) {
     return;
   }
   k->have_stops = true;
-  if (k->older) {
+#if QJS_EMBED
+  if (!k->fresh && k->id < JS_DEBUG_OWN_SCRIPTS) {
+    const bool had = JS_HasException(ctx);
+    JSValue outer = had ? JS_GetException(ctx) : JS_UNDEFINED;
+    agent->quiet++;
+    const int added = JS_AddScriptStops(ctx, (int)k->id, &stops);
+    agent->quiet--;
+    if (had) JS_Throw(ctx, outer);
+    if (added >= 0) {
+      keep_stops(k, stops, added);
+      js_free(ctx, stops);
+      return;
+    }
+  }
+#endif
+  if (k->older && JS_KeepsScripts(agent->rt)) {
     agent->quiet++;
     const int n = JS_AddDebugStops(ctx, k->id, &stops);
     agent->quiet--;
@@ -722,6 +737,11 @@ static void forget_scripts(QJSCDPAgent *agent) {
 static void on_script(const JSDebugScript *info, void *opaque) {
   QJSCDPAgent *agent = opaque;
   Context *c = agent->dead ? NULL : context_of(agent, info->ctx);
+  if (agent->nscripts != 0 && info->id < JS_DEBUG_OWN_SCRIPTS) {
+    /* one that got its stops later is told of again */
+    const Script *known = script_by_id(agent, info->id);
+    if (known && !known->internal) return;
+  }
   if (agent->hidden_scripts || !c) {
     Script *h = &agent->hidden[agent->next_hidden++ % countof(agent->hidden)];
     h->id = info->id;
@@ -1417,6 +1437,7 @@ static bool pause_here(
   agent->paused = true;
   agent->paused_group = group;
   agent->paused_ctx = ctx;
+  agent->paused_depth = JS_GetStackDepth(ctx);
   agent->resumed = false;
   agent->instrumentation_pause = why == WHY_INSTRUMENTATION;
   EACH_SESSION(s, agent, group) s->stays = agent->instrumentation_pause && s->instrumentation && can_pause(s);
@@ -1595,11 +1616,17 @@ static bool condition_holds(QJSCDPAgent *agent, JSContext *ctx, const char *cond
   return holds;
 }
 
+/* How many frames are on top of the one that the program paused in */
+static int frames_above(const QJSCDPAgent *agent) {
+  const int n = agent->paused && agent->paused_ctx ? JS_GetStackDepth(agent->paused_ctx) - agent->paused_depth : 0;
+  return n > 0 ? n : 0;
+}
+
 static void prepare_step(QJSCDPAgent *agent, JSContext *ctx, StepKind kind, int flags) {
   JSDebugFrameInfo f;
   const int group = agent->paused_group;
   const int depth = JS_GetStackDepth(ctx);
-  int level = 0;
+  int level = frames_above(agent);
   while (JS_GetFrameInfoAtLevel(ctx, level, &f) == 0 && f.is_native) level++;
   agent->step = kind;
   agent->target_group = group;
@@ -2647,10 +2674,10 @@ static void debugger_continue_to(Session *s, int id, const Json *params) {
   agent->to_place.line = line + 1;
   agent->to_place.col = col + 1;
   agent->to_depth = frames && strcmp(frames, "current") == 0 && agent->paused_ctx
-                        ? JS_GetStackDepth(agent->paused_ctx) : 0;
+                        ? agent->paused_depth : 0;
   /* an async function goes on at another depth */
   JSDebugFrameInfo f;
-  agent->to_run = agent->to_depth && JS_GetFrameInfoAtLevel(agent->paused_ctx, 0, &f) == 0 ? f.activation : NULL;
+  agent->to_run = agent->to_depth && JS_GetFrameInfoAtLevel(agent->paused_ctx, frames_above(agent), &f) == 0 ? f.activation : NULL;
   go_on(s, id, STEP_NONE);
 }
 
@@ -2678,7 +2705,7 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
   JSDebugFrameInfo f;
   JSContext *ctx = s->agent->paused_ctx;
   if (s->shared) {
-    ordinal = name ? atoi(name) : 0;
+    ordinal = (name ? atoi(name) : 0) + frames_above(s->agent);
     if (ctx && JS_GetFrameInfoAtLevel(ctx, ordinal, &f) == 0 && !f.is_native) {
       *pctx = f.realm;
       return ordinal;
@@ -2697,7 +2724,7 @@ static int wanted_frame(Session *s, int id, const Json *params, JSContext **pctx
   FrameInfo k;
   int r, found = -1;
   if (ctx) JS_HoldDebugStack(ctx, true);
-  for (int level = 0; ctx && (r = read_frame(s->agent, ctx, level, &k)) >= 0; level++) {
+  for (int level = frames_above(s->agent); ctx && (r = read_frame(s->agent, ctx, level, &k)) >= 0; level++) {
     if (r == 0) continue;
     JSContext *of = k.ctx;
     const Context *c = context_of(s->agent, of);

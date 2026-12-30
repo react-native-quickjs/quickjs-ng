@@ -1275,6 +1275,16 @@ static void sign_op(JAsm *A, int d, int a, int neg)
     sse(A, 0, 0, neg ? 0x57 : 0x54, d, JF_S0);  /* xorps, andps */
 }
 
+/* The processor's own NaN has a sign. A mask of the signs of those lanes that are NaNs takes it away, without a branch. */
+int ja_fstored(JAsm *A, int d, int s)
+{
+    ja_fmov(A, d, s);
+    sse_imm(A, 0xc2, d, d, 3);                  /* cmpunordpd: all ones in the lane of a NaN */
+    sse_imm(A, 0x73, 6, d, 63);                 /* psllq */
+    sse(A, 0x66, 0, 0x55, d, s);                /* andnpd: s without these bits */
+    return d;
+}
+
 void ja_fneg(JAsm *A, int d, int a) { sign_op(A, d, a, 1); }
 void ja_fabs(JAsm *A, int d, int a) { sign_op(A, d, a, 0); }
 void ja_fsqrt(JAsm *A, int d, int a) { sse(A, 0xf2, 0, 0x51, d, a); }

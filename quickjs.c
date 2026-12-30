@@ -482,7 +482,11 @@ typedef enum JSErrorEnum {
 
 #define JS_MAX_LOCAL_VARS 65535
 #define JS_STACK_SIZE_MAX 65534
+#if QJS_EMBED
+#define JS_STRING_LEN_MAX ((1 << 29) - 24) /* V8's */
+#else
 #define JS_STRING_LEN_MAX ((1 << 30) - 1)
+#endif
 // 1,024 bytes is about the cutoff point where it starts getting
 // more profitable to ref slice than to copy
 #define JS_STRING_SLICE_LEN_MAX 1024 // in bytes
@@ -948,8 +952,11 @@ struct JSRuntime {
     struct { struct JSDebugFnInfo **tab; uint32_t count, size; } debug_infos; /* by the address of the function's bytecode */
     struct JSDebugFnInfo *debug_gone; /* functions that are gone, whose counts nobody has read yet */
     int debug_coverage, debug_far;    /* the mode of JS_SetDebugCoverage; what JS_MARK_FAR has added up */
-    struct { const uint8_t *text; size_t len; uint32_t *units; } debug_text; /* what is compiled, and the UTF-16 units before each 64 bytes of it */
+    struct { const uint8_t *text; size_t len, skip; uint32_t *units; } debug_text; /* what is compiled, and the UTF-16 units before each 64 bytes of it */
     void *debug_script_opaque;
+    bool debug_adds_stops; /* JS_AddScriptStops compiles: functions capture what they name and no more, as the ones that are there do */
+    JSDebugContextFunc *debug_context;
+    void *debug_context_opaque;
 #endif
     struct list_head gc_notrace_list; /* acyclic JSFunctionBytecode */
     int gc_notrace_ok;   /* 0 once a 2nd JSContext exists */
@@ -1409,6 +1416,7 @@ struct JSRuntime {
     JSValue *ss_vec;
     uintptr_t *ss_sw;
     uint32_t ss_cap, ss_sw_cap;
+    struct SSHash *ss_hash;
     struct YNursery *nursery; /* where new objects come from; NULL: this runtime has none */
     /* how many dead old objects start a reconcile, see JS_DRC_LIM_LONG */
     struct {
@@ -1687,6 +1695,9 @@ static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
 static void js_jit_here(JSRuntime *rt);
 static void js_jit_set_limit(JSRuntime *rt);
+#if QJS_EMBED
+static void js_jit_never(JSRuntime *rt, JSValueConst func);
+#endif
 static void js_jit_new(JSRuntime *rt);
 #if QJS_WASM && !QJS_JIT_TPL
 /* The engine's side of WebAssembly (quickjs-wasm-rt.inc). */
@@ -2104,6 +2115,9 @@ struct JSContext {
     JSValue promise_ctor;
     JSValue native_error_proto[JS_NATIVE_ERROR_COUNT];
     JSValue error_ctor;
+#if QJS_EMBED
+    JSValue error_stack_get, error_stack_set; /* of the own property `stack` of every error */
+#endif
     JSValue error_back_trace;
     JSValue error_prepare_stack;
     JSValue error_stack_trace_limit;
@@ -3128,6 +3142,9 @@ typedef struct JSAsyncFunctionData {
     JSValue resolving_funcs[2];
     bool is_active; /* true if the async function state is valid */
     uint8_t gc_age; /* gco_age */
+#if QJS_EMBED
+    JSValue await_promise; /* with hooks in the context: the promise that stands for the `await` it waits in, or undefined */
+#endif
     struct JSJobEntry **job; /* while the function goes on after an `await`: the entry that waited, for the next one */
     JSAsyncFunctionState func_state;
 } JSAsyncFunctionData;
@@ -3138,6 +3155,8 @@ typedef struct JSReqModuleEntry {
     JSValue specifier;          /* for the host: strings, made when the module is compiled */
     JSValue *attribute_list;    /* key, value, ... */
     int attribute_count;
+    bool source_phase;          /* `import source`: there is no module, but this object, which the host gives */
+    JSValue source;
 #endif
     JSAtom module_name;
     JSModuleDef *module; /* used using resolution */
@@ -3150,6 +3169,9 @@ typedef enum JSExportTypeEnum {
 } JSExportTypeEnum;
 
 typedef struct JSExportEntry {
+#if QJS_EMBED
+    int line, col, len; /* of an indirect one: where it is, 0 if that is not known */
+#endif
     union {
         struct {
             int var_idx; /* closure variable index */
@@ -3171,6 +3193,9 @@ typedef struct JSImportEntry {
     int var_idx; /* closure variable index */
     JSAtom import_name;
     int req_module_idx; /* in req_module_entries */
+#if QJS_EMBED
+    int line, col, len; /* where the name is, as in JSExportEntry */
+#endif
 } JSImportEntry;
 
 typedef enum {
@@ -4319,6 +4344,10 @@ static bool js_drc_zct_grow(JSRuntime *rt);
 static void js_free_shape(JSRuntime *rt, JSShape *sh);
 static void js_putadd_release(JSRuntime *rt);
 static void js_release_context(JSContext *ctx);
+#if QJS_EMBED
+static inline JSScript *js_script_of(JSObject *p);
+static const char *js_script_text(const JSScript *s, size_t *plen);
+#endif
 static void js_generator_inner(JSStackFrame *sf, JSFunctionBytecode *b, JSValueConst it, JSValueConst next);
 static JSValue js_generator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
 static void js_eval_forget(JSRuntime *rt);
@@ -4373,8 +4402,17 @@ static __exception int js_get_length64(JSContext *ctx, int64_t *pres,
 static __exception int js_set_length64(JSContext *ctx, JSValueConst obj,
                                        int64_t len);
 static void free_arg_list(JSContext *ctx, JSValue *tab, uint32_t len);
+static JSValue js_pattern_object(JSContext *ctx, JSValueConst val);
+
+/* What a typed array or a DataView keeps of a number: its bytes can be read, and there the NaN of a program has no sign, as in V8. The one of
+   x86's arithmetic, which is the engine's, has one. Compiled code does the same (ja_fstored). Only in a build for hosts:
+   it costs a loop that does little more than store numbers up to half of its time again. */
+static inline double js_stored_nan(double d)
+{
+    return QJS_EMBED && unlikely(d != d) ? (double)NAN : d;
+}
 static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
-                               JSValueConst array_arg);
+                               JSValueConst array_arg, uint32_t max);
 static JSProperty *js_prop_grow(JSContext *ctx, JSObject *p, size_t nbytes);
 static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab);
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
@@ -4400,6 +4438,14 @@ static JSValue js_call_c_closure(JSContext *ctx, JSValueConst func_obj,
 static JSAtom JS_ValueToAtomInternal(JSContext *ctx, JSValueConst val,
                                      int flags);
 static JSAtom js_symbol_to_atom(JSContext *ctx, JSValueConst val);
+#if QJS_EMBED
+static void js_keep_constructor_name(JSContext *ctx, JSObject *p);
+static void js_note_maker(JSContext *ctx, JSObject *proto, JSObject *ctor);
+static void js_embed_finalize(JSContext *ctx, JSValueConst *args);
+static void js_drop_thrown_sites(JSRuntime *rt);
+static uint32_t js_string_length(JSValueConst v);
+static int js_stack_limit(JSContext *ctx);
+#endif
 static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
                           JSGCObjectTypeEnum type);
 static void remove_gc_object(JSGCObjectHeader *h);
@@ -4852,7 +4898,12 @@ static void js_gc_near_limit(JSRuntime *rt, size_t size)
 
 static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
 {
+    size_t limit = rt->malloc_state.malloc_limit;
+
     js_gc_rearm_pace0(rt, before, after);
+#if QJS_EMBED
+    rt->embed.external_taken = 0;
+#endif
     {
         size_t cap = GC_YOUNG_STEP << rt->gc_cyc_empty_streak;
 
@@ -4932,6 +4983,9 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
             rt->gc_pending = true;
             rt->malloc_gc_threshold = rt->malloc_state.malloc_size +
                 (rt->malloc_state.malloc_size >> 1);
+            /* where it is put off no longer, this has to be asked again */
+            if (rt->gc_deferred_limit != 0 && rt->malloc_gc_threshold > rt->gc_deferred_limit)
+                rt->malloc_gc_threshold = rt->gc_deferred_limit;
 #if QJS_DRC
             /* A reconcile is far cheaper than a full collection and usually
                releases the parked memory. */
@@ -6926,17 +6980,39 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 
     rt->job_depth++;
     if (e->kind == JS_JOB_REACTION) {
+#if QJS_EMBED
+        JSJobEntry *outer = rt->embed.reaction;
+
+        rt->embed.reaction = e;
         res = js_promise_reaction_run(ctx, e);
+        rt->embed.reaction = outer;
+#else
+        res = js_promise_reaction_run(ctx, e);
+#endif
     } else if (e->kind == JS_JOB_AWAIT) {
         JSValue promise = JS_UNDEFINED;
+        bool thrown_away = false;
 
         if (unlikely(JS_CONTEXT_HOOKS(ctx) || rt->debug_promise_hook != NULL)) {
-            promise = js_dup(js_job_waiter(e)->resolving_funcs[0]);
+            JSAsyncFunctionData *s = js_job_waiter(e);
+
+            /* a debugger follows the function */
+            promise = js_dup(s->resolving_funcs[0]);
+#if QJS_EMBED
+            if (!JS_IsUndefined(s->await_promise) && rt->debug_promise_hook == NULL) {
+                JS_FreeValue(ctx, promise);
+                promise = s->await_promise;
+                s->await_promise = JS_UNDEFINED;
+                thrown_away = true;
+            }
+#endif
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_BEFORE, promise, JS_UNDEFINED);
         }
         res = js_async_function_continue(ctx, e) ? JS_UNDEFINED : JS_EXCEPTION;
         kept = true;
         if (unlikely(!JS_IsUndefined(promise))) {
+            if (thrown_away)
+                js_promise_settle(ctx, promise, JS_UNDEFINED, false);
             JS_CONTEXT_PROMISE_EVENT(ctx, JS_PROMISE_HOOK_AFTER, promise, JS_UNDEFINED);
             JS_FreeValue(ctx, promise);
         }
@@ -8567,6 +8643,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     __builtin_free(rt->gcp.hold);
     gcp_table_free(rt);
     __builtin_free(rt->ss_sw);
+    __builtin_free(rt->ss_hash);
     if (rt->zct)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zct); /* raw realloc pair */
     if (rt->zpark)
@@ -8893,6 +8970,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->re_legacy_cap[0] = ctx->re_legacy_cap[1] = str8(JS_VALUE_GET_STRING(ctx->re_subject));
     ctx->promise_ctor = JS_NULL;
     ctx->error_ctor = JS_NULL;
+#if QJS_EMBED
+    ctx->error_stack_get = JS_UNDEFINED;
+    ctx->error_stack_set = JS_UNDEFINED;
+#endif
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
@@ -8934,12 +9015,11 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicTypedArrays(ctx) ||
         JS_AddIntrinsicPromise(ctx) ||
         JS_AddIntrinsicWeakRef(ctx) ||
-        JS_AddIntrinsicAToB(ctx) ||
-        JS_AddIntrinsicStructuredClone(ctx) ||
 #if QJS_WASM && !QJS_JIT_TPL
         JS_AddIntrinsicWebAssembly(ctx) ||
 #endif
-        JS_AddPerformance(ctx)) {
+        /* the host has its own of these */
+        (!QJS_EMBED && (JS_AddIntrinsicAToB(ctx) || JS_AddPerformance(ctx)))) {
         JS_FreeValue(ctx, JS_GetException(ctx)); /* nobody can ask for it */
         js_release_context(ctx);
         JS_RunGC(rt);           /* its objects refer to one another, and memory is short */
@@ -9096,6 +9176,12 @@ void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque
 {
     rt->debug_script = cb;
     rt->debug_script_opaque = opaque;
+}
+
+void JS_SetDebugContextHandler(JSRuntime *rt, JSDebugContextFunc *cb, void *opaque)
+{
+    rt->debug_context = cb;
+    rt->debug_context_opaque = opaque;
 }
 
 #if QJS_WASM && !QJS_JIT_TPL
@@ -9782,6 +9868,20 @@ int JS_GetFrameInfoAtLevel(JSContext *ctx, int level, JSDebugFrameInfo *info)
     return 0;
 }
 
+JSValue JS_GetFrameFunctionAtLevel(JSContext *ctx, int level)
+{
+    JSDebugFrame fr;
+    JSStackFrame scratch, *sf;
+    JSValue func = JS_UNDEFINED;
+
+    memset(&fr, 0, sizeof(fr));
+    sf = js_debug_open_frame(ctx, level, &scratch, &fr);
+    if (sf && JS_IsObject(sf->cur_func))
+        func = js_dup(sf->cur_func);
+    js_debug_close_frame(ctx, &fr);
+    return func;
+}
+
 const void *JS_AwaitDebugActivation(JSContext *ctx, int level)
 {
     JSDebugFrame fr;
@@ -9809,6 +9909,12 @@ int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info)
 }
 
 #else /* !JS_ENABLE_DEBUGGER */
+
+JSValue JS_GetFrameFunctionAtLevel(JSContext *ctx, int level)
+{
+    (void)ctx; (void)level;
+    return JS_UNDEFINED;
+}
 
 /* Stubs so an embedder built against the full header still links.  They fail
    rather than silently pretending to inspect anything. */
@@ -9838,6 +9944,7 @@ const void *JS_GetDebugAwaiter(JSContext *ctx, int level) { (void)ctx; (void)lev
 const void *JS_AwaitDebugActivation(JSContext *ctx, int level) { (void)ctx; (void)level; return NULL; }
 int JS_GetDebugCatchPath(JSContext *ctx, int i, JSDebugFrameInfo *info) { (void)ctx; (void)i; (void)info; return -1; }
 void JS_SetDebugScriptHandler(JSRuntime *rt, JSDebugScriptFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
+void JS_SetDebugContextHandler(JSRuntime *rt, JSDebugContextFunc *cb, void *opaque) { (void)rt; (void)cb; (void)opaque; }
 void JS_SetNextScriptColumn(JSRuntime *rt, int col) { (void)rt; (void)col; }
 void JS_KeepScripts(JSRuntime *rt, bool on) { (void)rt; (void)on; }
 void JS_ListKeptScripts(JSContext *ctx, JSDebugScriptFunc *cb, void *opaque) { (void)ctx; (void)cb; (void)opaque; }
@@ -9850,6 +9957,8 @@ void JS_GetDebugStackPlace(JSRuntime *rt, uint32_t script_id, int *line, int *co
 void JS_FreeInspectText(char *text) { (void)text; }
 uint32_t JS_StartCPUProfile(JSContext *ctx, uint32_t interval_us) { (void)ctx; (void)interval_us; return 0; }
 char *JS_StopCPUProfile(JSContext *ctx, uint32_t id, size_t *plen) { (void)ctx; (void)id; (void)plen; return NULL; }
+JSContext *JS_GetFirstContext(JSRuntime *rt) { (void)rt; return NULL; }
+uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code) { (void)sink; (void)code; return 0; }
 bool JS_StartAllocationProfile(JSContext *ctx, size_t interval, int depth, int flags) { (void)ctx; (void)interval; (void)depth; (void)flags; return false; }
 char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen) { (void)ctx; (void)plen; return NULL; }
 void JS_StopAllocationProfile(JSContext *ctx) { (void)ctx; }
@@ -9859,6 +9968,13 @@ int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInsp
     return -1;
 }
 void JS_HeapSnapshotHold(JSHeapSnapshotSink *sink, JSValueConst v, const char *name) { (void)sink; (void)v; (void)name; }
+uint32_t JS_HeapSnapshotNode(JSHeapSnapshotSink *sink, const char *name, size_t size) { (void)sink; (void)name; (void)size; return 0; }
+uint32_t JS_HeapSnapshotValue(JSHeapSnapshotSink *sink, JSValueConst v) { (void)sink; (void)v; return 0; }
+void JS_HeapSnapshotEdge(JSHeapSnapshotSink *sink, uint32_t from, uint32_t to, const char *name) { (void)sink; (void)from; (void)to; (void)name; }
+void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char *name, size_t size, int detached)
+{
+    (void)sink; (void)node; (void)name; (void)size; (void)detached;
+}
 uint64_t JS_GetHeapObjectId(JSValueConst v) { (void)v; return 0; }
 JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id) { (void)ctx; (void)id; return JS_UNDEFINED; }
 uint32_t JS_SetNextScriptId(JSRuntime *rt, uint32_t id) { (void)rt; (void)id; return 0; }
@@ -10020,6 +10136,10 @@ static void js_context_mark(JSRuntime *rt, JSContext *ctx,
         JS_MarkValue(rt, ctx->native_error_proto[i], mark_func);
     }
     JS_MarkValue(rt, ctx->error_ctor, mark_func);
+#if QJS_EMBED
+    JS_MarkValue(rt, ctx->error_stack_get, mark_func);
+    JS_MarkValue(rt, ctx->error_stack_set, mark_func);
+#endif
     JS_MarkValue(rt, ctx->error_back_trace, mark_func);
     JS_MarkValue(rt, ctx->error_prepare_stack, mark_func);
     JS_MarkValue(rt, ctx->error_stack_trace_limit, mark_func);
@@ -10083,6 +10203,10 @@ static void js_release_context(JSContext *ctx)
     if (--JS_REF_COUNT(ctx) > 0)
         return;
     assert(JS_REF_COUNT(ctx) == 0);
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(rt->debug_context != NULL))
+        rt->debug_context(ctx, rt->debug_context_opaque);
+#endif
 #if QJS_JIT
     js_jit_free_context(ctx);
     rt->re_same = NULL;
@@ -10149,6 +10273,10 @@ static void js_release_context(JSContext *ctx)
         JS_FreeValue(ctx, ctx->native_error_proto[i]);
     }
     JS_FreeValue(ctx, ctx->error_ctor);
+#if QJS_EMBED
+    JS_FreeValue(ctx, ctx->error_stack_get);
+    JS_FreeValue(ctx, ctx->error_stack_set);
+#endif
     JS_FreeValue(ctx, ctx->error_back_trace);
     JS_FreeValue(ctx, ctx->error_prepare_stack);
     JS_FreeValue(ctx, ctx->error_stack_trace_limit);
@@ -17615,21 +17743,35 @@ static inline void ss_pin(JSValue v)
    is built the first time it is needed. The cost of a scan is then the words plus the parked blocks, not a sort of either. */
 #define SS_HT_BITS 11
 static _Thread_local uintptr_t *ss_sw; static _Thread_local uint32_t ss_sw_n, ss_sw_cap, ss_sw_sorted;
-static _Thread_local uintptr_t ss_hw[1 << SS_HT_BITS]; static _Thread_local uint32_t ss_hs[1 << SS_HT_BITS], ss_hep;
 /* a bit per hashed granule of the words entered, so a block that holds no word is rejected without probing the table */
 #define SS_BL_BITS 13
-static _Thread_local uint64_t ss_bl[1 << (SS_BL_BITS - 6)];
+/* Not thread-local themselves: glibc takes the thread-local data of every thread, also of those without a runtime, from its stack, and
+   26 KB of it left a thread with a small stack no room for a signal handler. */
+typedef struct SSHash {
+    uintptr_t hw[1 << SS_HT_BITS];
+    uint32_t hs[1 << SS_HT_BITS], hep;
+    uint64_t bl[1 << (SS_BL_BITS - 6)];
+} SSHash;
+static _Thread_local SSHash *ss_hash;
+#define ss_hw (ss_hash->hw)
+#define ss_hs (ss_hash->hs)
+#define ss_hep (ss_hash->hep)
+#define ss_bl (ss_hash->bl)
 /* the thread's scan buffers go back with each runtime it frees (no scan is running then); the next scan on the thread grows them again */
 /* The tables stay with the runtime between two scans: the thread it runs on may be another one then, or have ended. */
 static void ss_take_tables(JSRuntime *rt)
 {
     ss_vec = rt->ss_vec; ss_cap = rt->ss_cap; ss_n = 0;
     ss_sw = rt->ss_sw; ss_sw_cap = rt->ss_sw_cap; ss_sw_n = 0; ss_sw_sorted = 0;
+    if (unlikely(!rt->ss_hash))
+        rt->ss_hash = __builtin_calloc(1, sizeof(SSHash));
+    ss_hash = rt->ss_hash;
 }
 static void ss_leave_tables(JSRuntime *rt)
 {
     rt->ss_vec = ss_vec; rt->ss_cap = ss_cap; ss_vec = NULL; ss_n = ss_cap = 0;
     rt->ss_sw = ss_sw; rt->ss_sw_cap = ss_sw_cap; ss_sw = NULL; ss_sw_n = ss_sw_cap = 0;
+    ss_hash = NULL;
 }
 static inline uint32_t ss_bh(uintptr_t g) { return (uint32_t)((g * 0xC2B2AE3D27D4EB4Full) >> (64 - SS_BL_BITS)); }
 static int ss_sw_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
@@ -17827,6 +17969,10 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
     uint32_t i, k;
     struct list_head *el;
     SSHalves q;
+    if (unlikely(!ss_hash)) {
+        ss_failed = true;
+        return;
+    }
     __builtin_unwind_init();
 #if defined(__x86_64__)
     __asm__ volatile("mov %%rsp, %0" : "=r"(lo));
@@ -19104,6 +19250,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 async_func_mark(rt, &s->func_state, mark_func);
             JS_MarkValue(rt, s->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, s->resolving_funcs[1], mark_func);
+#if QJS_EMBED
+            JS_MarkValue(rt, s->await_promise, mark_func);
+#endif
         }
         break;
     case JS_GC_OBJ_TYPE_SHAPE:
@@ -20167,16 +20316,29 @@ static void gc_stat_report(void)
 
 static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0);
 
-/* Before a full collection's cycle pass, with the registers pinned and the parked values drained: the read cache's shape references
-   would keep dead prototypes alive, so they are dropped. A prototype that this leaves without a reference is parked, and the cycle
-   pass must not meet a parked object, so the parked values are drained again. */
+/* Before a full collection's cycle pass, with the registers pinned and the parked values drained: the shape references of the runtime's
+   caches would keep dead prototypes alive, and with them the contexts they belong to, so they are dropped. A prototype that this leaves
+   without a reference is parked, and the cycle pass must not meet a parked object, so the parked values are drained again. */
 static void js_gc_drop_look(JSRuntime *rt)
 {
-    if (js_look_release(rt)) {
-#if QJS_DRC
-        js_drc_reconcile_locked(rt);
-#endif
+    int i;
+
+    js_putadd_release(rt);
+    if (rt->forin_shape) {
+        js_free_shape(rt, rt->forin_shape);
+        rt->forin_shape = NULL;
+        rt->forin_atom = JS_ATOM_NULL;
+        rt->forin_key = NULL;
     }
+    for (i = 0; i < JS_PIN_MEMO_SIZE; i++) {
+        if (rt->pin_memo_shape[i]) {
+            js_free_shape(rt, rt->pin_memo_shape[i]);
+            rt->pin_memo_shape[i] = NULL;
+        }
+    }
+#if QJS_DRC
+    js_drc_reconcile_locked(rt);
+#endif
 }
 
 static void js_free_source_text(JSRuntime *rt, JSSourceText *t)
@@ -20418,7 +20580,15 @@ static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0)
 
 void JS_RunGC(JSRuntime *rt)
 {
+    size_t after, due;
+
     js_run_gc(rt, false);
+    /* The next one is due after as much growth as after any other. The threshold only comes down here: how well a collection that the program asked
+       for did says nothing about the pace. */
+    after = rt->malloc_state.malloc_size;
+    due = after + (after >> 1 > GC_MIN_STEP ? after >> 1 : GC_MIN_STEP);
+    if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
+        rt->malloc_gc_threshold = due;
 }
 
 /* The collection an allocation threshold or a pending request asks for: a young one while the heap has not grown past what the last full one left,
@@ -20497,6 +20667,9 @@ static bool js_gc_pick_young(JSRuntime *rt)
 {
     if (js_gc_young_on < 0)
         js_gc_young_on = js_env("QJS_NOYOUNGGC") == NULL;
+    /* near the memory limit only a full one will do: what a young one leaves behind may be all that stands between the program and its end */
+    if (rt->malloc_state.malloc_limit != 0 && rt->malloc_state.malloc_size > rt->malloc_state.malloc_limit / 4 * 3)
+        return false;
     return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }
 
@@ -21353,6 +21526,45 @@ static bool can_add_backtrace(JSValueConst obj)
     return true;
 }
 
+#if QJS_EMBED
+static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val);
+static bool js_error_is_trap(JSValueConst error);
+static void js_error_set_trap(JSValueConst error);
+
+/* V8's errors have an own accessor `stack`, whose functions all errors of a context share. */
+static int js_error_add_stack(JSContext *ctx, JSValueConst error)
+{
+    return JS_DefineProperty(ctx, error, JS_ATOM_stack, JS_UNDEFINED, ctx->error_stack_get, ctx->error_stack_set,
+                             JS_PROP_HAS_GET | JS_PROP_HAS_SET | JS_PROP_HAS_CONFIGURABLE | JS_PROP_HAS_ENUMERABLE | JS_PROP_CONFIGURABLE);
+}
+
+static JSValue js_new_error_object(JSContext *ctx, JSValueConst proto)
+{
+    JSValue obj = JS_NewObjectProtoClass(ctx, proto, JS_CLASS_ERROR);
+
+    /* the error of missing memory can do without */
+    if (!JS_IsException(obj) && js_error_add_stack(ctx, obj) < 0 && !ctx->rt->in_out_of_memory) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+    return obj;
+}
+
+/* Is the own `stack` of `p` the one that js_error_add_stack made, in any context? */
+static bool js_has_error_stack(JSObject *p)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_stack);
+    JSObject *f;
+
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || !(f = pr->u.getset->getter))
+        return false;
+    return f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.c_function.getter == js_error_get_stack;
+}
+#else
+#define js_new_error_object(ctx, proto) JS_NewObjectProtoClass(ctx, proto, JS_CLASS_ERROR)
+#endif
+
 /* Note: it is important that no exception is returned by this function */
 static bool can_store_error_stack(JSValueConst obj)
 {
@@ -21362,8 +21574,16 @@ static bool can_store_error_stack(JSValueConst obj)
     p = JS_VALUE_GET_OBJ(obj);
     if (p->class_id != JS_CLASS_ERROR)
         return false;
-    if (!JS_IsUndefined(p->u.object_data))
+    if (!JS_IsUndefined(p->u.object_data)
+#if QJS_EMBED
+        && !JS_IsBool(p->u.object_data) /* the mark of a trap */
+#endif
+        )
         return false;
+#if QJS_EMBED
+    if (js_has_error_stack(p))
+        return true;
+#endif
     if (find_own_property1(p, JS_ATOM_stack))
         return false;
     return true;
@@ -21675,6 +21895,7 @@ static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueCons
 static int js_unnamed_kind(const char *fmt);
 static const char *js_brief_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
 static const char *js_typed_value(JSContext *ctx, JSValueConst v, char *buf, size_t size);
+static size_t js_utf16_units(const char *text, size_t len);
 static JSValue js_throw_v8(JSContext *ctx, JSErrorEnum kind, const char *ours, const char *fmt, JSValueConst a, JSValueConst b);
 static JSValue js_throw_v8_prop(JSContext *ctx, const char *ours, const char *fmt, JSValueConst obj, JSAtom prop);
 static JSValue js_throw_v8_index(JSContext *ctx, JSValueConst val);
@@ -22089,7 +22310,7 @@ static JSValue js_pattern_object(JSContext *ctx, JSValueConst v)
 
 JSValue JS_NewError(JSContext *ctx)
 {
-    JSValue obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
+    JSValue obj = js_new_error_object(ctx, ctx->class_proto[JS_CLASS_ERROR]);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, 0);
@@ -22102,10 +22323,9 @@ static JSValue JS_MakeError2(JSContext *ctx, JSErrorEnum error_num,
     JSValue obj, msg;
 
     if (error_num == JS_PLAIN_ERROR) {
-        obj = JS_NewObjectClass(ctx, JS_CLASS_ERROR);
+        obj = js_new_error_object(ctx, ctx->class_proto[JS_CLASS_ERROR]);
     } else {
-        obj = JS_NewObjectProtoClass(ctx, ctx->native_error_proto[error_num],
-                                     JS_CLASS_ERROR);
+        obj = js_new_error_object(ctx, ctx->native_error_proto[error_num]);
     }
     if (JS_IsException(obj))
         return JS_EXCEPTION;
@@ -22413,6 +22633,8 @@ static JSValue JS_ThrowReferenceErrorUninitialized(JSContext *ctx, JSAtom name)
 #if QJS_EMBED
     if (name == JS_ATOM_this)
         return JS_ThrowReferenceError(ctx, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+    if (ctx->rt->debug_eval_frame && name != JS_ATOM_NULL)
+        return JS_ThrowReferenceErrorNotDefined(ctx, name); /* as V8 tells the debugger */
     if (name != JS_ATOM_NULL)
         return JS_ThrowReferenceError(ctx, "Cannot access '%s' before initialization", JS_AtomGetStr(ctx, buf, sizeof(buf), name));
 #endif
@@ -22437,7 +22659,14 @@ static JSValue JS_ThrowReferenceErrorUninitialized2(JSContext *ctx,
     if (unlikely(ctx->rt->debug_eval_frame != NULL) && b->func_name == JS_ATOM__eval_ && atom != JS_ATOM_NULL) {
         char buf[ATOM_GET_STR_BUF_SIZE];
 
+        const JSValue at = ctx->rt->debug_eval_frame->cur_func;
+        const JSFunctionBytecode *b1 = JS_VALUE_GET_TAG(at) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(at)->u.func.function_bytecode : NULL;
+
         if (is_ref && b->closure_var[idx].closure_type == JS_CLOSURE_REF) /* not one of the frame itself */
+            return JS_ThrowReferenceErrorNotDefined(ctx, atom);
+        /* a captured one is in a context, where V8 finds that it is not there yet */
+        if (is_ref && b->closure_var[idx].closure_type == JS_CLOSURE_LOCAL && b1 && b1->vardefs && b->closure_var[idx].var_idx < b1->var_count &&
+            b1->vardefs[b1->arg_count + b->closure_var[idx].var_idx].is_captured)
             return JS_ThrowReferenceErrorNotDefined(ctx, atom);
         return JS_ThrowReferenceError(ctx, "Cannot access '%s' from debugger", JS_AtomGetStr(ctx, buf, sizeof(buf), atom));
     }
@@ -22671,6 +22900,10 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
         js_dup(proto_val);
     }
 
+#if QJS_EMBED
+    if (!proto && p->shape->proto)
+        js_keep_constructor_name(ctx, p);
+#endif
     if (unlikely(p->gv_watched))
         js_aot_obj_event(ctx->rt, p, JS_AOT_EV_PROTO, JS_ATOM_NULL, JS_UNDEFINED);
     if (js_shape_prepare_update(ctx, p, NULL)) {
@@ -23183,6 +23416,8 @@ static int js_hook_get(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst re
 static int js_hook_set(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, JSValueConst receiver, bool strict);
 static int js_hook_own(JSContext *ctx, JSObject *p, JSAtom prop, JSPropertyDescriptor *desc, int *pflags);
 static int js_hook_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, JSValueConst getter, JSValueConst setter, int flags);
+static int js_hook_forbids(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int flags);
+static bool check_define_prop_flags(int prop_flags, int flags);
 static int js_hook_delete(JSContext *ctx, JSObject *p, JSAtom prop);
 static int js_hook_names(JSContext *ctx, JSObject *p, int flags, JSPropertyEnum **tab, uint32_t *n);
 static JSValue js_embed_new_global(JSContext *ctx);
@@ -23692,7 +23927,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                     }
                 }
                 if (JS_AtomIsArrayIndex(ctx, &num_key, atom)) {
-                    num_keys_count++;
+                    if (!(flags & JS_GPN_SKIP_INDEX))
+                        num_keys_count++;
                 } else if (kind == JS_ATOM_KIND_STRING) {
                     str_keys_count++;
                 } else {
@@ -23704,16 +23940,16 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
 
     if (p->is_exotic) {
         if (p->fast_array) {
-            if (flags & JS_GPN_STRING_MASK) {
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK) {
                 num_keys_count += p->u.array.count;
                 if (unlikely(p->holey))
                     num_keys_count -= p->u.array.hole_count;
             }
         } else if (js_array_is_frozen(p)) {
-            if (flags & JS_GPN_STRING_MASK)
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK)
                 num_keys_count += js_array_held(p);
         } else if (p->class_id == JS_CLASS_STRING) {
-            if (flags & JS_GPN_STRING_MASK) {
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK) {
                 num_keys_count += js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
             }
         } else {
@@ -23774,6 +24010,8 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
             if ((!(flags & JS_GPN_ENUM_ONLY) || is_enumerable) &&
                 ((flags >> kind) & 1) != 0) {
                 if (JS_AtomIsArrayIndex(ctx, &num_key, atom)) {
+                    if (flags & JS_GPN_SKIP_INDEX)
+                        continue;
                     j = num_index++;
                     num_sorted = false;
                 } else if (kind == JS_ATOM_KIND_STRING) {
@@ -23790,7 +24028,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
     if (p->is_exotic) {
         int len;
         if (p->fast_array) {
-            if (flags & JS_GPN_STRING_MASK) {
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK) {
                 len = p->u.array.count;
                 if (unlikely(p->holey)) {
                     for(i = 0; i < len; i++) {
@@ -23809,12 +24047,12 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 }
             }
         } else if (js_array_is_frozen(p)) {
-            if (flags & JS_GPN_STRING_MASK) {
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK) {
                 len = js_array_held(p);
                 goto add_array_keys;
             }
         } else if (p->class_id == JS_CLASS_STRING) {
-            if (flags & JS_GPN_STRING_MASK) {
+            if ((flags & (JS_GPN_STRING_MASK | JS_GPN_SKIP_INDEX)) == JS_GPN_STRING_MASK) {
                 len = js_string_obj_get_length(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
             add_array_keys:
                 for(i = 0; i < len; i++) {
@@ -25799,6 +26037,12 @@ static int JS_SetPropertyInternal2(JSContext *ctx, JSValueConst obj, JSAtom prop
         }
         if (ret != 0)
             goto done;
+        ret = js_hook_forbids(ctx, p1, prop, val, JS_PROP_HAS_VALUE);
+        if (ret != 0) {
+            if (ret > 0)
+                ret = js_refuse(ctx, flags, "property is not configurable", "Cannot redefine property: {b}", JS_UNDEFINED, prop);
+            goto done;
+        }
     }
 #endif
 retry:
@@ -26216,7 +26460,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 goto ta_immutable;
             if (unlikely(idx >= (uint32_t)p->u.array.count))
                 goto ta_out_of_bound;
-            p->u.array.u.float_ptr[idx] = d;
+            p->u.array.u.float_ptr[idx] = js_stored_nan(d);
             break;
         case JS_CLASS_FLOAT64_ARRAY:
             if (JS_ToFloat64Free(ctx, &d, val)) {
@@ -26238,7 +26482,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                         return JS_ThrowTypeErrorOrFalse(ctx, flags, "out-of-bound numeric index");
                 return true; // per spec: no OOB exception
             }
-            p->u.array.u.double_ptr[idx] = d;
+            p->u.array.u.double_ptr[idx] = js_stored_nan(d);
             break;
         default:
             goto slow_path;
@@ -27572,6 +27816,9 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
             return JS_ThrowTypeErrorOrFalse(ctx, flags, "cannot define property");
         if (res != 0)
             return res;
+        res = js_hook_forbids(ctx, p, prop, val, flags);
+        if (res != 0)
+            return res < 0 ? -1 : js_refuse(ctx, flags, "property is not configurable", "Cannot redefine property: {b}", JS_UNDEFINED, prop);
     }
 #endif
 
@@ -28118,11 +28365,7 @@ static int JS_DefineObjectNameComputed(JSContext *ctx, JSValue obj,
 
 static JSValue JS_ThrowSyntaxErrorVarRedeclaration(JSContext *ctx, JSAtom prop)
 {
-#if QJS_EMBED
-    return JS_ThrowSyntaxErrorAtom(ctx, "Identifier '%s' has already been declared", prop);
-#else
-    return JS_ThrowSyntaxErrorAtom(ctx, "redeclaration of '%s'", prop);
-#endif
+    return JS_ThrowSyntaxErrorAtom(ctx, JS_TEXT_V8("redeclaration of '%s'", "Identifier '%s' has already been declared"), prop);
 }
 
 /* flags is 0, DEFINE_GLOBAL_LEX_VAR or DEFINE_GLOBAL_FUNC_VAR */
@@ -37538,6 +37781,7 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     return ret_val;
 }
 
+static uint32_t js_max_args(JSValueConst func);
 /* Is `f` Function.prototype.call of this realm? Bound to a function it takes the object as its first argument:
    Function.prototype.call.bind(String.prototype.slice)(s, 1). */
 static inline bool js_is_function_call(JSContext *ctx, JSValueConst f)
@@ -37587,20 +37831,24 @@ static JSValue js_call_bound_function(JSContext *ctx, JSValueConst func_obj,
 
     p = JS_VALUE_GET_OBJ(func_obj);
     bf = p->u.bound_function;
-    arg_count = bf->argc + argc;
-    if (bf->argc == 0 && argc <= JS_MAX_LOCAL_VARS && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
+    if (bf->argc == 0 && !(flags & JS_CALL_FLAG_CONSTRUCTOR)) {
         /* the arguments are those of the target, where they are */
         JSValue func = bf->func_obj, self = bf->this_val;
 
+        if (unlikely((uint32_t)argc > js_max_args(func)))
+            goto too_many;
         js_bound_target(ctx, &func, &self, &argc, &argv);
         if (js_check_stack_overflow(ctx->rt, 0))
             return JS_ThrowStackOverflow(ctx);
         if (JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
-            return ctx->rt->class_array[JS_CLASS_C_FUNCTION].call(ctx, func, self, argc, argv, 0);    /* an evaluation without side effects has its own there */
+            return ctx->rt->class_array[JS_CLASS_C_FUNCTION].call(ctx, func, self, argc, argv, 0); /* not directly: see quickjs-quiet.inc */
         return JS_Call(ctx, func, self, argc, argv);
     }
-    if (unlikely(arg_count > JS_MAX_LOCAL_VARS))
-        return JS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)", JS_MAX_LOCAL_VARS);
+    arg_count = bf->argc + argc;
+    if (unlikely((uint32_t)arg_count > js_max_args(bf->func_obj))) {
+    too_many:
+        return JS_ThrowRangeError(ctx, QJS_EMBED ? "Maximum call stack size exceeded" : "too many arguments in function call (only %d allowed)", JS_MAX_LOCAL_VARS);
+    }
     if (js_check_stack_overflow(ctx->rt, sizeof(JSValue) * arg_count))
         return JS_ThrowStackOverflow(ctx);
     arg_buf = alloca(sizeof(JSValue) * arg_count);
@@ -37777,9 +38025,9 @@ js_ta_store_inline(JSObject *p, uint32_t idx, JSValue val)
         if (idx >= (uint32_t)p->u.array.count || typed_array_is_immutable(p))
             return false;
         if (p->class_id == JS_CLASS_FLOAT32_ARRAY)
-            p->u.array.u.float_ptr[idx] = d;
+            p->u.array.u.float_ptr[idx] = js_stored_nan(d);
         else
-            p->u.array.u.double_ptr[idx] = d;
+            p->u.array.u.double_ptr[idx] = js_stored_nan(d);
         return true;
     }
     default:
@@ -41982,6 +42230,10 @@ static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max,
 #if QJS_JIT
         if (fr.callee_ret != NULL && js_jit_is_return(fr.callee_ret))
             continue;                   /* `return f()`: its frame is only there because compiled code made the call */
+#endif
+#if JS_ENABLE_DEBUGGER
+        if (unlikely(fr.light == NULL && fr.sf != NULL && fr.sf == rt->debug_eval_frame))
+            continue;
 #endif
         bt[nb].program = NULL;
 #if QJS_WASM
@@ -46864,7 +47116,7 @@ static inline __attribute__((always_inline)) bool regvm_put_elem_typed(JSObject 
             return true;
         }
     } else if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v))) {
-        d = JS_VALUE_GET_FLOAT64(v);
+        d = js_stored_nan(JS_VALUE_GET_FLOAT64(v));
         if (p->class_id == JS_CLASS_FLOAT64_ARRAY) {
             p->u.array.u.double_ptr[idx] = d;
             return true;
@@ -52317,6 +52569,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 goto exception;
             }
 #endif
+            run.cap_ip = rpc; /* an error that the instruction throws has its place */
             nip = regvm_step(rpc, regs, &run, ctx);
             b = run.b;
             regvm_resume_marker = run.resume_marker;
@@ -54363,7 +54616,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int scope = RD_U16() - 1;
                 uint32_t len = 0;
                 /* build_arg_list duplicates, so the array value stays usable */
-                JSValue *tab = build_arg_list(ctx, &len, regs[arr]);
+                JSValue *tab = build_arg_list(ctx, &len, regs[arr], JS_MAX_LOCAL_VARS);
                 if (!tab)
                     goto exception;
                 if (js_same_value(ctx, regs[f], ctx->eval_obj)) {
@@ -58670,7 +58923,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 scope_idx = get_u16(pc) - 1;
                 pc += 2;
                 sf->cur_pc = pc;
-                tab = build_arg_list(ctx, &len, sp[-1]);
+                tab = build_arg_list(ctx, &len, sp[-1], JS_MAX_LOCAL_VARS);
                 if (!tab)
                     goto exception;
                 if (js_same_value(ctx, sp[-2], ctx->eval_obj)) {
@@ -61729,6 +61982,10 @@ static __attribute__((noinline)) JSValue js_create_from_ctor_cap_slow(JSContext 
 
             JSFnCtor *fc = fb->ctor;
 
+#if QJS_EMBED
+            if (class_id == JS_CLASS_OBJECT)
+                js_note_maker(ctx, JS_VALUE_GET_OBJ(proto), cp);
+#endif
             js_fnbc_gc_force_trace(rt, fb);
             if (fc == NULL && (fc = fb->ctor = js_mallocz_rt(rt, sizeof(*fc))) == NULL)
                 goto done; /* nothing is remembered */
@@ -63088,6 +63345,9 @@ static void js_async_function_free0(JSRuntime *rt, JSAsyncFunctionData *s)
     js_async_function_terminate(rt, s);
     JS_FreeValueRT(rt, s->resolving_funcs[0]);
     JS_FreeValueRT(rt, s->resolving_funcs[1]);
+#if QJS_EMBED
+    JS_FreeValueRT(rt, s->await_promise);
+#endif
     remove_gc_object(&s->header);
     js_free_rt(rt, s);
 }
@@ -63133,6 +63393,40 @@ static bool js_settles_at_once(JSContext *ctx, JSValueConst v)
 #else
     return false;
 #endif
+}
+
+#if QJS_EMBED
+/* The promises that the specification makes for an `await` and nobody sees. The hooks of a context are told of them, as V8 does: programs follow
+   asynchronous work by them. NULL as `parent` leaves it to the caller. */
+static JSValue js_hooked_promise(JSContext *ctx, JSValueConst parent)
+{
+    JSRuntime *rt = ctx->rt;
+    JSValueLink link = { rt->parent_promise, parent };
+    JSValue promise;
+
+    rt->parent_promise = &link;
+    promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    rt->parent_promise = link.next;
+    return promise;
+}
+#endif
+
+/* Promise.resolve(value) of an `await` in the function whose promise is `outer` */
+static JSValue js_await_resolve(JSContext *ctx, JSValueConst outer, JSValueConst value)
+{
+#if QJS_EMBED
+    if (unlikely(JS_CONTEXT_HOOKS(ctx))) {
+        JSRuntime *rt = ctx->rt;
+        JSValueLink link = { rt->parent_promise, outer };
+        JSValue promise;
+
+        rt->parent_promise = &link;
+        promise = js_promise_resolve(ctx, ctx->promise_ctor, 1, &value, 0);
+        rt->parent_promise = link.next;
+        return promise;
+    }
+#endif
+    return js_promise_resolve(ctx, ctx->promise_ctor, 1, &value, 0);
 }
 
 /* The entry with which the function waits, with nothing in it but the function. */
@@ -63233,8 +63527,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             if (js_promise_is_itself(ctx, value)) {
                 promise = value;
             } else {
-                promise = js_promise_resolve(ctx, ctx->promise_ctor,
-                                             1, vc(&value), 0);
+                promise = js_await_resolve(ctx, s->resolving_funcs[0], value);
                 JS_FreeValue(ctx, value);
                 if (JS_IsException(promise)) {
                     /* a getter of the program threw: that is what the `await` does */
@@ -63247,6 +63540,18 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
                 JS_FreeValue(ctx, promise);
                 goto fail;
             }
+#if QJS_EMBED
+            if (unlikely(JS_CONTEXT_HOOKS(ctx))) {
+                JSValue v = js_hooked_promise(ctx, promise);
+
+                /* without memory the hooks are told of the function's promise */
+                if (JS_IsException(v)) {
+                    JS_FreeValue(ctx, JS_GetException(ctx));
+                    v = JS_UNDEFINED;
+                }
+                set_value(ctx, &s->await_promise, v);
+            }
+#endif
             /* the reaction needs no capability, whose promise nobody would see. The function can be gone when its promise is */
             promise_reaction_add(ctx, JS_VALUE_GET_OBJ(promise), e);
             JS_FreeValue(ctx, promise);
@@ -63365,6 +63670,9 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
     s->job = NULL;
     s->resolving_funcs[0] = JS_UNDEFINED;
     s->resolving_funcs[1] = JS_UNDEFINED;
+#if QJS_EMBED
+    s->await_promise = JS_UNDEFINED;
+#endif
 
     /* the result promise is settled from the body's return or throw; resolving_funcs[0] holds it and no function object stands for either */
     promise = js_promise_new1(ctx, JS_UNDEFINED, s->resolving_funcs, false);
@@ -64037,6 +64345,8 @@ typedef struct JSFunctionDef {
 #if JS_ENABLE_DEBUGGER
     int start_line, start_col; /* of the parameters: a debugger shows the function there */
     int end_line, end_col; /* of the '}' */
+    const uint8_t *own_text, *own_end; /* of a constructor, whose source is that of the class, and of what sets the fields; NULL: `source` */
+    bool no_text; /* a constructor that is not written */
 #endif
     int parent_scope_level; /* scope level in parent at point of definition */
     struct list_head child_list; /* list of JSFunctionDef.link */
@@ -64371,6 +64681,10 @@ typedef struct JSParseState {
     const uint8_t *last_ptr;
     const uint8_t *assign_start; /* of the assignment expression that is parsed: only there can a pattern be, not in an operand */
 #if QJS_EMBED
+    int first_column; /* what stands before the text in its first line */
+    const uint8_t *last_start;      /* of the token before the present one, which ends at last_ptr */
+    const uint8_t *lhs_start, *lhs_end; /* of what get_lvalue looks at, for its errors */
+    const uint8_t *mistake_end;     /* of what the next error is about, when js_mistake_at gave it */
     const uint8_t *await_end; /* behind the last `await` that was taken for a variable, as last_ptr gives it */
     int await_line, await_col;      /* and its place */
 #endif
@@ -64413,6 +64727,10 @@ typedef struct JSParseState {
     size_t fn_total; /* the lengths of the functions together: of one inside another both */
     struct JSTDZState *tdz; /* or NULL: js_tdz_prove is for the whole tree, after the parse */
     struct JSSkim *skim; /* or NULL: every function is parsed at once */
+    const uint8_t *directives_end; /* the debugger does not stop at the directives before it */
+#if QJS_EMBED
+    struct JSNameInfer *infer; /* or NULL: nobody asks for the names of functions without one */
+#endif
 } JSParseState;
 
 static int js_tdz_prove_tree(struct JSTDZState *st, JSFunctionDef *fd);
@@ -64860,6 +65178,13 @@ static void __attribute((unused)) dump_token(JSParseState *s,
 static int js_parse_unexpected(JSParseState *s);
 #endif
 
+#if QJS_EMBED
+static int js_token_column(JSParseState *s)
+{
+    return max_int(1, s->token.ptr - s->token.line_start + 1) + (s->token.line_start == s->buf_start ? s->first_column : 0);
+}
+#endif
+
 int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT const char *fmt, ...)
 {
     JSContext *ctx = s->ctx;
@@ -64889,6 +65214,15 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
         err_col_num = (int)(s->token.ptr - s->token.line_start) + 1;
 #if QJS_EMBED
     err_col_num = s->token.col_num; /* the first line can start in the middle of another */
+    ctx->rt->embed.mistake_len = -1;
+    if (s->token.val == TOK_ERROR && s->mistake_end == NULL && s->token.ptr != NULL)
+        err_col_num = js_token_column(s);       /* next_token had not come to it */
+    if (s->mistake_end != NULL)
+        ctx->rt->embed.mistake_len = (int)min_int64(s->mistake_end - s->token.ptr, INT_MAX);
+    else if (s->token.val == TOK_EOF)
+        ctx->rt->embed.mistake_len = 0;
+    else if (s->token.val != TOK_ERROR && s->token.ptr && s->buf_ptr > s->token.ptr)
+        ctx->rt->embed.mistake_len = (int)min_int64(s->buf_ptr - s->token.ptr, INT_MAX);
 #endif
     build_backtrace(ctx, ctx->rt->current_exception, JS_UNDEFINED, s->filename,
                     s->token.line_num, err_col_num, backtrace_flags);
@@ -64898,6 +65232,59 @@ int JS_PRINTF_FORMAT_ATTR(2, 3) js_parse_error(JSParseState *s, JS_PRINTF_FORMAT
 #ifndef QJS_DISABLE_PARSER
 
 static __exception int next_token(JSParseState *s);
+static void skip_shebang(const uint8_t **pp, const uint8_t *buf_end);
+
+#if QJS_EMBED
+static bool js_line_ends_at(const uint8_t *start, const uint8_t *p)
+{
+    return *p == '\n' || (*p == '\r' && p[1] != '\n') || ((*p & 0xfe) == 0xa8 && p - start >= 2 && p[-1] == 0x80 && p[-2] == 0xe2);
+}
+
+/* The next error, after which nothing is parsed any more, is about the text [from, to) and not about the present token. */
+static void js_mistake_at(JSParseState *s, const uint8_t *from, const uint8_t *to)
+{
+    const uint8_t *p, *start = s->buf_start;
+
+    if (!from || !to || !s->token.ptr || from < start || to < from || to > s->buf_end)
+        return;
+    for (p = from; p < s->token.ptr; p++)
+        s->token.line_num -= js_line_ends_at(start, p);
+    for (p = s->token.ptr; p < from; p++)
+        s->token.line_num += js_line_ends_at(start, p);
+    for (p = from; p > start && !js_line_ends_at(start, p - 1); p--)
+        ;
+    s->token.ptr = from;
+    s->token.line_start = p;
+    s->token.col_num = js_token_column(s);
+    s->mistake_end = to;
+}
+
+/* It is about the token before the present one. */
+static void js_mistake_before(JSParseState *s)
+{
+    js_mistake_at(s, s->last_start, s->last_ptr);
+}
+
+/* The pending SyntaxError was made with the frames that run now. Another takes its place that has none yet: it gets the place in the text. */
+static void js_forget_error_place(JSContext *ctx)
+{
+    JSValue old, error, message;
+
+    if (js_memory_failed(ctx) || !JS_IsError(ctx->rt->current_exception))
+        return;
+    old = JS_GetException(ctx);
+    message = JS_GetProperty(ctx, old, JS_ATOM_message);
+    error = JS_IsString(message) ? JS_MakeError2(ctx, JS_SYNTAX_ERROR, false, "") : JS_EXCEPTION;
+    if (JS_IsException(error)) {
+        JS_FreeValue(ctx, message);
+        JS_Throw(ctx, old);
+        return;
+    }
+    JS_FreeValue(ctx, old);
+    JS_DefinePropertyValue(ctx, error, JS_ATOM_message, message, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
+    JS_Throw(ctx, error);
+}
+#endif
 
 /* The token that is there cannot be there. */
 static int js_parse_unexpected(JSParseState *s)
@@ -64912,8 +65299,11 @@ static int js_parse_unexpected(JSParseState *s)
         return js_parse_error(s, "await can not be used when evaluating code while paused in the debugger");
     }
 #endif
-    if (s->await_end != NULL && s->await_end == s->last_ptr)
+    if (s->await_end != NULL && s->await_end == s->last_ptr) {
+        js_mistake_before(s);
+        s->await_end = NULL;
         return js_parse_error(s, "await is only valid in async functions and the top level bodies of modules");
+    }
     if (s->token.val == TOK_ENUM || (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved && s->token.u.ident.atom == JS_ATOM_enum))
         return js_parse_error(s, "Unexpected reserved word");
     if (s->token.val == TOK_IDENT && s->token.u.ident.is_reserved)
@@ -64927,6 +65317,17 @@ static int js_parse_unexpected(JSParseState *s)
         return js_parse_error(s, "Unexpected identifier 'yield'");
     if (s->token.val == TOK_PRIVATE_NAME)
         return js_parse_error(s, "Unexpected identifier '%s'", JS_AtomGetStr(s->ctx, buf, sizeof(buf), s->token.u.ident.atom));
+    if (s->token.val == '\\' && s->buf_end - s->token.ptr >= 2 && s->token.ptr[1] == 'u' && (s->buf_end - s->token.ptr == 2 || s->token.ptr[2] != '{')) {
+        const uint8_t *q = s->token.ptr + 2;
+
+        while (q < s->buf_end && q < s->token.ptr + 6 && from_hex(*q) >= 0)
+            q++;
+        /* one that is well formed stands for a character that no name has */
+        if (q < s->token.ptr + 6) {
+            js_mistake_at(s, s->token.ptr, s->buf_end - s->token.ptr < 6 ? s->buf_end : s->token.ptr + 6);
+            return js_parse_error(s, "Invalid Unicode escape sequence");
+        }
+    }
     if (s->token.val == '\\' || s->token.val == '@')
         return js_parse_error(s, "Invalid or unexpected token");
 #endif
@@ -65056,6 +65457,11 @@ static __exception int js_parse_template_part(JSParseState *s,
     return 0;
 
  unexpected_eof:
+#if QJS_EMBED
+    js_mistake_at(s, s->buf_end, s->buf_end);
+    js_parse_error(s, "Unexpected end of input");
+    goto fail;
+#endif
     js_parse_error(s, "unexpected end of string");
  fail:
     string_buffer_free(b);
@@ -65194,6 +65600,20 @@ static __exception int js_parse_string(JSParseState *s, int sep,
                 } else {
                     ret = lre_parse_escape(&p, true);
                     if (ret == -1) {
+#if QJS_EMBED
+                        if (do_throw && token == &s->token) {
+                            const uint8_t *q = p + 1;   /* as V8: a wrong digit between braces, otherwise the whole escape */
+
+                            if (c == 'u' && *q == '{') {
+                                do
+                                    q++;
+                                while (js_to_digit(*q) < 16);
+                                js_mistake_at(s, q, s->buf_end - q > 1 ? q + 1 : s->buf_end);
+                            } else {
+                                js_mistake_at(s, p - 1, s->buf_end - p > (c == 'u' ? 5 : 3) ? p + (c == 'u' ? 5 : 3) : s->buf_end);
+                            }
+                        }
+#endif
                         if (do_throw) {
                             js_parse_error(s, "Invalid %s escape sequence",
                                            c == 'u' ? "Unicode" : "hexadecimal");
@@ -65231,6 +65651,10 @@ static __exception int js_parse_string(JSParseState *s, int sep,
         js_parse_error(s, "invalid UTF-8 sequence");
     goto fail;
  invalid_char:
+#if QJS_EMBED
+    if (do_throw && token == &s->token)
+        js_mistake_at(s, s->token.ptr, p);
+#endif
     if (do_throw)
         js_parse_error(s, "unexpected end of string");
  fail:
@@ -65555,6 +65979,37 @@ static void js_free_names(JSRuntime *rt)
     }
 }
 
+#if QJS_EMBED
+/* What V8 has read of a number when it sees that it is none. */
+static const uint8_t *js_wrong_number_end(const uint8_t *p)
+{
+    int c = p[1] | 0x20, base = 10;
+
+    if (p[0] == '0' && (c == 'x' || c == 'o' || c == 'b')) {
+        base = c == 'x' ? 16 : c == 'o' ? 8 : 2;
+        p += 2;
+    }
+    while (js_to_digit(*p) < base || *p == '_')
+        p++;
+    if (base == 10 && *p == '.')
+        for (p++; is_digit(*p) || *p == '_'; p++)
+            ;
+    if (base == 10 && (*p | 0x20) == 'e') {
+        p++;
+        if (*p == '+' || *p == '-')
+            p++;
+        while (is_digit(*p) || *p == '_')
+            p++;
+    } else if (*p == 'n') {
+        p++;
+    }
+    return p;
+}
+#endif
+
+#if QJS_EMBED
+static void js_note_magic(JSContext *ctx, const char *p, const char *end);
+#endif
 static __exception int next_token(JSParseState *s)
 {
     const uint8_t *p, *p_next;
@@ -65569,6 +66024,10 @@ static __exception int next_token(JSParseState *s)
 
     free_token(s, &s->token);
 
+#if QJS_EMBED
+    s->last_start = s->token.ptr;
+    s->token.val = TOK_ERROR;   /* until it is known */
+#endif
 #if JS_ENABLE_DEBUGGER
     if (unlikely(s->keep_ends)) {
         s->last_end_line = s->line_num;
@@ -65634,6 +66093,9 @@ static __exception int next_token(JSParseState *s)
             for(;;) {
                 p = js_scan_comment(p, s->buf_end, '*');
                 if (*p == '\0' && p >= s->buf_end) {
+#if QJS_EMBED
+                    js_mistake_at(s, s->token.ptr, p);
+#endif
                     js_parse_error(s, "unexpected end of comment");
                     goto fail;
                 }
@@ -65665,6 +66127,10 @@ static __exception int next_token(JSParseState *s)
             goto redo;
         } else if (p[1] == '/') {
             /* line comment */
+#if QJS_EMBED
+            if (unlikely(s->ctx->rt->embed.magic) && (p[2] == '#' || p[2] == '@'))
+                js_note_magic(s->ctx, (const char *)p, (const char *)s->buf_end);
+#endif
             p += 2;
         skip_line_comment:
             for(;;) {
@@ -65762,6 +66228,13 @@ static __exception int next_token(JSParseState *s)
         update_token_ident(s);
         break;
     case '#':
+#if QJS_EMBED
+        if (p[1] == '!' && s->ctx->rt->embed.hashbang != 0 && p - s->buf_start == s->ctx->rt->embed.hashbang) {
+            /* the body of a function that the host compiles is a whole file */
+            skip_shebang(&p, s->buf_end);
+            goto redo;
+        }
+#endif
         /* private name */
         {
             p++;
@@ -65812,6 +66285,15 @@ static __exception int next_token(JSParseState *s)
                     js_parse_error(s, "Decimals with leading zeros are not allowed in strict mode.");
                     goto fail;
                 }
+            }
+#endif
+#if QJS_EMBED
+            {
+                const uint8_t *q = p;
+
+                while (is_digit(*q))
+                    q++;
+                js_mistake_at(s, p, q);
             }
 #endif
             js_parse_error(s, "Octal literals are not allowed in strict mode");
@@ -65875,6 +66357,7 @@ static __exception int next_token(JSParseState *s)
                     js_parse_error(s, "%s", what);
                     goto fail;
                 }
+                js_mistake_at(s, s->token.ptr, js_wrong_number_end(s->token.ptr));
 #endif
                 js_parse_error(s, "invalid number literal");
                 goto fail;
@@ -66096,7 +66579,7 @@ static __exception int next_token(JSParseState *s)
         break;
     }
 #if QJS_EMBED
-    s->token.col_num = max_int(1, s->token.ptr - s->token.line_start + 1); /* a mark is not made for punctuators */
+    s->token.col_num = js_token_column(s); /* a mark is not made for punctuators */
 #else
     s->token.col_num = max_int(1, s->mark - s->eol);
 #if JS_ENABLE_DEBUGGER
@@ -67158,6 +67641,45 @@ static inline void emit_at(JSParseState *s, int line, int col)
 }
 #define JS_EMIT_AT(s, line, col) emit_at(s, line, col)
 
+#if QJS_EMBED
+/* The next instruction has a place of its own, the present token, which js_move_place can change. -1: there is none */
+static int js_emit_own_place(JSParseState *s)
+{
+    JSFunctionDef *fd = s->cur_func;
+    int at;
+
+    fd->source_loc_pos = -1;
+    emit_source_loc_at(s, s->token.line_num, s->token.col_num);
+    at = fd->source_loc_pos;
+    fd->source_loc_pos = -1;
+    return at;
+}
+
+static void js_move_place(JSParseState *s, int at, int line_num, int col_num)
+{
+    if (at >= 0 && at + 9 <= (int)s->cur_func->byte_code.size) {
+        put_u32(s->cur_func->byte_code.buf + at + 1, line_num);
+        put_u32(s->cur_func->byte_code.buf + at + 5, col_num);
+    }
+}
+
+/* An expression to iterate, whose code begins at `from`, may have left no place: a literal. The next instruction is then at its start. */
+static void js_emit_iterated_place(JSParseState *s, size_t from, int line_num, int col_num)
+{
+    const DynBuf *bc = &s->cur_func->byte_code;
+
+    if (dbuf_error(bc))
+        return;
+    for (; from < bc->size; from += opcode_info[bc->buf[from]].size) {
+        if (bc->buf[from] == OP_source_loc)
+            return;
+    }
+    emit_source_loc_at(s, line_num, col_num);
+}
+#define JS_ITERATED(s) const int it_line = (s)->token.line_num, it_col = (s)->token.col_num; const size_t it_from = (s)->cur_func->byte_code.size
+#define JS_EMIT_ITERATED(s) js_emit_iterated_place(s, it_from, it_line, it_col)
+#endif
+
 /* A statement starts here, or an expression that takes the place of one: a condition of a loop, the body of an arrow function. */
 static void js_first_load_from(JSParseState *s, int line, int col)
 {
@@ -67214,36 +67736,6 @@ static void js_first_load_at_expr(JSParseState *s)
 #define JS_STATEMENT_HERE(s) js_first_load_from(s, (s)->token.line_num, (s)->token.col_num)
 #define JS_STATEMENT_AT_EXPR(s) js_first_load_at_expr(s)
 #define JS_NO_FIRST_LOAD(s) ((void)((s)->cur_func->first_at = -1)) /* V8 does something before the operands */
-
-#if QJS_EMBED
-/* The next instruction has a place of its own, the present token, which js_move_place can change. -1: there is none */
-static int js_emit_own_place(JSParseState *s)
-{
-    JSFunctionDef *fd = s->cur_func;
-    int at;
-
-    fd->source_loc_pos = -1;
-    emit_source_loc_at(s, s->token.line_num, s->token.col_num);
-    at = fd->source_loc_pos;
-    fd->source_loc_pos = -1;
-    return at;
-}
-
-static void js_move_place(JSParseState *s, int at, int line_num, int col_num)
-{
-    if (at >= 0 && at + 9 <= (int)s->cur_func->byte_code.size) {
-        put_u32(s->cur_func->byte_code.buf + at + 1, line_num);
-        put_u32(s->cur_func->byte_code.buf + at + 5, col_num);
-    }
-}
-
-/* An expression to iterate, whose code begins at `from`, may have left no place: a literal. The next instruction is then at its start. */
-static void js_emit_iterated_place(JSParseState *s, int from, int line_num, int col_num)
-{
-    if (s->cur_func->source_loc_pos < from)
-        emit_source_loc_at(s, line_num, col_num);
-}
-#endif
 #else
 #define JS_EMIT_AT(s, line, col) ((void)0)
 #define js_emit_load_at(s, line, col) emit_source_loc_at(s, line, col)
@@ -67251,6 +67743,10 @@ static void js_emit_iterated_place(JSParseState *s, int from, int line_num, int 
 #define JS_STATEMENT_HERE(s) ((void)0)
 #define JS_STATEMENT_AT_EXPR(s) ((void)0)
 #define JS_NO_FIRST_LOAD(s) ((void)0)
+#endif
+#if !QJS_EMBED
+#define JS_ITERATED(s) ((void)0)
+#define JS_EMIT_ITERATED(s) ((void)0)
 #endif
 
 /* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
@@ -67486,6 +67982,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define COVER_LAST(s, slot) ((void)(slot))
 #define COVER_LAST_OF(s) (-1)
 #define cover_rest(s, order) ((void)(order), -1)
+#define cover_new(s, at, order) ((void)(at), -1)
 #define cover_after(s, order) ((void)(order), -1)
 #endif
 
@@ -67584,6 +68081,74 @@ static int emit_goto(JSParseState *s, int opcode, int label)
     }
     return -1;
 }
+
+#if QJS_EMBED
+/* V8's natives, `%Name(...)`: hints to its compilers do nothing here. */
+enum { JS_V8_HINT, JS_V8_NEVER, JS_V8_IS_SMI, JS_V8_SAME_MAP, JS_V8_DEBUG_PRINT, JS_V8_COLLECT, JS_V8_UNDETECTABLE };
+
+static bool js_natives_syntax;
+
+void JS_SetNativesSyntax(bool on)
+{
+    __atomic_store_n(&js_natives_syntax, on, __ATOMIC_RELAXED);
+}
+
+static JSValue js_native_call(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
+{
+    JSValue v;
+
+    switch (magic) {
+    case JS_V8_NEVER:
+#if QJS_JIT
+        js_jit_never(ctx->rt, argv[0]);
+#endif
+        break;
+    case JS_V8_IS_SMI:
+        return js_bool(JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT);
+    case JS_V8_SAME_MAP:
+        return js_bool(JS_IsObject(argv[0]) && JS_IsObject(argv[1]) && JS_VALUE_GET_OBJ(argv[0])->shape == JS_VALUE_GET_OBJ(argv[1])->shape);
+    case JS_V8_DEBUG_PRINT:
+        printf("DebugPrint: %p\n", JS_IsObject(argv[0]) ? JS_VALUE_GET_PTR(argv[0]) : NULL);
+        return js_dup(argv[0]);
+    case JS_V8_COLLECT:
+        JS_RunGC(ctx->rt);
+        break;
+    case JS_V8_UNDETECTABLE:
+        v = JS_NewObject(ctx);
+        JS_SetIsHTMLDDA(ctx, v);
+        return v;
+    }
+    return JS_UNDEFINED;
+}
+
+static JSValue js_new_native(JSContext *ctx, const char *name)
+{
+    static const struct {
+        const char *name;
+        uint8_t length, magic;
+    } natives[] = {
+        { "PrepareFunctionForOptimization", 1, JS_V8_HINT },
+        { "OptimizeFunctionOnNextCall", 1, JS_V8_HINT },
+        { "OptimizeMaglevOnNextCall", 1, JS_V8_HINT },
+        { "OptimizeOsr", 0, JS_V8_HINT },
+        { "CompileBaseline", 1, JS_V8_HINT },
+        { "NeverOptimizeFunction", 1, JS_V8_NEVER },
+        { "DeoptimizeFunction", 1, JS_V8_HINT },
+        { "ClearFunctionFeedback", 1, JS_V8_HINT },
+        { "IsSmi", 1, JS_V8_IS_SMI },
+        { "HaveSameMap", 2, JS_V8_SAME_MAP },
+        { "DebugPrint", 1, JS_V8_DEBUG_PRINT },
+        { "CollectGarbage", 1, JS_V8_COLLECT },
+        { "GetUndetectable", 0, JS_V8_UNDETECTABLE },
+    };
+
+    for (size_t i = 0; i < countof(natives); i++) {
+        if (!strcmp(name, natives[i].name))
+            return JS_NewCFunctionMagic(ctx, js_native_call, name, natives[i].length, JS_CFUNC_generic_magic, natives[i].magic);
+    }
+    return JS_UNDEFINED;
+}
+#endif
 
 /* return the constant pool index. 'val' is not duplicated. */
 /* Takes the value over, also when it fails. */
@@ -70205,6 +70770,10 @@ static bool js_ends_with_key(JSFunctionDef *fd)
     return op == OP_push_i32 || op == OP_push_atom_value;
 }
 
+#if QJS_EMBED
+#include "quickjs-embed-names.inc"
+#endif
+
 static __exception int js_parse_object_literal(JSParseState *s)
 {
     JSAtom name = JS_ATOM_NULL;
@@ -70222,6 +70791,11 @@ static __exception int js_parse_object_literal(JSParseState *s)
         goto fail;
     has_proto = false;
     while (s->token.val != '}') {
+#if QJS_EMBED
+        JSNameMark m;
+
+        js_infer_enter(s, &m);
+#endif
         /* specific case for getter/setter */
         start_ptr = s->token.ptr;
         start_line = s->token.line_num;
@@ -70244,6 +70818,11 @@ static __exception int js_parse_object_literal(JSParseState *s)
         prop_type = js_parse_property_name(s, &name, true, true, false);
         if (prop_type < 0)
             goto fail;
+#if QJS_EMBED
+        js_infer_push(s, name, false);
+        if (prop_type == PROP_TYPE_VAR)
+            js_infer_push(s, name, true);
+#endif
 
         if (prop_type == PROP_TYPE_VAR) {
             /* shortcut for x: x */
@@ -70279,6 +70858,10 @@ static __exception int js_parse_object_literal(JSParseState *s)
                 else if (prop_type == PROP_TYPE_ASYNC_STAR)
                     func_kind = JS_FUNC_ASYNC_GENERATOR;
             }
+#if QJS_EMBED
+            if (unlikely(s->infer))
+                s->infer->computed = name == JS_ATOM_NULL;
+#endif
             if (js_parse_function_decl(s, func_type, func_kind, JS_ATOM_NULL,
                                        start_ptr, start_line, start_col))
                 goto fail;
@@ -70345,6 +70928,10 @@ static __exception int js_parse_object_literal(JSParseState *s)
         JS_FreeAtom(s->ctx, name);
     next:
         name = JS_ATOM_NULL;
+#if QJS_EMBED
+        js_infer_now(s);
+        js_infer_leave(s, &m);
+#endif
         if (s->token.val != ',')
             break;
         if (next_token(s))
@@ -70437,11 +71024,12 @@ typedef struct {
     int brand_push_pos;
     bool is_static;
     int end_line, end_col; /* of the last value, or 0 */
+    const uint8_t *end_ptr;
 } ClassFieldsDef;
 
 static __exception int emit_class_init_start(JSParseState *s,
                                              ClassFieldsDef *cf,
-                                             int line_num, int col_num)
+                                             int line_num, int col_num, const uint8_t *at)
 {
     int label_add_brand;
 
@@ -70457,7 +71045,10 @@ static __exception int emit_class_init_start(JSParseState *s,
         cf->fields_init_fd->start_line = line_num;
         cf->fields_init_fd->start_col = col_num;
     }
+    cf->fields_init_fd->own_text = at;
+    cf->fields_init_fd->no_text = true; /* until there is a value */
 #endif
+    COVER_FUNCTION(s);
 
     if (!cf->is_static) {
         /* add the brand to the newly created instance */
@@ -70493,6 +71084,10 @@ static void emit_class_init_end(JSParseState *s, ClassFieldsDef *cf)
         emit_stop(s, JS_DEBUG_TRACE_RETURN, cf->end_line, cf->end_col);
     s->cur_func->end_line = cf->end_line;
     s->cur_func->end_col = cf->end_col - 1; /* the last character, as that of other functions is */
+    if (cf->end_ptr != NULL && s->cur_func->own_text != NULL) {
+        s->cur_func->own_end = cf->end_ptr;
+        s->cur_func->no_text = false;
+    }
 #endif
     emit_op(s, OP_return_undef);
     s->cur_func = s->cur_func->parent;
@@ -70525,7 +71120,7 @@ static __exception int js_parse_class_default_ctor(JSParseState *s,
     JSFunctionDef *fd = s->cur_func;
 
     fd = js_new_function_def(s->ctx, fd, false, false, s->filename,
-                             s->token.line_num, s->token.col_num);
+                             class_line, class_col);
     if (!fd)
         return -1;
 
@@ -70603,6 +71198,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     const uint8_t *class_start_ptr = s->token.ptr;
     const int class_line = s->token.line_num, class_col = s->token.col_num;
     int elem_line, elem_col;    /* the place of the element that is parsed */
+    const uint8_t *elem_ptr, *static_ptr; /* where it begins without and with `static` */
     const uint8_t *start_ptr;
     ClassFieldsDef class_fields[2];
 
@@ -70701,6 +71297,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             continue;
         }
         is_static = false;
+        static_ptr = s->token.ptr;
         if (s->token.val == TOK_STATIC) {
             int next = peek_token(s, true);
             if (!(next == ';' || next == '}' || next == '(' || next == '='))
@@ -70714,7 +71311,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 ClassFieldsDef *cf = &class_fields[is_static];
                 int init_line = s->token.line_num, init_col = s->token.col_num;
                 if (!cf->fields_init_fd)
-                    if (emit_class_init_start(s, cf, init_line, init_col))
+                    if (emit_class_init_start(s, cf, init_line, init_col, static_ptr))
                         goto fail;
                 s->cur_func = cf->fields_init_fd;
                 // stack is now: <empty>
@@ -70730,6 +71327,8 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 #if JS_ENABLE_DEBUGGER
                 if (QJS_EMBED || s->ctx->debug_trace != NULL)
                     init->func_name = JS_DupAtom(s->ctx, cf->fields_init_fd->func_name); /* they are one function to V8 */
+                init->no_text = true;
+                cf->end_ptr = s->last_ptr;
 #endif
                 // stack is now: fclosure
                 push_scope(s);
@@ -70766,6 +71365,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         if (is_static)
             emit_op(s, OP_swap);
         start_ptr = s->token.ptr;
+        elem_ptr = s->token.ptr;
         elem_line = s->token.line_num;
         elem_col = s->token.col_num;
         if (prop_type < 0) {
@@ -70775,6 +71375,12 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         }
         is_private = prop_type & PROP_TYPE_PRIVATE;
         prop_type &= ~PROP_TYPE_PRIVATE;
+#if QJS_EMBED
+        JSNameMark m;
+
+        js_infer_enter(s, &m);
+        js_infer_push(s, name, false);
+#endif
 
         if ((name == JS_ATOM_constructor && !is_static &&
              prop_type != PROP_TYPE_IDENT) ||
@@ -70818,6 +71424,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
                 class_fields[is_static].need_brand = true;
             }
 
+#if QJS_EMBED
+            if (unlikely(s->infer))
+                s->infer->computed = name == JS_ATOM_NULL;
+#endif
             if (js_parse_function_decl2(s, JS_PARSE_FUNC_GETTER + is_set,
                                         JS_FUNC_NORMAL, JS_ATOM_NULL,
                                         start_ptr,
@@ -70894,7 +71504,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
 
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf, elem_line, elem_col))
+                if (emit_class_init_start(s, cf, elem_line, elem_col, is_static ? static_ptr : elem_ptr))
                     goto fail;
             }
             if (name == JS_ATOM_NULL ) {
@@ -70952,6 +71562,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             }
 #if JS_ENABLE_DEBUGGER
             cf->end_line = s->last_end_line;
+            cf->end_ptr = s->last_ptr;
             cf->end_col = s->last_end_col;
 #endif
             if (is_private) {
@@ -70994,6 +71605,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
             if (is_private) {
                 class_fields[is_static].need_brand = true;
             }
+#if QJS_EMBED
+            if (unlikely(s->infer))
+                s->infer->hint = class_name, s->infer->computed = name == JS_ATOM_NULL;
+#endif
             if (js_parse_function_decl2(s, func_type, func_kind, JS_ATOM_NULL,
                                         start_ptr,
 #if QJS_EMBED
@@ -71040,6 +71655,10 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
         }
         if (is_static)
             emit_op(s, OP_swap);
+#if QJS_EMBED
+        js_infer_now(s);
+        js_infer_leave(s, &m);
+#endif
         JS_FreeAtom(ctx, name);
         name = JS_ATOM_NULL;
     }
@@ -71063,6 +71682,11 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     if (ctor_fd->skim)
         ctor_fd->skim->base = (const uint8_t *)ctor_fd->source - class_start_ptr;
 #endif
+#if JS_ENABLE_DEBUGGER
+    ctor_fd->own_text = (const uint8_t *)ctor_fd->source;
+    ctor_fd->own_end = ctor_fd->own_text + ctor_fd->source_len;
+    ctor_fd->no_text = ctor_fd->source == NULL;
+#endif
     js_parse_set_source(s, ctor_fd, class_start_ptr, s->buf_ptr);
 
     /* consume the '}' */
@@ -71082,7 +71706,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* define the brand field in 'this' of the initializer */
             if (!cf->fields_init_fd) {
-                if (emit_class_init_start(s, cf, s->token.line_num, s->token.col_num))
+                if (emit_class_init_start(s, cf, s->token.line_num, s->token.col_num, NULL))
                     goto fail;
             }
             if (js_check_code(ctx, &cf->fields_init_fd->byte_code))
@@ -71445,15 +72069,8 @@ more:
         if (s->token.val == TOK_ELLIPSIS) {
             if (next_token(s))
                 return -1;
-#if QJS_EMBED
-            const int at = s->cur_func->byte_code.size, at_line = s->token.line_num, at_col = s->token.col_num;
-
-#endif
             if (js_parse_assign_expr(s))
                 return -1;
-#if QJS_EMBED
-            js_emit_iterated_place(s, at, at_line, at_col);
-#endif
             JS_EMIT_AT_EXPR(s);
             emit_op(s, OP_append);
         } else {
@@ -71579,6 +72196,10 @@ static __exception int get_lvalue(JSParseState *s, int *popcode, int *pscope,
         /* the last opcode may be missing */
         if (js_check_code(s->ctx, &fd->byte_code))
             return -1;
+#if QJS_EMBED
+        if (tok != '[' && tok != '{')
+            js_mistake_at(s, s->lhs_start, s->lhs_end);
+#endif
         if (tok == TOK_FOR) {
             return js_parse_error(s, "invalid for in/of left hand-side");
         } else if (tok == TOK_INC || tok == TOK_DEC) {
@@ -71838,6 +72459,10 @@ static __exception int js_define_var(JSParseState *s, JSAtom name, int tok)
     }
     if ((name == JS_ATOM_arguments || name == JS_ATOM_eval)
     &&  fd->is_strict_mode) {
+#if QJS_EMBED
+        if (s->last_start && s->last_ptr - s->last_start == (name == JS_ATOM_eval ? 4 : 9) && *s->last_start == (name == JS_ATOM_eval ? 'e' : 'a'))
+            js_mistake_before(s);       /* the name has been read */
+#endif
         return js_parse_error(s, "invalid variable name in strict mode");
     }
     if (tok == TOK_LET || tok == TOK_CONST) {
@@ -72000,6 +72625,9 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
 #if QJS_EMBED
     int place = -1; /* of the instruction that refuses the value */
     const bool is_array = s->token.val == '[';
+    JSNameMark names;
+
+    js_infer_enter(s, &names);
 #endif
 
     label_lvalue = -1;
@@ -72514,9 +73142,16 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
 #if QJS_EMBED
         if (is_array && hasval != 1)
             js_move_place(s, place, s->token.line_num, s->token.col_num);
+        const uint8_t *value_start = s->token.ptr;
+
+        js_infer_leave(s, &names); /* those of the pattern go */
+        js_infer_enter(s, &names);
 #endif
         if (js_parse_assign_expr(s))
             return -1;
+#if QJS_EMBED
+        js_infer_assigned(s, value_start);
+#endif
         emit_goto(s, OP_goto, label_assign);
         emit_label(s, label_done);
         has_initializer = true;
@@ -72536,6 +73171,9 @@ static int js_parse_destructuring_element(JSParseState *s, int tok,
         s->cur_func->label_slots[label_parse].ref_count--;
         has_initializer = false;
     }
+#if QJS_EMBED
+    js_infer_leave(s, &names);
+#endif
     return has_initializer;
 
  prop_error:
@@ -72614,6 +73252,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     /* of the expression, or of its last member; a call of what has no name is at its bracket */
     int at_line = s->token.line_num, at_col = s->token.col_num;
     bool at_name = s->token.val != '(' && s->token.val != TOK_FUNCTION && s->token.val != TOK_CLASS;
+#if QJS_EMBED
+    const uint8_t *expr_start = s->token.ptr;
+#endif
 #if JS_ENABLE_DEBUGGER
     s->expr_line = at_line;
     s->expr_col = at_col;
@@ -72690,6 +73331,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 backtrace_flags = 0;
                 if (s->cur_func && s->cur_func->backtrace_barrier)
                     backtrace_flags = JS_BACKTRACE_FLAG_SINGLE_LEVEL;
+#if QJS_EMBED
+                js_forget_error_place(s->ctx);
+#endif
                 build_backtrace(s->ctx, s->ctx->rt->current_exception, JS_UNDEFINED,
                                 s->filename,
                                 s->token.line_num,
@@ -72796,6 +73440,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     return -1;
                 }
 #if QJS_EMBED
+                js_infer_push(s, name, true);
                 if (name == JS_ATOM_await) {
                     s->await_end = s->last_ptr;
                     s->await_line = s->last_line_num;
@@ -72872,6 +73517,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         s->home_uses++;
         if (next_token(s))
             return -1;
+#if QJS_EMBED
+        if (s->token.val == '(' ? !s->cur_func->super_call_allowed : (s->token.val != '.' && s->token.val != '[') || !s->cur_func->super_allowed)
+            js_mistake_before(s);
+#endif
         if (s->token.val == '(') {
             if (!s->cur_func->super_call_allowed)
                 return js_parse_error(s, "super() is only valid in a derived class constructor");
@@ -72895,9 +73544,17 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         import_col_num = s->token.col_num;
         if (next_token(s))
             return -1;
+        bool source_phase = false;
+
         if (s->token.val == '.') {
             if (next_token(s))
                 return -1;
+            if (QJS_EMBED && token_is_pseudo_keyword(s, JS_ATOM_source)) {
+                source_phase = true;
+                if (next_token(s))
+                    return -1;
+                goto import_call;
+            }
             if (!token_is_pseudo_keyword(s, JS_ATOM_meta))
                 return js_parse_error(s, "meta expected");
 #if JS_ENABLE_DEBUGGER
@@ -72919,9 +73576,12 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             emit_u8(s, OP_SPECIAL_OBJECT_IMPORT_META);
         } else {
 #if QJS_EMBED
-            if (!s->is_module && (s->token.val == TOK_IDENT || s->token.val == TOK_STRING || s->token.val == '{' || s->token.val == '*'))
+            if (!s->is_module && (s->token.val == TOK_IDENT || s->token.val == TOK_STRING || s->token.val == '{' || s->token.val == '*')) {
+                js_mistake_before(s);
                 return js_parse_error(s, "Cannot use import statement outside a module");
+            }
 #endif
+        import_call:
             if (js_parse_expect(s, '('))
                 return -1;
             if (!accept_lparen)
@@ -72929,6 +73589,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             JS_NO_FIRST_LOAD(s);
             if (js_parse_assign_expr(s))
                 return -1;
+            if (source_phase) { /* js_dynamic_import finds the options in an object that no program can make */
+                emit_op(s, OP_special_object);
+                emit_u8(s, OP_SPECIAL_OBJECT_NULL_PROTO);
+            }
             if (s->token.val == ',') {
                 if (next_token(s))
                     return -1;
@@ -72948,10 +73612,40 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             }
             if (js_parse_expect(s, ')'))
                 return -1;
+            if (source_phase) {
+                emit_op(s, OP_define_field);
+                emit_atom(s, JS_ATOM_Private_brand);
+            }
             emit_source_loc_at(s, import_line_num, import_col_num);
             emit_op(s, OP_import);
         }
         break;
+#if QJS_EMBED
+    case '%':
+        if (__atomic_load_n(&js_natives_syntax, __ATOMIC_RELAXED)) {
+            char name[ATOM_GET_STR_BUF_SIZE];
+            JSValue native;
+
+            if (next_token(s))
+                return -1;
+            if (s->token.val != TOK_IDENT)
+                return js_parse_unexpected(s);
+            native = js_new_native(s->ctx, JS_AtomGetStr(s->ctx, name, sizeof(name), s->token.u.ident.atom));
+            if (JS_IsException(native))
+                return -1;
+            if (JS_IsUndefined(native))
+                return js_parse_unexpected(s);
+            if (emit_push_const(s, native, false)) {
+                JS_FreeValue(s->ctx, native);
+                return -1;
+            }
+            JS_FreeValue(s->ctx, native);
+            if (next_token(s))
+                return -1;
+            break;
+        }
+        return js_parse_unexpected(s);
+#endif
     default:
         return js_parse_error(s, "unexpected token in expression: '%.*s'",
                               (int)(s->buf_ptr - s->token.ptr), s->token.ptr);
@@ -73180,8 +73874,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     break;
                 /* accept a trailing comma before the ')' */
 #if QJS_EMBED
-                if (s->token.val != ',')
+                if (s->token.val != ',') {
+                    js_mistake_before(s);
                     return js_parse_error(s, "missing ) after argument list");
+                }
 #endif
                 if (js_parse_expect(s, ','))
                     return -1;
@@ -73197,15 +73893,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     if (s->token.val == TOK_ELLIPSIS) {
                         if (next_token(s))
                             return -1;
-#if QJS_EMBED
-                        const int at = s->cur_func->byte_code.size, at_line = s->token.line_num, at_col = s->token.col_num;
-
-#endif
+                        JS_ITERATED(s);
                         if (js_parse_assign_expr(s))
                             return -1;
-#if QJS_EMBED
-                        js_emit_iterated_place(s, at, at_line, at_col);
-#endif
+                        JS_EMIT_ITERATED(s);
                         /* XXX: could pass is_last indicator? */
                         emit_op(s, OP_append);
                     } else {
@@ -73219,8 +73910,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                         break;
                     /* accept a trailing comma before the ')' */
 #if QJS_EMBED
-                    if (s->token.val != ',')
+                    if (s->token.val != ',') {
+                        js_mistake_before(s);
                         return js_parse_error(s, "missing ) after argument list");
+                    }
 #endif
                     if (js_parse_expect(s, ','))
                         return -1;
@@ -73353,6 +74046,14 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (call_type == FUNC_CALL_TEMPLATE)
                     fd->template_call_pos = fd->last_opcode_pos;
             }
+#if QJS_EMBED
+            if (unlikely(s->infer)) {
+                if (call_type == FUNC_CALL_NORMAL || call_type == FUNC_CALL_SUPER_CTOR)
+                    js_infer_drop_last(s);
+                if (call_type != FUNC_CALL_TEMPLATE)
+                    s->infer->call_start = expr_start, s->infer->call_end = s->last_ptr;
+            }
+#endif
             /* as the operand of another 'new', arguments that follow are that one's */
             if (call_type == FUNC_CALL_NEW)
                 accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
@@ -73366,6 +74067,10 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             at_col = s->token.col_num;
             /* V8 has a call of a member that is named like a keyword, such as catch(), at the parenthesis */
             at_name = s->token.val < TOK_NULL || s->token.val > TOK_IMPORT;
+#if QJS_EMBED
+            if (unlikely(s->infer) && (s->token.val == TOK_PRIVATE_NAME || token_is_ident(s->token.val)))
+                js_infer_push(s, s->token.u.ident.atom, false);
+#endif
 #endif
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
@@ -73424,8 +74129,26 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 #endif
             if (next_token(s))
                 return -1;
-            if (js_parse_expr(s))
+#if QJS_EMBED
+            JSAtom key = JS_ATOM_NULL;
+
+            if (unlikely(s->infer) && s->token.val == TOK_STRING && peek_token(s, false) == ']')
+                key = JS_ValueToAtom(s->ctx, s->token.u.str.str);
+#endif
+            if (js_parse_expr(s)) {
+#if QJS_EMBED
+                JS_FreeAtom(s->ctx, key);
+#endif
                 return -1;
+            }
+#if QJS_EMBED
+            if (unlikely(s->infer)) {
+                if (key == JS_ATOM_NULL || __JS_AtomIsTaggedInt(key))
+                    key = JS_NewAtom(s->ctx, "<computed>");
+                js_infer_push(s, key, false);
+                JS_FreeAtom(s->ctx, key);
+            }
+#endif
             if (js_parse_expect(s, ']'))
                 return -1;
             if (prev_op == OP_get_super) {
@@ -73461,6 +74184,18 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     return 0;
 }
 
+/* Takes back a read of a property and its place: V8 reports a failing delete where the object was read. */
+static void truncate_read(JSFunctionDef *fd)
+{
+    int pos = fd->last_opcode_pos;
+
+#if QJS_EMBED
+    if (fd->source_loc_pos >= 0 && fd->source_loc_pos + 9 == pos)
+        pos = fd->source_loc_pos;
+#endif
+    truncate_code(fd, pos);
+}
+
 static __exception int js_parse_delete(JSParseState *s)
 {
     JSFunctionDef *fd = s->cur_func;
@@ -73486,7 +74221,7 @@ static __exception int js_parse_delete(JSParseState *s)
                 opt_chain_label = -1;
             }
             name = get_u32(fd->byte_code.buf + fd->last_opcode_pos + 1);
-            truncate_code(fd, fd->last_opcode_pos);
+            truncate_read(fd);
             val = JS_AtomToValue(s->ctx, name);
             ret = emit_push_const(s, val, 1);
             JS_FreeValue(s->ctx, val);
@@ -73506,7 +74241,7 @@ static __exception int js_parse_delete(JSParseState *s)
         }
         break;
     case OP_get_array_el:
-        truncate_code(fd, fd->last_opcode_pos);
+        truncate_read(fd);
         fd->last_opcode_pos = -1;
         emit_op(s, OP_delete);
         break;
@@ -73515,7 +74250,7 @@ static __exception int js_parse_delete(JSParseState *s)
             int opt_chain_label, next_label;
             opt_chain_label = get_u32(fd->byte_code.buf +
                                       fd->last_opcode_pos + 1 + 1);
-            truncate_code(fd, fd->last_opcode_pos);
+            truncate_read(fd);
             emit_op(s, OP_delete);
             next_label = emit_goto(s, OP_goto, -1);
             emit_label(s, opt_chain_label);
@@ -73561,6 +74296,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 /* allowed parse_flags: PF_POW_ALLOWED, PF_POW_FORBIDDEN */
 static __exception int js_parse_unary(JSParseState *s, int parse_flags)
 {
+#if QJS_EMBED
+    const uint8_t *lhs_start;
+#endif
     int op;
 #if JS_POSITIONS
     const int first_line = s->token.line_num, first_col = s->token.col_num;
@@ -73611,8 +74349,14 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             op = s->token.val;
             if (next_token(s))
                 return -1;
+#if QJS_EMBED
+            const uint8_t *lhs = s->token.ptr;
+#endif
             if (js_parse_unary(s, 0))
                 return -1;
+#if QJS_EMBED
+            s->lhs_start = lhs, s->lhs_end = s->last_ptr;
+#endif
             if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, '+'))
                 return -1;
             emit_op(s, OP_dec + op - TOK_DEC);
@@ -73670,12 +74414,18 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         parse_flags = 0;
         break;
     default:
+#if QJS_EMBED
+        lhs_start = s->token.ptr;
+#endif
         if (js_parse_postfix_expr(s, PF_POSTFIX_CALL))
             return -1;
         if (!s->got_lf &&
             (s->token.val == TOK_DEC || s->token.val == TOK_INC)) {
             int opcode, op, scope, label;
             JSAtom name;
+#if QJS_EMBED
+            s->lhs_start = lhs_start, s->lhs_end = s->last_ptr;
+#endif
             op = s->token.val;
             if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, true, op))
                 return -1;
@@ -73959,7 +74709,25 @@ static void drop_return_stop(JSParseState *s)
 #endif
 
 /* allowed parse_flags: PF_IN_ACCEPTED */
+#if QJS_EMBED
+static __exception int js_parse_assign_expr3(JSParseState *s, int parse_flags);
 static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
+{
+    JSNameMark m;
+    int ret;
+
+    if (likely(!s->infer))
+        return js_parse_assign_expr3(s, parse_flags);
+    js_infer_enter(s, &m);
+    ret = js_parse_assign_expr3(s, parse_flags);
+    js_infer_leave(s, &m);
+    return ret;
+}
+
+static __exception int js_parse_assign_expr3(JSParseState *s, int parse_flags)
+#else
+static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
+#endif
 {
     int opcode, op, scope;
     JSAtom name0 = JS_ATOM_NULL;
@@ -74180,8 +74948,14 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         name0 = s->token.u.ident.atom;
     }
     s->assign_start = s->token.ptr;
+#if QJS_EMBED
+    const uint8_t *lhs_start = s->token.ptr;
+#endif
     if (js_parse_cond_expr(s, parse_flags))
         return -1;
+#if QJS_EMBED
+    const uint8_t *lhs_end = s->last_ptr;
+#endif
 
     op = s->token.val;
 #if JS_POSITIONS
@@ -74194,14 +74968,29 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
         int label;
         if (next_token(s))
             return -1;
+#if QJS_EMBED
+        s->lhs_start = lhs_start, s->lhs_end = lhs_end;
+#endif
         if (get_lvalue(s, &opcode, &scope, &name, &label, NULL, (op != '='), op) < 0)
             return -1;
 
+#if QJS_EMBED
+        const uint8_t *value_start = s->token.ptr;
+
+        if (unlikely(s->infer) && op == '=' && opcode == OP_scope_get_var)
+            s->infer->hint_ptr = value_start, s->infer->hint = name;
+#endif
         JS_VALUE_FROM(s);
         if (js_parse_assign_expr2(s, parse_flags)) {
             JS_FreeAtom(s->ctx, name);
             return -1;
         }
+#if QJS_EMBED
+        if (op == '=')
+            js_infer_assigned(s, value_start);
+        else
+            js_infer_drop_last(s);
+#endif
 
         if (op == '=') {
             if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) && name == name0) {
@@ -74224,6 +75013,9 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
 
         if (next_token(s))
             return -1;
+#if QJS_EMBED
+        s->lhs_start = lhs_start, s->lhs_end = lhs_end;
+#endif
         if (get_lvalue(s, &opcode, &scope, &name, &label,
                        &depth_lvalue, true, op) < 0)
             return -1;
@@ -74235,10 +75027,22 @@ static __exception int js_parse_assign_expr2(JSParseState *s, int parse_flags)
                            -1);
         emit_op(s, OP_drop);
 
+#if QJS_EMBED
+        const uint8_t *value_start = s->token.ptr;
+
+        if (unlikely(s->infer) && op == '=' && opcode == OP_scope_get_var)
+            s->infer->hint_ptr = value_start, s->infer->hint = name;
+#endif
         if (js_parse_assign_expr2(s, parse_flags)) {
             JS_FreeAtom(s->ctx, name);
             return -1;
         }
+#if QJS_EMBED
+        if (op == '=')
+            js_infer_assigned(s, value_start);
+        else
+            js_infer_drop_last(s);
+#endif
 
         if ((opcode == OP_get_ref_value || opcode == OP_scope_get_var) && name == name0) {
             set_object_name(s, name);
@@ -74460,6 +75264,9 @@ static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
         top = top->prev;
     }
     if (name == JS_ATOM_NULL) {
+#if QJS_EMBED
+        js_mistake_before(s);
+#endif
         if (is_cont)
             return js_parse_error(s, "continue must be inside loop");
         else
@@ -74493,6 +75300,27 @@ static void emit_return(JSParseState *s, bool hasval)
     }
     emit_return_value(s, hasval);
 }
+
+#if QJS_EMBED && JS_ENABLE_DEBUGGER
+/* V8 has nothing around the text of a wrapped function: with a debugger it ends where the host's text does, which for the function is
+   the last character. `line` is that of the present token, which was put behind the text. */
+static bool js_wrapped_end(const JSParseState *s, bool last, int *line, int *col)
+{
+    const JSEmbedRT *e = &s->ctx->rt->embed;
+    const uint8_t *from = s->buf_start + e->wrapped_start, *at = s->buf_start + e->wrapped_end, *p;
+
+    if (likely(s->ctx->debug_trace == NULL) || e->wrapped_end <= e->wrapped_start || s->token.ptr < at)
+        return false;
+    if (last)
+        for (at--; at > from && (*at & 0xC0) == 0x80; at--)
+            ;
+    for (p = at; p < s->token.ptr; p++)
+        *line -= *p == '\n';
+    for (p = at, *col = 1; p > from && p[-1] != '\n'; p--)
+        *col += (p[-1] & 0xC0) != 0x80;
+    return true;
+}
+#endif
 
 static void emit_return_stop(JSParseState *s)
 {
@@ -74723,6 +75551,16 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
             if (s->token.val == '=') {
                 if (next_token(s))
                     goto var_error;
+                emit_source_loc(s);
+#if QJS_EMBED
+                const uint8_t *value_start = s->token.ptr;
+                JSNameMark m;
+
+                js_infer_enter(s, &m);
+                js_infer_push(s, name, true);
+                if (unlikely(s->infer))
+                    s->infer->hint_ptr = value_start, s->infer->hint = name;
+#endif
                 if (tok == TOK_VAR) {
                     /* Must make a reference for proper `with` semantics */
                     int opcode, scope, label;
@@ -74739,6 +75577,10 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                         JS_FreeAtom(ctx, name1);
                         goto var_error;
                     }
+#if QJS_EMBED
+                    js_infer_assigned(s, value_start);
+                    js_infer_leave(s, &m);
+#endif
                     set_object_name(s, name);
                     js_debug_name_since(s, value_from, name);
                     put_lvalue(s, opcode, scope, name1, label,
@@ -74776,6 +75618,10 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                     JS_VALUE_FROM(s);
                     if (js_parse_assign_expr2(s, parse_flags))
                         goto var_error;
+#if QJS_EMBED
+                    js_infer_assigned(s, value_start);
+                    js_infer_leave(s, &m);
+#endif
                     set_object_name(s, name);
                     js_debug_name_since(s, value_from, name);
 
@@ -74810,6 +75656,9 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                         goto var_error;
                     }
 #endif
+#if QJS_EMBED
+                    js_mistake_before(s);
+#endif
                     js_parse_error(s, "missing initializer for variable");
                     goto var_error;
                 }
@@ -74833,6 +75682,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
                 if (tok == TOK_USING) {
                     return js_parse_error(s, "binding patterns are not allowed in using declarations");
                 }
+                emit_source_loc_debug(s);
                 emit_op(s, OP_undefined);
 #if JS_ENABLE_DEBUGGER
                 s->pattern_stops = true;
@@ -74842,9 +75692,12 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
             } else {
 #if QJS_EMBED
                 if ((s->token.val == '[' || s->token.val == '{') && tok != TOK_USING) {
+                    const uint8_t *pattern = s->token.ptr;
+
                     emit_op(s, OP_undefined);
                     if (js_parse_destructuring_element(s, tok, false, 2, -1, true, export_flag) < 0)
                         return -1;
+                    js_mistake_at(s, pattern, s->last_ptr);
                     return js_parse_error(s, "Missing initializer in destructuring declaration");
                 }
 #endif
@@ -75033,6 +75886,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     JSFunctionDef *fd = s->cur_func;
     JSAtom var_name;
     bool has_initializer, is_for_of, has_destructuring, starts_with_let;
+#if QJS_EMBED
+    const uint8_t *lhs_start = NULL, *lhs_end = NULL;
+#endif
     int tok, tok1, opcode, scope, block_scope_level;
     int label_next, label_expr, label_cont, label_body, label_break;
     int label_step = -1, label_throw = -1, label_exhausted, label_end;
@@ -75182,8 +76038,14 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         } else {
             int lvalue_label;
             starts_with_let = token_is_pseudo_keyword(s, JS_ATOM_let);
+#if QJS_EMBED
+            const uint8_t *lhs = s->token.ptr;
+#endif
             if (js_parse_left_hand_side_expr(s))
                 return -1;
+#if QJS_EMBED
+            s->lhs_start = lhs, s->lhs_end = s->last_ptr;
+#endif
             JS_STOP_AT_EXPR(s, stop);
             if (get_lvalue(s, &opcode, &scope, &var_name, &lvalue_label,
                            NULL, false, TOK_FOR))
@@ -75201,6 +76063,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     if (s->token.val == '=') {
         /* XXX: potential scoping issue if inside `with` statement */
         has_initializer = true;
+#if QJS_EMBED
+        lhs_start = s->last_start;
+#endif
         /* parse and evaluate initializer prior to evaluating the
            object (only used with "for in" with a non lexical variable
            in non strict mode */
@@ -75208,6 +76073,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             JS_FreeAtom(ctx, var_name);
             return -1;
         }
+#if QJS_EMBED
+        lhs_end = s->last_ptr;
+#endif
         if (var_name != JS_ATOM_NULL) {
             emit_op(s, OP_scope_put_var);
             emit_atom(s, var_name);
@@ -75230,6 +76098,9 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         if (has_initializer &&
             (tok != TOK_VAR || fd->is_strict_mode || has_destructuring)) {
         initializer_error:
+#if QJS_EMBED
+            js_mistake_at(s, lhs_start, lhs_end);
+#endif
             return js_parse_error(s, JS_TEXT_V8("a declaration in the head of a for-%s loop can't have an initializer", "for-%s loop variable declaration may not have an initializer."),
                                   is_for_of ? "of" : "in");
         }
@@ -75239,15 +76110,11 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     if (next_token(s))
         return -1;
     JS_STOP_HERE(s);
-#if QJS_EMBED
-    const int iterated = s->cur_func->byte_code.size, iterated_line = s->token.line_num, iterated_col = s->token.col_num;
-#endif
+    JS_ITERATED(s);
     if (is_for_of) {
         if (js_parse_assign_expr(s))
             return -1;
-#if QJS_EMBED
-        js_emit_iterated_place(s, iterated, iterated_line, iterated_col);
-#endif
+        JS_EMIT_ITERATED(s);
     } else {
         if (js_parse_expr(s))
             return -1;
@@ -75618,11 +76485,11 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
             if (s->token.val == TOK_ELSE) {
                 label2 = emit_goto(s, OP_goto, -1);
+                part = cover_new(s, s->last_ptr, 0); /* it goes on where the first part ended */
                 if (next_token(s))
                     goto fail;
 
                 emit_label(s, label1);
-                part = COVER_NEW(s);
                 COVER_COUNT(s, part);
                 if (js_parse_statement_or_decl(s, mask))
                     goto fail;
@@ -76011,7 +76878,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 #if JS_POSITIONS
             const int at_line = s->token.line_num, at_col = s->token.col_num;
 #endif
-            emit_source_loc_debug(s);
+            emit_source_loc(s);
             if (next_token(s))
                 goto fail;
 
@@ -76455,6 +77322,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 #endif
             goto fail;
         }
+        emit_source_loc(s);
         if (js_parse_class(s, false, JS_PARSE_EXPORT_NONE))
             return -1;
         break;
@@ -76487,7 +77355,8 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     default:
     hasexpr:
         emit_source_loc(s);
-        emit_debug(s);
+        if (s->token.val != TOK_STRING || s->token.ptr >= s->directives_end)
+            emit_debug(s);
         JS_STATEMENT_HERE(s);
         if (js_parse_expr(s))
             goto fail;
@@ -76553,6 +77422,9 @@ static void js_mark_module_def(JSRuntime *rt, JSModuleDef *m,
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         JS_MarkValue(rt, rme->attributes, mark_func);
+#if QJS_EMBED
+        JS_MarkValue(rt, rme->source, mark_func);
+#endif
     }
 
     for(i = 0; i < m->export_entries_count; i++) {
@@ -76593,6 +77465,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
         JS_FreeValue(ctx, rme->attributes);
 #if QJS_EMBED
         JS_FreeValue(ctx, rme->specifier);
+        JS_FreeValue(ctx, rme->source);
         while (rme->attribute_count > 0)
             JS_FreeValue(ctx, rme->attribute_list[--rme->attribute_count]);
         js_free(ctx, rme->attribute_list);
@@ -76637,7 +77510,7 @@ static void js_free_module_def(JSContext *ctx, JSModuleDef *m)
 #ifndef QJS_DISABLE_PARSER
 
 static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
-                                JSAtom module_name, JSValueConst attributes)
+                                JSAtom module_name, JSValueConst attributes, bool source_phase)
 {
     JSReqModuleEntry *rme;
     int i, eq;
@@ -76646,7 +77519,11 @@ static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
        specifier and same import attributes) is already present */
     for(i = 0; i < m->req_module_entries_count; i++) {
         rme = &m->req_module_entries[i];
-        if (rme->module_name == module_name) {
+        if (rme->module_name == module_name
+#if QJS_EMBED
+            && rme->source_phase == source_phase
+#endif
+           ) {
             eq = js_module_attributes_equal(ctx, rme->attributes, attributes);
             if (eq < 0)
                 return -1;
@@ -76666,7 +77543,8 @@ static int add_req_module_entry(JSContext *ctx, JSModuleDef *m,
     rme->attributes = js_dup(attributes);
 #if QJS_EMBED
     rme->position = rme->line = rme->column = 0;
-    rme->specifier = JS_UNDEFINED;
+    rme->specifier = rme->source = JS_UNDEFINED;
+    rme->source_phase = source_phase;
     rme->attribute_list = NULL;
     rme->attribute_count = 0;
 #endif
@@ -77289,6 +78167,8 @@ static JSVarRef *js_get_local_export_var_ref1(JSContext *ctx, JSModuleDef *m,
         if (add_resolve_entry(ctx, s, m, mi->import_name) < 0)
             return NULL;
         m1 = m->req_module_entries[mi->req_module_idx].module;
+        if (!m1)
+            break;
         if (js_resolve_export1(ctx, &res_m, &res_me, m1, mi->import_name, s) ==
                 JS_RESOLVE_RES_FOUND &&
             res_me->local_name != JS_ATOM__star_)
@@ -77333,33 +78213,42 @@ static JSVarRef *js_get_local_export_var_ref(JSContext *ctx, JSModuleDef *m,
     return var_ref;
 }
 
+/* `module_name`: as the module that asks for it has it */
 static void js_resolve_export_throw_error(JSContext *ctx,
                                           JSResolveResultEnum res,
-                                          JSModuleDef *m, JSAtom export_name)
+                                          JSAtom module_name, JSAtom export_name)
 {
     char buf1[ATOM_GET_STR_BUF_SIZE];
     char buf2[ATOM_GET_STR_BUF_SIZE];
-    switch(res) {
-    case JS_RESOLVE_RES_EXCEPTION:
-        break;
-    default:
-    case JS_RESOLVE_RES_NOT_FOUND:
-        JS_ThrowSyntaxError(ctx, "Could not find export '%s' in module '%s'",
-                            JS_AtomGetStr(ctx, buf1, sizeof(buf1), export_name),
-                            JS_AtomGetStr(ctx, buf2, sizeof(buf2), m->module_name));
-        break;
-    case JS_RESOLVE_RES_CIRCULAR:
-        JS_ThrowSyntaxError(ctx, "circular reference when looking for export '%s' in module '%s'",
-                            JS_AtomGetStr(ctx, buf1, sizeof(buf1), export_name),
-                            JS_AtomGetStr(ctx, buf2, sizeof(buf2), m->module_name));
-        break;
-    case JS_RESOLVE_RES_AMBIGUOUS:
-        JS_ThrowSyntaxError(ctx, "export '%s' in module '%s' is ambiguous",
-                            JS_AtomGetStr(ctx, buf1, sizeof(buf1), export_name),
-                            JS_AtomGetStr(ctx, buf2, sizeof(buf2), m->module_name));
-        break;
-    }
+    const char *name, *module;
+
+    if (res == JS_RESOLVE_RES_EXCEPTION)
+        return;
+    name = JS_AtomGetStr(ctx, buf1, sizeof(buf1), export_name);
+    module = JS_AtomGetStr(ctx, buf2, sizeof(buf2), module_name);
+#if QJS_EMBED
+    if (res == JS_RESOLVE_RES_CIRCULAR)
+        JS_ThrowSyntaxError(ctx, "Detected cycle while resolving name '%s' in '%s'", name, module);
+    else if (res == JS_RESOLVE_RES_AMBIGUOUS)
+        JS_ThrowSyntaxError(ctx, "The requested module '%s' contains conflicting star exports for name '%s'", module, name);
+    else
+        JS_ThrowSyntaxError(ctx, "The requested module '%s' does not provide an export named '%s'", module, name);
+#else
+    if (res == JS_RESOLVE_RES_CIRCULAR)
+        JS_ThrowSyntaxError(ctx, "circular reference when looking for export '%s' in module '%s'", name, module);
+    else if (res == JS_RESOLVE_RES_AMBIGUOUS)
+        JS_ThrowSyntaxError(ctx, "export '%s' in module '%s' is ambiguous", name, module);
+    else
+        JS_ThrowSyntaxError(ctx, "Could not find export '%s' in module '%s'", name, module);
+#endif
 }
+
+#if QJS_EMBED
+static void js_place_of_request(JSContext *ctx, JSModuleDef *m, int idx, int line, int col, int len);
+#define JS_ASKED_NAME(m, idx) ((m)->req_module_entries[idx].module_name)
+#else
+#define JS_ASKED_NAME(m, idx) ((m)->req_module_entries[idx].module->module_name)
+#endif
 
 typedef enum {
     EXPORTED_NAME_AMBIGUOUS,
@@ -77527,11 +78416,9 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                 JSExportEntry *me = find_export_entry(ctx, m, en->export_name);
                 if (me && me->export_type == JS_EXPORT_TYPE_INDIRECT &&
                     me->local_name != JS_ATOM__star_) {
-                    JSModuleDef *m1 =
-                        m->req_module_entries[me->u.req_module_idx].module;
-                    js_resolve_export_throw_error(ctx, res, m1, me->local_name);
+                    js_resolve_export_throw_error(ctx, res, JS_ASKED_NAME(m, me->u.req_module_idx), me->local_name);
                 } else {
-                    js_resolve_export_throw_error(ctx, res, m, en->export_name);
+                    js_resolve_export_throw_error(ctx, res, m->module_name, en->export_name);
                 }
                 goto fail;
             }
@@ -77565,7 +78452,7 @@ static JSValue js_build_module_ns(JSContext *ctx, JSModuleDef *m)
                 JSVarRef *var_ref = en->u.var_ref;
                 if (!var_ref) {
                     js_resolve_export_throw_error(ctx, JS_RESOLVE_RES_CIRCULAR,
-                                                  m, en->export_name);
+                                                  m->module_name, en->export_name);
                     goto fail;
                 }
                 pr = add_property(ctx, p, en->export_name,
@@ -77676,6 +78563,10 @@ static int js_resolve_module(JSContext *ctx, JSModuleDef *m)
     /* resolve each requested module */
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
+#if QJS_EMBED
+        if (rme->source_phase)
+            continue;
+#endif
         m1 = js_host_resolve_imported_module_atom(ctx, m->module_name,
                                                   rme->module_name,
                                                   rme->attributes);
@@ -77803,7 +78694,7 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
-        if (js_create_module_function(ctx, rme->module) < 0) {
+        if (rme->module && js_create_module_function(ctx, rme->module) < 0) {
             struct list_head *el;
 
             /* a cycle can lead from any of them to the one that failed */
@@ -77871,6 +78762,8 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         m1 = rme->module;
+        if (!m1)
+            continue; /* a source */
         index = js_inner_module_linking(ctx, m1, pstack_top, index);
         if (index < 0)
             goto fail;
@@ -77904,7 +78797,10 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                 /* the binding is missing from the re-exported module m1, not
                    from the re-exporting module m; report m1 and the name being
                    looked up there, matching the direct-import diagnostic */
-                js_resolve_export_throw_error(ctx, ret, m1, me->local_name);
+                js_resolve_export_throw_error(ctx, ret, JS_ASKED_NAME(m, me->u.req_module_idx), me->local_name);
+#if QJS_EMBED
+                js_place_of_request(ctx, m, me->u.req_module_idx, me->line, me->col, me->len);
+#endif
                 goto fail;
             }
         }
@@ -77941,6 +78837,11 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
             if (mi->import_name == JS_ATOM__star_) {
                 JSValue val;
                 /* name space import */
+#if QJS_EMBED
+                if (!m1)
+                    val = js_dup(m->req_module_entries[mi->req_module_idx].source);
+                else
+#endif
                 val = JS_GetModuleNamespace(ctx, m1);
                 if (JS_IsException(val))
                     goto fail;
@@ -77956,7 +78857,10 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                 ret = js_resolve_export(ctx, &res_m,
                                         &res_me, m1, mi->import_name);
                 if (ret != JS_RESOLVE_RES_FOUND) {
-                    js_resolve_export_throw_error(ctx, ret, m1, mi->import_name);
+                    js_resolve_export_throw_error(ctx, ret, JS_ASKED_NAME(m, mi->req_module_idx), mi->import_name);
+#if QJS_EMBED
+                    js_place_of_request(ctx, m, mi->req_module_idx, mi->line, mi->col, mi->len);
+#endif
                     goto fail;
                 }
                 if (res_me->local_name == JS_ATOM__star_) {
@@ -78323,7 +79227,7 @@ static JSValue js_dynamic_import_job(JSContext *ctx,
 }
 
 #if QJS_EMBED
-static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, JSValueConst attributes);
+static JSValue js_embed_import(JSContext *ctx, JSValueConst specifier, int phase, JSValueConst attributes);
 #endif
 
 /* The name of the script or module that import() is relative to. Code from eval or a Function constructor has none of its own: it is that of the nearest
@@ -78357,6 +79261,20 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     JSValue specifier_str = JS_UNDEFINED, attributes = JS_UNDEFINED;
     JSValue attributes_obj = JS_UNDEFINED;
     JSValue args[5];
+#if QJS_EMBED
+    int phase = 1;
+
+    if (JS_IsObject(options)) {
+        JSObject *wrap = JS_VALUE_GET_OBJ(options);
+        JSProperty *pr;
+
+        /* the brand of a class is a symbol */
+        if (!wrap->shape->proto && find_own_property(&pr, wrap, JS_ATOM_Private_brand) && !JS_IsSymbol(pr->u.value)) {
+            phase = 0;
+            options = pr->u.value;
+        }
+    }
+#endif
 
     basename = js_import_referrer(ctx);
     if (basename == JS_ATOM_NULL)
@@ -78436,7 +79354,7 @@ static JSValue js_dynamic_import(JSContext *ctx, JSValueConst specifier,
     args[2] = basename_val;
 #if QJS_EMBED
     if (ctx->rt->embed.import_hook) {
-        ret = js_embed_import(ctx, specifier_str, attributes);
+        ret = js_embed_import(ctx, specifier_str, phase, attributes);
         if (JS_IsException(ret))
             goto exception;
         JS_FreeValue(ctx, promise);
@@ -78814,6 +79732,8 @@ static int js_inner_module_evaluation(JSContext *ctx, JSModuleDef *m,
     for(i = 0; i < m->req_module_entries_count; i++) {
         JSReqModuleEntry *rme = &m->req_module_entries[i];
         m1 = rme->module;
+        if (!m1)
+            continue; /* a source */
         index = js_inner_module_evaluation(ctx, m1, index, pstack_top, pvalue);
         if (index < 0)
             return -1;
@@ -79053,7 +79973,7 @@ static void js_set_request_pos(JSModuleDef *m, int idx, const JSRequestPos *pos)
 #endif
 
 /* return the module index in m->req_module_entries[] or < 0 if error */
-static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
+static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m, bool source_phase)
 {
     JSAtom module_name;
     JSValue attributes;
@@ -79085,7 +80005,7 @@ static __exception int js_parse_from_clause(JSParseState *s, JSModuleDef *m)
         JS_FreeAtom(s->ctx, module_name);
         return -1;
     }
-    idx = add_req_module_entry(s->ctx, m, module_name, attributes);
+    idx = add_req_module_entry(s->ctx, m, module_name, attributes, source_phase);
 #if QJS_EMBED
     js_set_request_pos(m, idx, &pos);
 #endif
@@ -79144,6 +80064,10 @@ static __exception int js_parse_export(JSParseState *s)
         first_export = m->export_entries_count;
         bool has_string_binding = false;
         while (s->token.val != '}') {
+#if QJS_EMBED
+            const uint8_t *name_ptr = s->token.ptr;
+            const int name_line = s->token.line_num, name_col = s->token.col_num;
+#endif
             if (token_is_ident(s->token.val)) {
                 local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
             } else if (s->token.val == TOK_STRING) {
@@ -79192,6 +80116,11 @@ static __exception int js_parse_export(JSParseState *s)
             JS_FreeAtom(ctx, export_name);
             if (!me)
                 return -1;
+#if QJS_EMBED
+            me->line = name_line;
+            me->col = name_col;
+            me->len = (int)(s->last_ptr - name_ptr);
+#endif
             if (s->token.val != ',')
                 break;
             if (next_token(s))
@@ -79200,7 +80129,7 @@ static __exception int js_parse_export(JSParseState *s)
         if (js_parse_expect(s, '}'))
             return -1;
         if (token_is_pseudo_keyword(s, JS_ATOM_from)) {
-            idx = js_parse_from_clause(s, m);
+            idx = js_parse_from_clause(s, m, false);
             if (idx < 0)
                 return -1;
             for(i = first_export; i < m->export_entries_count; i++) {
@@ -79230,7 +80159,7 @@ static __exception int js_parse_export(JSParseState *s)
             }
             if (next_token(s))
                 goto fail1;
-            idx = js_parse_from_clause(s, m);
+            idx = js_parse_from_clause(s, m, false);
             if (idx < 0)
                 goto fail1;
             me = add_export_entry(s, m, JS_ATOM__star_, export_name,
@@ -79240,7 +80169,7 @@ static __exception int js_parse_export(JSParseState *s)
                 return -1;
             me->u.req_module_idx = idx;
         } else {
-            idx = js_parse_from_clause(s, m);
+            idx = js_parse_from_clause(s, m, false);
             if (idx < 0)
                 return -1;
             if (add_star_export_entry(ctx, m, idx) < 0)
@@ -79331,6 +80260,9 @@ static int add_import(JSParseState *s, JSModuleDef *m,
     mi = &m->import_entries[m->import_entries_count++];
     mi->import_name = JS_DupAtom(ctx, import_name);
     mi->var_idx = var_idx;
+#if QJS_EMBED
+    mi->line = mi->col = mi->len = 0;
+#endif
     return 0;
 }
 
@@ -79340,6 +80272,14 @@ static __exception int js_parse_import(JSParseState *s)
     JSModuleDef *m = s->cur_func->module;
     JSAtom local_name, import_name, module_name;
     int first_import, i, idx;
+    bool source_phase = false;
+#if QJS_EMBED
+    const uint8_t *name_ptr;
+    int name_line, name_col;
+#define JS_AT_NAME() (name_ptr = s->token.ptr, name_line = s->token.line_num, name_col = s->token.col_num)
+#else
+#define JS_AT_NAME() ((void)0)
+#endif
 
     if (next_token(s))
         return -1;
@@ -79363,7 +80303,7 @@ static __exception int js_parse_import(JSParseState *s)
             JS_FreeAtom(ctx, module_name);
             return -1;
         }
-        idx = add_req_module_entry(ctx, m, module_name, attributes);
+        idx = add_req_module_entry(ctx, m, module_name, attributes, false);
 #if QJS_EMBED
         js_set_request_pos(m, idx, &pos);
 #endif
@@ -79377,12 +80317,34 @@ static __exception int js_parse_import(JSParseState *s)
                 return js_parse_error_reserved_identifier(s);
             }
             /* "default" import */
+            const bool is_source = QJS_EMBED && token_is_pseudo_keyword(s, JS_ATOM_source);
+
             local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
             import_name = JS_ATOM_default;
+            JS_AT_NAME();
             if (next_token(s))
                 goto fail;
+            /* `import source x from`; `import source from` has a name of its own */
+            if (is_source && s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved &&
+                (!token_is_pseudo_keyword(s, JS_ATOM_from) || peek_token(s, false) == TOK_IDENT)) {
+                source_phase = true;
+                JS_FreeAtom(ctx, local_name);
+                local_name = JS_DupAtom(ctx, s->token.u.ident.atom);
+                import_name = JS_ATOM__star_; /* the variable gets a value */
+                if (next_token(s))
+                    goto fail;
+                if (add_import(s, m, local_name, import_name))
+                    goto fail;
+                JS_FreeAtom(ctx, local_name);
+                goto end_import_clause;
+            }
             if (add_import(s, m, local_name, import_name))
                 goto fail;
+#if QJS_EMBED
+            m->import_entries[m->import_entries_count - 1].line = name_line;
+            m->import_entries[m->import_entries_count - 1].col = name_col;
+            m->import_entries[m->import_entries_count - 1].len = -1;
+#endif
             JS_FreeAtom(ctx, local_name);
 
             if (s->token.val != ',')
@@ -79415,6 +80377,10 @@ static __exception int js_parse_import(JSParseState *s)
                 return -1;
 
             while (s->token.val != '}') {
+#if QJS_EMBED
+                int name_len;
+#endif
+                JS_AT_NAME();
                 if (token_is_ident(s->token.val)) {
                     import_name = JS_DupAtom(ctx, s->token.u.ident.atom);
                 } else if (s->token.val == TOK_STRING) {
@@ -79427,6 +80393,9 @@ static __exception int js_parse_import(JSParseState *s)
                 local_name = JS_ATOM_NULL;
                 if (next_token(s))
                     goto fail;
+#if QJS_EMBED
+                name_len = (int)(s->last_ptr - name_ptr);
+#endif
                 if (token_is_pseudo_keyword(s, JS_ATOM_as)) {
                     if (next_token(s))
                         goto fail;
@@ -79446,6 +80415,11 @@ static __exception int js_parse_import(JSParseState *s)
                 }
                 if (add_import(s, m, local_name, import_name))
                     goto fail;
+#if QJS_EMBED
+                m->import_entries[m->import_entries_count - 1].line = name_line;
+                m->import_entries[m->import_entries_count - 1].col = name_col;
+                m->import_entries[m->import_entries_count - 1].len = name_len;
+#endif
                 JS_FreeAtom(ctx, local_name);
                 JS_FreeAtom(ctx, import_name);
                 if (s->token.val != ',')
@@ -79457,7 +80431,7 @@ static __exception int js_parse_import(JSParseState *s)
                 return -1;
         }
     end_import_clause:
-        idx = js_parse_from_clause(s, m);
+        idx = js_parse_from_clause(s, m, source_phase);
         if (idx < 0)
             return -1;
     }
@@ -84849,8 +85823,6 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         case OP_typeof:
             /* simplify typeof tests */
             if (code_match(&cc, pos_next, OP_push_atom_value, M4(OP_strict_eq, OP_strict_neq, OP_eq, OP_neq), -1)) {
-                if (cc.line_num >= 0) line_num = cc.line_num;
-                if (cc.col_num >= 0) col_num = cc.col_num;
                 int op1 = (cc.op == OP_strict_eq || cc.op == OP_eq) ? OP_strict_eq : OP_strict_neq;
                 int op2 = -1;
                 switch (cc.atom) {
@@ -84862,6 +85834,8 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                     break;
                 }
                 if (op2 >= 0) {
+                    if (cc.line_num >= 0) line_num = cc.line_num;
+                    if (cc.col_num >= 0) col_num = cc.col_num;
                     /* transform typeof(s) == "<type>" into is_<type> */
                     if (op1 == OP_strict_eq) {
                         add_pc2line_info(s, bc_out.size, line_num, col_num);
@@ -100697,7 +101671,11 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
                                         me->local_name);
                 return -1;
             }
-            if (idx < m->import_entries_count && m->import_entries[idx].var_idx == idx) {
+            if (idx < m->import_entries_count && m->import_entries[idx].var_idx == idx
+#if QJS_EMBED
+                && !m->req_module_entries[m->import_entries[idx].req_module_idx].source_phase
+#endif
+               ) {
                 /* `import { a as b } from "m"; export { b as c }` is `export { a as c } from "m"` (ECMA-262 16.2.1.7.1 ParseModule), so names
                    that come over several ways are known to be the same binding. The import's variable stays for the code of the module. */
                 const JSImportEntry *mi = &m->import_entries[idx];
@@ -104109,7 +105087,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
 #if JS_ENABLE_DEBUGGER
     if (unlikely(JS_DEBUG_STOPS(ctx)) && !fd->names_resolved &&
-        (js_debug_resolve_names(ctx, fd) || (ctx->rt->again_text == NULL && js_debug_add_outer(ctx, fd))))
+        (js_debug_resolve_names(ctx, fd) || (!ctx->rt->debug_adds_stops && ctx->rt->again_text == NULL && js_debug_add_outer(ctx, fd))))
         goto fail;
     if (likely(!fd->names_resolved)) {
 #endif
@@ -104125,6 +105103,14 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         if (js_memory_failed(ctx))
             goto fail;
     }
+#if JS_ENABLE_DEBUGGER
+    /* the debugger can ask for it in every frame */
+    if (unlikely(ctx->debug_trace) && fd->has_this_binding && fd->this_var_idx < 0 && !fd->is_derived_class_constructor && !fd->is_eval) {
+        fd->this_var_idx = add_var_this(ctx, fd);
+        if (js_memory_failed(ctx))
+            goto fail;
+    }
+#endif
 #endif // QJS_DISABLE_PARSER
 
     /* add the module global variables in the closure */
@@ -104658,6 +105644,7 @@ static __exception int js_parse_directives(JSParseState *s)
             s->cur_func->has_use_strict = true;
             s->cur_func->is_strict_mode = true;
         }
+        s->directives_end = s->last_ptr;
     }
     return js_parse_seek_token(s, &pos);
 }
@@ -105229,6 +106216,9 @@ static __exception int js_parse_function_body(JSParseState *s, JSFunctionDef *fd
 #if JS_ENABLE_DEBUGGER
     end_line = fd->end_line = s->token.line_num;
     end_col = fd->end_col = s->token.col_num;
+#if QJS_EMBED
+    js_wrapped_end(s, true, &end_line, &end_col);
+#endif
 #endif
     if (ptr) {
         /* save the function source code */
@@ -105275,7 +106265,70 @@ static __exception int js_parse_function_body(JSParseState *s, JSFunctionDef *fd
     }
     return 0;
 }
+#if QJS_EMBED
+static __exception int js_parse_function_decl3(JSParseState *s, JSParseFunctionEnum func_type, JSFunctionKindEnum func_kind, JSAtom func_name,
+                                               const uint8_t *ptr, int function_line_num, int function_col_num, JSParseExportEnum export_flag,
+                                               JSFunctionDef **pfd);
+
+/* The functions in it start with no names but its own, if that looks like the one of a constructor: V8 compiles it by itself, when it is
+   called. One that is called where it stands is compiled with what is around it. */
+static __exception int js_parse_function_decl2(JSParseState *s, JSParseFunctionEnum func_type, JSFunctionKindEnum func_kind, JSAtom func_name,
+                                               const uint8_t *ptr, int function_line_num, int function_col_num, JSParseExportEnum export_flag,
+                                               JSFunctionDef **pfd)
+{
+    JSNameInfer *f = s->infer;
+    const bool is_value = func_type == JS_PARSE_FUNC_EXPR || func_type == JS_PARSE_FUNC_ARROW;
+    JSNameMark m;
+    JSAtom name;
+    int ret;
+
+    if (likely(!f))
+        return js_parse_function_decl3(s, func_type, func_kind, func_name, ptr, function_line_num, function_col_num, export_flag, pfd);
+    name = func_type == JS_PARSE_FUNC_EXPR || func_type == JS_PARSE_FUNC_STATEMENT || func_type == JS_PARSE_FUNC_VAR ?
+        js_infer_own_name(s->ctx, ptr, s->buf_end) : JS_ATOM_NULL;
+    const bool unnamed = (is_value || f->computed) && name == JS_ATOM_NULL;
+
+    f->computed = false;
+
+    m = (JSNameMark){ f->name_count, f->func_count, f->name_base, f->func_base, f->depth };
+    if (!is_value || !js_called_at_once(s, ptr)) {
+        const char *str;
+
+        if (name == JS_ATOM_NULL && (f->hint_ptr == ptr || func_type == JS_PARSE_FUNC_CLASS_CONSTRUCTOR ||
+                                     func_type == JS_PARSE_FUNC_DERIVED_CLASS_CONSTRUCTOR))
+            name = JS_DupAtom(s->ctx, f->hint);
+        f->name_base = f->name_count;
+        f->func_base = f->func_count;
+        f->depth = 0;
+        str = name != JS_ATOM_NULL ? JS_AtomToCString(s->ctx, name) : NULL;
+        if (str && *str >= 'A' && *str <= 'Z')
+            js_infer_push(s, name, false);
+        JS_FreeCString(s->ctx, str);
+    }
+    JS_FreeAtom(s->ctx, name);
+    f->hint_ptr = NULL;
+    f->hint = JS_ATOM_NULL;
+    ret = js_parse_function_decl3(s, func_type, func_kind, func_name, ptr, function_line_num, function_col_num, export_flag, pfd);
+    js_infer_cut(s, m.names);
+    if (f->name_base != m.name_base || f->func_base != m.func_base || f->depth != m.depth) {
+        f->name_base = m.name_base;
+        f->func_base = m.func_base;
+        f->func_count = m.funcs;
+        f->depth = m.depth;
+    }
+    if (unnamed && f->depth > 0) {
+        if (js_resize_array(s->ctx, (void **)&f->funcs, sizeof(f->funcs[0]), &f->func_size, f->func_count + 1))
+            f->failed = true;
+        else
+            f->funcs[f->func_count++] = (int)(ptr - s->buf_start);
+    }
+    return ret;
+}
+
+static __exception int js_parse_function_decl3(JSParseState *s,
+#else
 static __exception int js_parse_function_decl2(JSParseState *s,
+#endif
                                                JSParseFunctionEnum func_type,
                                                JSFunctionKindEnum func_kind,
                                                JSAtom func_name,
@@ -105352,8 +106405,6 @@ static __exception int js_parse_function_decl2(JSParseState *s,
 #if QJS_EMBED
                 if (s->token.val != '(')
                     return js_parse_unexpected(s);
-#endif
-#if QJS_EMBED
                 /* V8 is still at what the name should follow */
                 s->token.line_num = before_line;
                 s->token.col_num = before_col;
@@ -105876,6 +106927,12 @@ static __exception int js_parse_program(JSParseState *s)
         }
     }
 
+#if QJS_EMBED && JS_ENABLE_DEBUGGER
+    int end_line = s->token.line_num, end_col = s->token.col_num;
+
+    if (!s->is_module && js_wrapped_end(s, false, &end_line, &end_col))
+        move_stop(s, s->return_stop, end_line, end_col);
+#endif
     return 0;
 }
 
@@ -106240,6 +107297,136 @@ static __exception int js_late_parse(JSContext *ctx, JSFunctionBytecode *b)
 }
 #endif
 
+#if QJS_EMBED
+static JSScript *js_script_by_id(JSContext *ctx, int id);
+static JSSourceText *js_embed_text(JSContext *ctx, const QJSSource *src, const char *before, const char *after);
+static JSObject *js_new_script(JSContext *ctx, JSSourceText *text, JSValueConst name);
+
+static int js_infer_compare(const void *a, const void *b)
+{
+    return ((const JSInferredName *)a)->pos - ((const JSInferredName *)b)->pos;
+}
+
+/* Parses the script again, for the names of its functions. Whatever goes wrong, they have none. */
+static void js_infer_script(JSContext *ctx, JSScript *sc)
+{
+    JSRuntime *rt = ctx->rt;
+    JSParseState s1, *s = &s1;
+    JSNameInfer f = { 0 };
+    JSFunctionDef *fd = NULL;
+    JSModuleDef *m = NULL;
+    JSSourceText *text = sc->text;
+    JSValue pending;
+    const bool in_build_stack_trace = rt->in_build_stack_trace;
+    const char *filename;
+    int err = -1, tries;
+#if JS_ENABLE_DEBUGGER
+    __typeof__(ctx->debug_trace) debug_trace = ctx->debug_trace;
+#endif
+
+    if (sc->names_known || !text)
+        return;
+    sc->names_known = true;
+    if (js_check_stack_overflow(rt, 64 * 1024)) {
+        sc->names_known = false; /* later, perhaps */
+        return;
+    }
+    pending = JS_GetException(ctx);
+    filename = JS_AtomToCString(ctx, sc->filename);
+    if (!filename)
+        goto done;
+#if JS_ENABLE_DEBUGGER
+    ctx->debug_trace = NULL;
+#endif
+    js_dup(JS_MKPTR(JS_TAG_OBJECT, sc->obj));
+    for (tries = 0; tries < 2 && err; tries++) {
+        js_parse_init(ctx, s, text->buf, text->len, filename, 1);
+        skip_shebang(&s->buf_ptr, s->buf_end);
+        s->scan_all = tries != 0;
+        s->infer = &f;
+        s->is_module = sc->is_module;
+        s->allow_html_comments = !sc->is_module;
+        s->compile_only = true;
+        f.name_count = f.func_count = f.found_count = f.name_base = f.func_base = f.depth = 0;
+        if (sc->is_module) {
+            m = js_new_module_def(ctx, JS_DupAtom(ctx, sc->filename));
+            if (!m)
+                break;
+        }
+        fd = js_new_function_def(ctx, NULL, true, false, filename, 1, 1);
+        if (!fd)
+            break;
+        s->cur_func = fd;
+        fd->eval_type = sc->is_module ? JS_EVAL_TYPE_MODULE : JS_EVAL_TYPE_GLOBAL;
+        fd->has_this_binding = fd->arguments_allowed = true;
+        fd->is_strict_mode = sc->is_module;
+        fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
+        fd->module = m;
+        if (m) {
+            fd->in_function_body = true;
+            fd->func_kind = JS_FUNC_ASYNC;
+        }
+        push_scope(s);
+        fd->body_scope = fd->scope_level;
+        rt->in_build_stack_trace = true; /* the error, if there is one, is for nobody */
+        err = js_parse_program(s);
+        rt->in_build_stack_trace = in_build_stack_trace;
+        js_infer_cut(s, 0);
+        js_free(ctx, s->paren_memo);
+        free_token(s, &s->token);
+        js_free_function_def(ctx, fd);
+        if (m)
+            js_free_module_def(ctx, m);
+        m = NULL;
+        if (err || f.failed) {
+            while (f.found_count > 0)
+                JS_FreeAtom(ctx, f.found[--f.found_count].name);
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        }
+    }
+    if (m)
+        js_free_module_def(ctx, m);
+    JS_FreeCString(ctx, filename);
+#if JS_ENABLE_DEBUGGER
+    ctx->debug_trace = debug_trace;
+#endif
+    if (f.found_count > 0)
+        qsort(f.found, f.found_count, sizeof(f.found[0]), js_infer_compare);
+    sc->names = f.found;
+    sc->name_count = f.found_count;
+    f.found = NULL;
+    JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sc->obj));
+done:
+    js_free(ctx, f.names);
+    js_free(ctx, f.funcs);
+    js_free(ctx, f.found);
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    if (!JS_IsUninitialized(pending))
+        JS_Throw(ctx, pending);
+}
+
+static JSAtom js_inferred_name_at(JSContext *ctx, JSScript *sc, int pos)
+{
+    JSInferredName key = { pos, JS_ATOM_NULL }, *found;
+
+    if (!sc || !sc->text)
+        return JS_ATOM_NULL;
+    js_infer_script(ctx, sc);
+    found = sc->name_count ? bsearch(&key, sc->names, sc->name_count, sizeof(key), js_infer_compare) : NULL;
+    return found ? found->name : JS_ATOM_NULL;
+}
+
+/* The name that V8 has for a function without one, or JS_ATOM_NULL; not counted. */
+static JSAtom js_inferred_name(JSContext *ctx, const JSFunctionBytecode *b)
+{
+    return b->script && b->func_name != JS_ATOM__eval_ ? js_inferred_name_at(ctx, js_script_of(b->script), b->script_pos) : JS_ATOM_NULL;
+}
+
+#if JS_ENABLE_DEBUGGER
+static JSAtom js_inferred_name_in(JSContext *ctx, uint32_t script_id, int pos) { return js_inferred_name_at(ctx, js_script_by_id(ctx, (int)script_id), pos); }
+#endif
+#endif
+
 #if JS_ENABLE_DEBUGGER
 /* The name in the text's last `//# sourceURL=`, to be freed; NULL: there is none, or it is not one. */
 static char *js_debug_source_name(const char *src, size_t len)
@@ -106316,6 +107503,9 @@ static __exception int js_debug_may_declare(JSContext *ctx, JSFunctionDef *fd, c
 }
 #endif
 
+#if QJS_EMBED && JS_ENABLE_DEBUGGER
+static void js_script_debug_info(const JSScript *s, JSDebugScript *info);
+#endif
 #if JS_ENABLE_DEBUGGER
 static void js_keep_script(JSRuntime *rt, uint32_t id, JSContext *ctx, JSSourceText *text, const char *name, int line, int col, int flags, int body);
 #endif
@@ -106358,7 +107548,12 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     const uint32_t cur = rt->cur_script;
     const int start_col = rt->next_col > 0 ? rt->next_col - 1 : 0;
     const uint32_t again = rt->again_script;
-    JSDebugScript info = { again != 0 ? again : ++rt->next_script, ctx, input, input_len, filename, false, line, start_col + 1,
+#if QJS_EMBED
+    const uint32_t number = script ? (uint32_t)js_script_of(script)->id : again != 0 ? again : ++rt->next_script;
+#else
+    const uint32_t number = again != 0 ? again : ++rt->next_script;
+#endif
+    JSDebugScript info = { number, ctx, input, input_len, filename, false, line, start_col + 1,
                            (flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE, (flags & JS_EVAL_TYPE_MASK) >= JS_EVAL_TYPE_DIRECT, false, filename };
     char *own_name = NULL;
 
@@ -106366,6 +107561,11 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 
     rt->next_col = 0;
     rt->again_script = 0;
+#if QJS_EMBED
+    if (script)
+        js_script_debug_info(js_script_of(script), &info);
+    else
+#endif
     if (unlikely(rt->debug_script != NULL)) {
         own_name = js_debug_source_name(input, input_len);
         if (own_name != NULL) {
@@ -106387,6 +107587,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #endif
 #if QJS_EMBED
     s->eol -= column, s->line_start -= column;
+    s->first_column = column;
 #endif
     skip_shebang(&s->buf_ptr, s->buf_end);
     js_tdz_init(ctx, &tdz);
@@ -106434,6 +107635,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #endif
 #if QJS_EMBED
         s->eol -= column, s->line_start -= column;
+    s->first_column = column;
 #endif
         skip_shebang(&s->buf_ptr, s->buf_end);
         parse_again = false;
@@ -106472,7 +107674,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #endif
     fd->func_name = JS_DupAtom(ctx, JS_ATOM__eval_);
     if (b) {
-        if (add_closure_variables(ctx, fd, b, scope_idx))
+        err = add_closure_variables(ctx, fd, b, scope_idx);
+        if (err)
             goto fail;
 #if JS_ENABLE_DEBUGGER
         fd->debug_caller = b;
@@ -106604,8 +107807,17 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (unlikely(rt->kept_scripts != NULL) && source_text != NULL)
         source_text->ref_count++; /* until the script is remembered */
     rt->cur_script = info.id;
-    if (unlikely(ctx->debug_trace != NULL))
+    if (unlikely(ctx->debug_trace != NULL)) {
+#if QJS_EMBED
+        /* what a wrapped function has around it is no part of the text */
+        const size_t skip = script ? js_script_of(script)->skip : 0;
+
+        js_debug_begin_text(rt, input + skip, input_len - skip - (script ? js_script_of(script)->skip_end : 0));
+        rt->debug_text.skip = skip;
+#else
         js_debug_begin_text(rt, input, input_len);
+#endif
+    }
 #endif
 #if QJS_EMBED
     ctx->rt->embed.cur_script = script;
@@ -107027,6 +108239,25 @@ JSValue JS_EvalThis2(JSContext *ctx, JSValueConst this_obj,
 
     assert((eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_GLOBAL ||
            (eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE);
+#if QJS_EMBED && JS_ENABLE_DEBUGGER
+    /* what a debugger evaluates: errors quote its text */
+    if (unlikely(ctx->rt->debug_script != NULL) && (eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_GLOBAL && line == 1 && !*filename &&
+        ctx->rt->next_col <= 1 && !ctx->rt->embed.next_script) {
+        JSSourceText *outer = ctx->rt->embed.text;
+        QJSSource src = { .text = input, .len = input_len };
+        JSSourceText *text = js_embed_text(ctx, &src, "", "");
+        JSObject *script = text ? js_new_script(ctx, text, JS_UNDEFINED) : NULL;
+
+        if (!script)
+            return JS_EXCEPTION;
+        ctx->rt->embed.next_script = script;
+        ctx->rt->embed.text = text;
+        ret = JS_EvalInternal(ctx, this_obj, text->buf, input_len, filename, line, eval_flags, -1);
+        ctx->rt->embed.text = outer;
+        JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, script));
+        return ret;
+    }
+#endif
     ret = JS_EvalInternal(ctx, this_obj, input, input_len, filename, line,
                           eval_flags, -1);
     return ret;
@@ -111472,6 +112703,7 @@ static JSValue JS_ReadModule(BCReaderState *s)
             m->req_module_entries[i].attributes = JS_UNDEFINED;
 #if QJS_EMBED
             m->req_module_entries[i].specifier = JS_UNDEFINED;
+            m->req_module_entries[i].source = JS_UNDEFINED;
 #endif
         }
         m->req_module_entries_count = rd_cnt;
@@ -112701,8 +113933,18 @@ static JSValue js_read_object(JSContext *ctx, const uint8_t *buf, size_t buf_len
 #if JS_ENABLE_DEBUGGER
     /* the functions of a file have a number of their own, like those of a script */
     JSRuntime *rt = ctx->rt;
-    const uint32_t cur = rt->cur_script, id = flags & JS_READ_OBJ_BYTECODE ? ++rt->next_script : cur;
+    const uint32_t cur = rt->cur_script;
+    uint32_t id = cur;
     JSValue v;
+
+    if (flags & JS_READ_OBJ_BYTECODE) {
+#if QJS_EMBED
+        if (rt->embed.cur_script)
+            id = (uint32_t)js_script_of(rt->embed.cur_script)->id;
+        else
+#endif
+        id = ++rt->next_script;
+    }
 
     rt->cur_script = id;
     v = js_read_object1(ctx, buf, buf_len, flags, psab_tab, free_buf, free_buf_opaque);
@@ -115106,9 +116348,18 @@ static void free_arg_list(JSContext *ctx, JSValue *tab, uint32_t len)
     js_free(ctx, tab);
 }
 
+/* How many arguments a call can have: as many as in V8, where they have to fit on the stack. The frame of a function in JavaScript counts them in
+   16 bits; the one of a native function does not look at that count. */
+static uint32_t js_max_args(JSValueConst func)
+{
+    if (QJS_EMBED && JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_C_FUNCTION)
+        return 120000;
+    return JS_MAX_LOCAL_VARS;
+}
+
 /* XXX: should use ValueArray */
 static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
-                               JSValueConst array_arg)
+                               JSValueConst array_arg, uint32_t max)
 {
     uint32_t len, i;
     JSValue *tab, ret;
@@ -115120,10 +116371,13 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
     }
     if (js_get_length32(ctx, &len, array_arg))
         return NULL;
-    if (len > JS_MAX_LOCAL_VARS) {
+    if (len > max) {
+#if QJS_EMBED
+        JS_ThrowStackOverflow(ctx);
+#else
         // XXX: check for stack overflow?
-        JS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)",
-                           JS_MAX_LOCAL_VARS);
+        JS_ThrowRangeError(ctx, "too many arguments in function call (only %d allowed)", (int)max);
+#endif
         return NULL;
     }
     /* avoid allocating 0 bytes */
@@ -115266,7 +116520,7 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
             return ret;
         }
     }
-    tab = build_arg_list(ctx, &len, array_arg);
+    tab = build_arg_list(ctx, &len, array_arg, js_max_args(this_val));
     if (!tab)
         return JS_EXCEPTION;
     if (magic & 1) {
@@ -115596,7 +116850,7 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
                                     int argc, JSValueConst *argv)
 {
     JSObject *p;
-    bool source_stripped;
+    bool source_stripped, is_class = false;
     JSFunctionKindEnum func_kind = JS_FUNC_NORMAL;
 
     if (JS_CHECK_FUNCTION_V8(ctx, this_val, "Function.prototype.toString requires that 'this' be a Function"))
@@ -115618,6 +116872,11 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
          * of pretending this is a native C function. A function of the
          * engine itself is a native one to the program. */
         source_stripped = !b->is_builtin;
+#if QJS_REGVM
+        is_class = source_stripped && js_aot_is_class_ctor(ctx->rt, b);
+#endif
+        if (source_stripped)
+            func_kind = b->func_kind;
     }
     {
         JSValue name;
@@ -115638,7 +116897,10 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
             pref = "async function *";
             break;
         }
-        if (source_stripped)
+        if (is_class) {
+            pref = "class ";
+            suff = " {\n    [stripped source]\n}";
+        } else if (source_stripped)
             suff = "() {\n    [stripped source]\n}";
         else
 #if QJS_EMBED
@@ -115750,7 +117012,7 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
         }
         proto = js_dup(proto1);
     }
-    obj = JS_NewObjectProtoClass(ctx, proto, JS_CLASS_ERROR);
+    obj = js_new_error_object(ctx, proto);
     JS_FreeValue(ctx, proto);
     if (JS_IsException(obj))
         return obj;
@@ -115815,8 +117077,9 @@ static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
 
     /* skip the Error() function in the backtrace */
 #if QJS_EMBED
-    /* and what is called for `new` of a class that extends this one, up to its constructor */
-    build_backtrace(ctx, obj, new_target, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
+    /* V8's stack begins where the class was made an instance of, not in its constructors */
+    build_backtrace(ctx, obj, js_same_value(ctx, new_target, JS_GetActiveFunction(ctx)) ? JS_UNDEFINED : new_target, NULL, 0, 0,
+                    JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
 #else
     build_backtrace(ctx, obj, JS_UNDEFINED, NULL, 0, 0, JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL);
 #endif
@@ -115857,20 +117120,32 @@ static JSValue js_error_toString(JSContext *ctx, JSValueConst this_val,
 
 #if QJS_EMBED
 static JSValue js_embed_error_stack(JSContext *ctx, JSValueConst error);
+static int js_embed_set_error_stack(JSContext *ctx, JSValueConst error, JSValueConst value);
+
+/* The error that `v` is or inherits from, or NULL */
+static JSObject *js_error_holder(JSValueConst v)
+{
+    JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
+
+    while (p && p->class_id != JS_CLASS_ERROR)
+        p = p->class_id == JS_CLASS_PROXY ? NULL : p->shape->proto;
+    return p;
+}
 #endif
 
 static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 {
     JSObject *p;
 
+#if QJS_EMBED
+    p = js_error_holder(this_val);
+    return p ? js_embed_error_stack(ctx, JS_MKPTR(JS_TAG_OBJECT, p)) : JS_UNDEFINED;
+#else
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
         return JS_ThrowTypeErrorNotAnObject(ctx);
     p = JS_VALUE_GET_OBJ(this_val);
     if (p->class_id != JS_CLASS_ERROR)
         return JS_UNDEFINED;
-#if QJS_EMBED
-    return js_embed_error_stack(ctx, this_val);
-#else
     /* Format once and replace the slot with the string: two reads of .stack
        must return the same bytes and the frames are gone by then. */
     if (JS_VALUE_GET_TAG(p->u.object_data) == JS_TAG_OBJECT) {
@@ -115896,6 +117171,13 @@ static JSValue js_error_get_stack(JSContext *ctx, JSValueConst this_val)
 static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
                                   JSValueConst value)
 {
+#if QJS_EMBED
+    JSObject *p = js_error_holder(this_val);
+
+    if (p && js_embed_set_error_stack(ctx, JS_MKPTR(JS_TAG_OBJECT, p), value) < 0)
+        return JS_EXCEPTION;
+    return JS_UNDEFINED;
+#else
     int ret, flags;
 
     if (JS_VALUE_GET_TAG(this_val) != JS_TAG_OBJECT)
@@ -115918,13 +117200,16 @@ static JSValue js_error_set_stack(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
     }
     return JS_UNDEFINED;
+#endif
 }
 
 static const JSCFunctionListEntry js_error_proto_funcs[] = {
     JS_CFUNC_DEF("toString", 0, js_error_toString ),
     JS_PROP_STRING_DEF("name", "Error", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
     JS_PROP_STRING_DEF("message", "", JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE ),
+#if !QJS_EMBED
     JS_CGETSET_DEF("stack", js_error_get_stack, js_error_set_stack ),
+#endif
 };
 
 static JSValue js_error_isError(JSContext *ctx, JSValueConst this_val,
@@ -115933,6 +117218,7 @@ static JSValue js_error_isError(JSContext *ctx, JSValueConst this_val,
     return js_bool(JS_IsError(argv[0]));
 }
 
+#if !QJS_EMBED
 static JSValue js_error_get_stackTraceLimit(JSContext *ctx, JSValueConst this_val)
 {
     JSValue val;
@@ -115952,6 +117238,7 @@ static JSValue js_error_set_stackTraceLimit(JSContext *ctx, JSValueConst this_va
     ctx->error_stack_trace_limit = js_dup(value);
     return JS_UNDEFINED;
 }
+#endif
 
 static JSValue js_error_get_prepareStackTrace(JSContext *ctx, JSValueConst this_val)
 {
@@ -115990,7 +117277,11 @@ static JSValue js_error_capture_stack_trace(JSContext *ctx, JSValueConst this_va
 static const JSCFunctionListEntry js_error_funcs[] = {
     JS_CFUNC_DEF("isError", 1, js_error_isError ),
     JS_CFUNC_DEF("captureStackTrace", 2, js_error_capture_stack_trace),
+#if QJS_EMBED
+    JS_PROP_INT32_DEF("stackTraceLimit", 10, JS_PROP_C_W_E ),
+#else
     JS_CGETSET_DEF("stackTraceLimit", js_error_get_stackTraceLimit, js_error_set_stackTraceLimit ),
+#endif
     JS_CGETSET_DEF("prepareStackTrace", js_error_get_prepareStackTrace, js_error_set_prepareStackTrace ),
 };
 
@@ -116002,9 +117293,7 @@ static JSValue js_aggregate_error_constructor(JSContext *ctx,
 {
     JSValue obj;
 
-    obj = JS_NewObjectProtoClass(ctx,
-                                 ctx->native_error_proto[JS_AGGREGATE_ERROR],
-                                 JS_CLASS_ERROR);
+    obj = js_new_error_object(ctx, ctx->native_error_proto[JS_AGGREGATE_ERROR]);
     if (JS_IsException(obj))
         return obj;
 #if QJS_EMBED
@@ -131669,7 +132958,7 @@ static JSValue js_reflect_construct(JSContext *ctx, JSValueConst this_val,
     if (!JS_IsUninitialized(ret))
         return js_young_result(ret);
 #endif
-    tab = build_arg_list(ctx, &len, array_arg);
+    tab = build_arg_list(ctx, &len, array_arg, JS_MAX_LOCAL_VARS);
     if (!tab)
         return JS_EXCEPTION;
     ret = JS_CallConstructor2(ctx, func, new_target, len, vc(tab));
@@ -135479,9 +136768,7 @@ static JSValue js_new_suppressed_error(JSContext *ctx, JSValueConst error,
 
     /* Construct via the intrinsic prototype rather than going through
        SuppressedError.prototype.constructor, which is user-writable. */
-    obj = JS_NewObjectProtoClass(ctx,
-                                 ctx->native_error_proto[JS_SUPPRESSED_ERROR],
-                                 JS_CLASS_ERROR);
+    obj = js_new_error_object(ctx, ctx->native_error_proto[JS_SUPPRESSED_ERROR]);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     if (JS_DefinePropertyValue(ctx, obj, JS_ATOM_error, js_dup(error),
@@ -137418,12 +138705,26 @@ static __exception int perform_promise_then(JSContext *ctx,
 {
     JSValueConst v[JR_COUNT];
     JSJobEntry *e;
+#if QJS_EMBED
+    JSValue made = JS_UNDEFINED;
+#endif
 
     v[JR_RESOLVE] = cap_resolving_funcs[0];
     v[JR_REJECT] = cap_resolving_funcs[1];
+#if QJS_EMBED
+    if (unlikely(JS_CONTEXT_HOOKS(ctx)) && JS_IsUndefined(cap_resolving_funcs[0])) {
+        made = js_hooked_promise(ctx, promise);
+        if (JS_IsException(made))
+            return -1;
+        v[JR_RESOLVE] = made;
+    }
+#endif
     v[JR_HANDLER] = JS_IsFunction(ctx, resolve_reject[0]) ? resolve_reject[0] : JS_UNDEFINED;
     v[JR_VALUE] = JS_IsFunction(ctx, resolve_reject[1]) ? resolve_reject[1] : JS_UNDEFINED;
     e = js_job_new(ctx, JS_JOB_REACTION, JR_COUNT, JR_COUNT, v);
+#if QJS_EMBED
+    JS_FreeValue(ctx, made);
+#endif
     if (!e) {
         JS_ThrowOutOfMemory(ctx);
         return -1;
@@ -138224,7 +139525,9 @@ static const JSCFunctionListEntry js_global_funcs[] = {
     JS_CFUNC_DEF("parseFloat", 1, js_parseFloat ),
     JS_CFUNC_DEF("isNaN", 1, js_global_isNaN ),
     JS_CFUNC_DEF("isFinite", 1, js_global_isFinite ),
+#if !QJS_EMBED /* the host has its own */
     JS_CFUNC_DEF("queueMicrotask", 1, js_global_queueMicrotask ),
+#endif
 
     JS_CFUNC_MAGIC_DEF("decodeURI", 1, js_global_decodeURI, 0 ),
     JS_CFUNC_MAGIC_DEF("decodeURIComponent", 1, js_global_decodeURI, 1 ),
@@ -138645,7 +139948,20 @@ static JSValue get_date_string(JSContext *ctx, JSValueConst this_val,
             tz = abs(tz);
             pos = date_put_num(buf, pos, tz / 60, 2, 0);
             pos = date_put_num(buf, pos, tz % 60, 2, 0);
-            /* XXX: tack the time zone code? */
+#if QJS_EMBED
+            if (ctx->rt->embed.zone_name) {
+                char text[sizeof(buf) + 160];
+                double t;
+                size_t n;
+
+                memcpy(text, buf, pos);
+                if (!JS_ThisTimeValue(ctx, &t, this_val) && (n = ctx->rt->embed.zone_name(t, text + pos + 2, 128)) != 0) {
+                    memcpy(text + pos, " (", 2);
+                    text[pos + 2 + n] = ')';
+                    return JS_NewStringLen(ctx, text, pos + n + 3);
+                }
+            }
+#endif
             break;
         case 2:
             pos = date_put_num(buf, pos, ms, 3, 'Z');
@@ -139785,6 +141101,12 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
     JS_SetPropertyFunctionList(ctx, ctx->class_proto[JS_CLASS_ERROR],
                                js_error_proto_funcs,
                                countof(js_error_proto_funcs));
+#if QJS_EMBED
+    ctx->error_stack_get = JS_NewCFunction2(ctx, (JSCFunction *)(void *)js_error_get_stack, "stack", 0, JS_CFUNC_getter, 0);
+    ctx->error_stack_set = JS_NewCFunction2(ctx, (JSCFunction *)(void *)js_error_set_stack, "stack", 1, JS_CFUNC_setter, 0);
+    if (JS_IsException(ctx->error_stack_get) || JS_IsException(ctx->error_stack_set))
+        return -1;
+#endif
 
     for(i = 0; i < JS_NATIVE_ERROR_COUNT; i++) {
         proto = JS_NewObjectProto(ctx, ctx->class_proto[JS_CLASS_ERROR]);
@@ -139923,6 +141245,12 @@ int JS_AddIntrinsicBaseObjects(JSContext *ctx)
                                     ctx->error_ctor, 0);
         if (JS_IsException(func_obj))
             return -1;
+        if (QJS_EMBED && i == JS_INTERNAL_ERROR) {
+            /* no global of ECMAScript: programs of the host list and compare the names */
+            JS_SetConstructor(ctx, func_obj, ctx->native_error_proto[i]);
+            JS_FreeValue(ctx, func_obj);
+            continue;
+        }
         JS_NewGlobalCConstructor2(ctx, func_obj, native_error_name[i],
                                   ctx->native_error_proto[i]);
     }
@@ -141878,7 +143206,7 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
             v64 = u.u32;
         } else {
             JSFloat64Union u;
-            u.d = d;
+            u.d = js_stored_nan(d);
             v64 = u.u64;
         }
     }
@@ -143197,6 +144525,15 @@ static JSValue js_typed_array_constructor_ta(JSContext *ctx,
     return JS_EXCEPTION;
 }
 
+static JSValue js_throw_typed_length(JSContext *ctx, JSValueConst length)
+{
+    const char *str = JS_ToCString(ctx, length);
+
+    JS_ThrowRangeError(ctx, "Invalid typed array length: %s", str ? str : "");
+    JS_FreeCString(ctx, str);
+    return JS_EXCEPTION;
+}
+
 /* Whether `argv` is a buffer that has its memory, and an offset and a length that are small whole numbers and fit into it: then nothing that
    the program could see is asked, and nothing is thrown. */
 static bool js_typed_view_fits(JSValueConst *argv, int classid)
@@ -143325,8 +144662,19 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
         return obj;
     size_log2 = typed_array_size_log2(classid);
     if (JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT) {
+#if QJS_EMBED
+        double d;
+
+        if (JS_IsNumber(argv[0]) && !JS_ToFloat64(ctx, &d, argv[0]) && (d <= -1 || d > (double)MAX_SAFE_INTEGER))
+            return js_throw_typed_length(ctx, argv[0]);
+#endif
         if (JS_ToIndex(ctx, &len, argv[0]))
             return JS_EXCEPTION;
+#if QJS_EMBED
+        /* more than a buffer can have: the length is what is wrong, not the memory */
+        if (len > ((uint64_t)INT32_MAX >> size_log2))
+            return js_throw_typed_length(ctx, argv[0]);
+#endif
         buffer = js_array_buffer_constructor1(ctx, JS_UNDEFINED,
                                               len << size_log2,
                                               NULL);
@@ -143388,7 +144736,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
     if (offset > abuf->byte_length) {
         JS_FreeValue(ctx, buffer);
         JS_FreeValue(ctx, obj);
-        return JS_ThrowRangeError(ctx, "invalid offset");
+        return JS_THROW_V8(ctx, RANGE, "invalid offset", "Start offset {a} is outside the bounds of the buffer", argv[1], JS_UNDEFINED);
     }
     if (track_rab) {
         // Recalculate length for RAB-backed view
@@ -143396,7 +144744,7 @@ static JSValue js_typed_array_constructor(JSContext *ctx,
     } else if ((offset + (len << size_log2)) > abuf->byte_length) {
         JS_FreeValue(ctx, buffer);
         JS_FreeValue(ctx, obj);
-        return JS_ThrowRangeError(ctx, "invalid length");
+        return JS_THROW_V8(ctx, RANGE, "invalid length", "Invalid typed array length: {a}", argv[2], JS_UNDEFINED);
     }
     typed_array_init(ctx, obj, buffer, offset, len, track_rab);
     return obj;
@@ -143740,11 +145088,11 @@ static JSValue js_dataview_setValue(JSContext *ctx,
                 float f;
                 uint32_t i;
             } u;
-            u.f = d;
+            u.f = js_stored_nan(d);
             v = u.i;
         } else {
             JSFloat64Union u;
-            u.d = d;
+            u.d = js_stored_nan(d);
             v64 = u.u64;
         }
     }
@@ -144375,7 +145723,7 @@ static void js_atomics_wake_async(JSAtomicsWaiter *waiter)
     list_add_tail(&waiter->link, &rt->async_notified);
     if (!rt->async_told && rt->async_wake != NULL) {
         rt->async_told = true;
-        rt->async_wake(rt, rt->async_wake_opaque);
+        rt->async_wake(rt, 0, rt->async_wake_opaque);
     }
 }
 
@@ -144557,6 +145905,8 @@ static JSValue js_atomics_wait_async(JSContext *ctx, JSValueConst buffer, void *
         JS_FreeValue(ctx, ret);
         return js_atomics_async_result(ctx, false, JS_AtomToString(ctx, JS_ATOM_not_equal));
     }
+    if (a->end != INT64_MAX && rt->async_wake != NULL)
+        rt->async_wake(rt, timeout_ns, rt->async_wake_opaque);
     return ret;
 }
 
@@ -145230,6 +146580,63 @@ static JSValue js_finrec_job(JSContext *ctx, int argc, JSValueConst *argv)
     return JS_Call(ctx, argv[0], JS_UNDEFINED, 1, &argv[1]);
 }
 
+#if QJS_EMBED
+/* To the queue of the host for these, if it gave one. In a collection. */
+static void js_embed_finalize(JSContext *ctx, JSValueConst *args)
+{
+    JSEmbedRT *e = &ctx->rt->embed;
+    QJSJobQueue *own = ctx->job_queue;
+    bool wake = false;
+
+    if (e->finalizers) {
+        wake = e->finalizers->first == NULL;
+        ctx->job_queue = e->finalizers;
+    }
+    js_enqueue_job(ctx, js_finrec_job, 2, args);
+    ctx->job_queue = own;
+    if (wake && e->finalizers->first != NULL)
+        e->wake_finalizers(ctx->rt, e->wake_finalizers_opaque);
+}
+
+int JS_FindObjects(JSContext *ctx, bool (*wanted)(void *opaque, JSValueConst obj), void *opaque, JSValue **out)
+{
+    JSRuntime *rt = ctx->rt;
+    struct list_head *el;
+    JSValue *found;
+    size_t n = 0;
+    int i, count, kept = 0;
+
+    *out = NULL;
+    JS_RunGC(rt);
+    list_for_each(el, &rt->gc_obj_list)
+        n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_JS_OBJECT;
+    if (n == 0 || n > INT_MAX)
+        return 0;
+    /* not the engine's allocator, which can put something on the list */
+    found = __builtin_malloc(n * sizeof(*found));
+    if (!found) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    count = 0;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
+
+        if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_JS_OBJECT && !((JSObject *)g)->free_mark && ((JSObject *)g)->shape->proto != NULL)
+            found[count++] = js_dup(JS_MKPTR(JS_TAG_OBJECT, (JSObject *)g));
+    }
+    /* the host's function can run code of the program */
+    for (i = 0; i < count; i++) {
+        if (wanted(opaque, found[i]))
+            found[kept++] = found[i];
+        else
+            JS_FreeValue(ctx, found[i]);
+    }
+    *out = found;
+    return kept;
+}
+#endif
+
 int JS_AddIntrinsicWeakRef(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
@@ -145349,7 +146756,11 @@ static void reset_weak_ref(JSRuntime *rt, JSWeakRefRecord *first_weak_ref)
                 args[0] = fre->cb;
                 args[1] = fre->held_val;
                 /* in a collection: no exception can be made, and a callback that is not called is allowed */
+#if QJS_EMBED
+                js_embed_finalize(fre->ctx, args);
+#else
                 js_enqueue_job(fre->ctx, js_finrec_job, 2, args);
+#endif
             }
             js_finrec_free(rt, fre);
             break;
@@ -147842,11 +149253,16 @@ static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int p
     return pc < b->regvm_len && (b->regvm_code[pc] == ROP_throw || js_debug_is_using(b->regvm_code[pc]));
 }
 
+static bool js_is_throw_at(JSRuntime *rt, const JSFunctionBytecode *b, int at);
 /* Is the frame at a `throw` of the program? The one that ends a `finally` is not. */
 static bool js_debug_at_throw(JSContext *ctx, const JSDebugFrame *f, JSFunctionBytecode *b)
 {
-    JSRuntime *rt = ctx->rt;
-    int at = js_debug_frame_pc(rt, f, b), pc, n, prev = ROP_invalid;
+    return js_is_throw_at(ctx->rt, b, js_debug_frame_pc(ctx->rt, f, b));
+}
+
+static bool js_is_throw_at(JSRuntime *rt, const JSFunctionBytecode *b, int at)
+{
+    int pc, n, prev = ROP_invalid;
 
     if (at < 0 || b->regvm_code[at] != ROP_throw)
         return false;
@@ -148469,6 +149885,7 @@ JS_RARE_BEGIN
 JS_RARE_END
 #include "quickjs-embed-value.inc"
 #include "quickjs-embed-mem.inc"
+#include "quickjs-embed-stops.inc"
 #endif
 #if QJS_JIT_TPL
 #pragma clang attribute pop

@@ -399,6 +399,12 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
             args[i] = unsafe_unconst(argv[i]);
         hs->top = args + argc;
     }
+    if (unlikely(rt->embed.before_call != NULL)) {
+        QJSBeforeHostCall *hook = rt->embed.before_call;
+
+        rt->embed.before_call = NULL;
+        hook(rt);
+    }
     ret = JS_UNDEFINED;
     if (is_new) {
         JSValue obj;
@@ -453,6 +459,9 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
         info.host_state = hs;
         info.data = (JSValue *)&fn->data;
         fn->cb(&info);
+        /* a callback that stops the program (process.exit() in a worker) is the last thing that runs */
+        if (unlikely(JS_RELAXED_LOAD(rt->embed.attention) & JS_ATT_TERMINATE) && !JS_HasException(realm))
+            js_embed_attention(realm);
         if (unlikely(js_host_failed(realm))) {
             ret = JS_EXCEPTION;
             goto done;
@@ -509,6 +518,12 @@ static inline int js_embed_may_run(JSContext *ctx)
     return unlikely(JS_RELAXED_LOAD(ctx->rt->embed.attention) != 0) ? js_embed_attention(ctx) : 0;
 }
 
+/* Whether a script may be compiled or linked, which runs no JS: a termination that was only asked for waits for the next call, as in V8. */
+static inline int js_embed_may_compile(JSContext *ctx)
+{
+    return unlikely((JS_RELAXED_LOAD(ctx->rt->embed.attention) & JS_ATT_TERMINATING) != 0) ? js_embed_attention(ctx) : 0;
+}
+
 JSValue JS_CallFromHost(JSContext *ctx, JSValueConst func, int argc, JSValue *argv)
 {
     JSObject *p = JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(func) : NULL;
@@ -555,6 +570,10 @@ static void js_script_finalizer(JSRuntime *rt, JSValueConst val)
     JS_FreeAtomRT(rt, s->filename);
     js_free_source_text(rt, s->text);
     js_free_rt(rt, s->code);
+    JS_FreeValueRT(rt, s->import_name);
+    while (s->name_count > 0)
+        JS_FreeAtomRT(rt, s->names[--s->name_count].name);
+    js_free_rt(rt, s->names);
     js_free_rt(rt, s);
 }
 
@@ -607,9 +626,15 @@ static void js_embed_release(JSRuntime *rt)
         list_del(&q->link);
         js_free_rt(rt, q);
     }
+    e->finalizers = NULL;
     JS_FreeValueRT(rt, e->continuation);
     e->continuation = JS_UNDEFINED;
     JS_FreeValueRT(rt, e->thrown);
+    js_drop_thrown_sites(rt);
+    JS_FreeAtomRT(rt, e->kept_name);
+    JS_FreeAtomRT(rt, e->maker_name);
+    JS_FreeAtomRT(rt, e->kept_sites);
+    e->kept_name = e->maker_name = e->kept_sites = JS_ATOM_NULL;
     e->thrown = JS_UNINITIALIZED;
     js_place_free(rt, &e->thrown_place);
     js_mutex_lock(&js_embed_mutex);
@@ -687,7 +712,7 @@ int JS_WeakCellInit(JSContext *ctx, QJSWeakCell *cell, JSValueConst obj)
 
 void JS_WeakCellClear(JSRuntime *rt, QJSWeakCell *cell)
 {
-    JSWeakRefRecord **pwr, *wr = cell->engine[0];
+    JSWeakRefRecord *wr = cell->engine[0];
     JSValue v = cell->value;
 
     cell->value = JS_UNINITIALIZED;
@@ -697,16 +722,17 @@ void JS_WeakCellClear(JSRuntime *rt, QJSWeakCell *cell)
         return;
     }
     cell->engine[0] = NULL;
-    for (pwr = get_first_weak_ref(rt, v); *pwr != wr; pwr = &(*pwr)->next_weak_ref)
-        ;
-    *pwr = wr->next_weak_ref;
-    weak_release(rt, v);
-    js_free_rt(rt, wr);
+    delete_weakref_record(rt, v, wr);
 }
 
 void JS_SetDeathHook(JSRuntime *rt, QJSDeathHook *hook)
 {
     rt->embed.death = hook;
+}
+
+void JS_SetBeforeHostCall(JSRuntime *rt, QJSBeforeHostCall *hook)
+{
+    rt->embed.before_call = hook;
 }
 
 /* ---- memory ---- */
@@ -765,11 +791,37 @@ int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change)
     size_t *t = &rt->malloc_gc_threshold, now = rt->malloc_state.malloc_size;
 
     rt->embed.external += change;
-    if (change > 0)
-        *t = *t > now && *t - now > (size_t)change ? *t - (size_t)change : now;
-    else if (*t < SIZE_MAX / 2)
-        *t += (size_t)-change;
+    if (change > 0) {
+        size_t due = *t > now && *t - now > (size_t)change ? *t - (size_t)change : now;
+
+        if (*t > due) {
+            rt->embed.external_taken += *t - due;
+            *t = due;
+        }
+    } else if (*t < SIZE_MAX / 2) {
+        /* Only what was taken is given back. Otherwise memory that was announced while the threshold could not come down any further would move it
+           away for good, a step with every buffer that is freed. */
+        size_t back = (size_t)-change < rt->embed.external_taken ? (size_t)-change : rt->embed.external_taken;
+
+        rt->embed.external_taken -= back;
+        *t += back;
+    }
     return rt->embed.external;
+}
+
+void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook)
+{
+    rt->embed.zone_name = hook;
+}
+
+void JS_TimeZoneChanged(JSRuntime *rt)
+{
+    memset(&rt->tz_cache, 0, sizeof(rt->tz_cache));
+}
+
+size_t JS_GetBufferBytes(JSRuntime *rt)
+{
+    return rt->embed.buffer_bytes > 0 ? (size_t)rt->embed.buffer_bytes : 0;
 }
 
 void JS_SetHostEndsJobs(JSRuntime *rt, bool host_ends)
@@ -923,6 +975,8 @@ void JS_FreeJobQueue(JSRuntime *rt, QJSJobQueue *q)
                 JS_SetContextJobQueue(ctx, NULL);
         }
     }
+    if (rt->embed.finalizers == q)
+        rt->embed.finalizers = NULL;
     e = q->first;
     q->first = q->last = NULL;
     js_free_job_list(rt, e);
@@ -930,6 +984,13 @@ void JS_FreeJobQueue(JSRuntime *rt, QJSJobQueue *q)
         q->freed = true;
     else
         js_job_queue_delete(rt, q);
+}
+
+void JS_SetFinalizerQueue(JSRuntime *rt, QJSJobQueue *q, void (*wake)(JSRuntime *rt, void *opaque), void *opaque)
+{
+    rt->embed.finalizers = q;
+    rt->embed.wake_finalizers = wake;
+    rt->embed.wake_finalizers_opaque = opaque;
 }
 
 void JS_SetContextJobQueue(JSContext *ctx, QJSJobQueue *q)
@@ -1005,7 +1066,26 @@ static JSValue js_host_job(JSContext *ctx, JSJobEntry *e)
     return js_host_failed(ctx) ? JS_EXCEPTION : JS_UNDEFINED;
 }
 
+void JS_SetPromiseHookErrorHook(JSRuntime *rt, QJSJobErrorHook *hook, void *opaque)
+{
+    rt->embed.promise_hook_error = hook;
+    rt->embed.promise_hook_error_opaque = opaque;
+}
+
+static int js_run_jobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque);
+
 int JS_RunJobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque)
+{
+    JSStackFrame *outer = rt->embed.jobs_frame;
+    int ret;
+
+    rt->embed.jobs_frame = rt->current_stack_frame;
+    ret = js_run_jobs(rt, q, hook, opaque);
+    rt->embed.jobs_frame = outer;
+    return ret;
+}
+
+static int js_run_jobs(JSRuntime *rt, QJSJobQueue *q, QJSJobErrorHook *hook, void *opaque)
 {
     bool nested = q != NULL && q->running;
     int ret = 0, r;
@@ -1086,6 +1166,24 @@ void JS_SetContextPromiseHooks(JSContext *ctx, JSValueConst hooks[4])
     ctx->has_promise_hooks = any;
 }
 
+static bool js_is_overflow(JSContext *ctx, JSValueConst error)
+{
+    JSProperty *pr;
+    JSObject *p;
+    const char *text;
+    bool is;
+
+    if (!JS_IsObject(error))
+        return false;
+    p = JS_VALUE_GET_OBJ(error);
+    if (p->class_id != JS_CLASS_ERROR || !find_own_property(&pr, p, JS_ATOM_message) || !JS_IsString(pr->u.value))
+        return false;
+    text = JS_ToCString(ctx, pr->u.value);
+    is = text != NULL && strcmp(text, "Maximum call stack size exceeded") == 0;
+    JS_FreeCString(ctx, text);
+    return is;
+}
+
 /* Calls the context's function for the event. What it throws is dropped: there is nobody to give it to. */
 static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, int event, JSValueConst promise, JSValueConst parent)
 {
@@ -1099,8 +1197,16 @@ static __attribute__((noinline)) void js_context_promise_event(JSContext *ctx, i
     pending = JS_GetException(ctx);
     ret = JS_Call(ctx, f, JS_UNDEFINED, i == 0 ? 2 : 1, args);
     JS_FreeValue(ctx, f);
-    if (JS_IsException(ret) && !JS_IsTerminating(ctx->rt))
-        JS_FreeValue(ctx, JS_GetException(ctx));
+    if (JS_IsException(ret) && !JS_IsTerminating(ctx->rt)) {
+        ret = JS_GetException(ctx);
+        /* nobody catches it: it is reported as that of a job is. A hook that finds no room on the stack says nothing about the program,
+           which overflows by itself. */
+        if (ctx->rt->embed.promise_hook_error && !(ctx->rt->current_stack_frame && js_is_overflow(ctx, ret)))
+            ctx->rt->embed.promise_hook_error(ctx, ret, ctx->rt->embed.promise_hook_error_opaque);
+        else
+            JS_FreeValue(ctx, ret);
+        ret = JS_UNDEFINED;
+    }
     JS_FreeValue(ctx, ret);
     if (!JS_IsUninitialized(pending))
         JS_Throw(ctx, pending);
@@ -1170,6 +1276,8 @@ static inline int js_hook_done(JSContext *ctx, JSObject *p, const JSHostSaved *s
     return r;
 }
 
+#define JS_HOOK_TOO_DEEP(rt) js_check_stack_overflow(rt, 0)
+
 /* A prototype can lose its last reference while its hook runs: js_hook_done gives this one back. */
 #define JS_HOOK_ENTER(ctx, p, s) (js_dup(JS_MKPTR(JS_TAG_OBJECT, p)), js_host_enter(ctx, s))
 
@@ -1181,7 +1289,7 @@ static int js_hook_get(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst re
 
     if (!h->get || !JS_HOOK_ATOM(ctx, prop))
         return 0;
-    if (js_check_stack_overflow(ctx->rt, 0)) {
+    if (JS_HOOK_TOO_DEEP(ctx->rt)) {
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
@@ -1241,7 +1349,7 @@ static int js_hook_own(JSContext *ctx, JSObject *p, JSAtom prop, JSPropertyDescr
 
     if (!JS_HOOK_ATOM(ctx, prop))
         return 0;
-    if (js_check_stack_overflow(ctx->rt, 0)) {
+    if (JS_HOOK_TOO_DEEP(ctx->rt)) {
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
@@ -1303,6 +1411,23 @@ static int js_hook_define(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst
     return js_hook_done(ctx, p, &s, h->define(ctx, JS_MKPTR(JS_TAG_OBJECT, p), prop, val, getter, setter, flags));
 }
 
+/* The host left a definition or an assignment to the engine: 1 if the property that it says is there forbids it. */
+static int js_hook_forbids(JSContext *ctx, JSObject *p, JSAtom prop, JSValueConst val, int flags)
+{
+    JSPropertyDescriptor d;
+    int r;
+
+    if (!JS_HOOK_ATOM(ctx, prop) || find_own_property1(p, prop) != NULL)
+        return 0;
+    r = JS_GetOwnPropertyInternal(ctx, &d, p, prop);
+    if (r <= 0)
+        return r;
+    r = !(d.flags & JS_PROP_CONFIGURABLE) && (!check_define_prop_flags(d.flags, flags) ||
+        ((flags & JS_PROP_HAS_VALUE) && !(d.flags & (JS_PROP_WRITABLE | JS_PROP_GETSET)) && !js_same_value(ctx, d.value, val)));
+    js_free_desc(ctx, &d);
+    return r;
+}
+
 static int js_hook_delete(JSContext *ctx, JSObject *p, JSAtom prop)
 {
     const QJSInterceptors *h = js_hooks_of(p);
@@ -1325,7 +1450,7 @@ static int js_hook_names(JSContext *ctx, JSObject *p, int flags, JSPropertyEnum 
 
     if (!h->names)
         return 0;
-    if (js_check_stack_overflow(ctx->rt, 0)) {
+    if (JS_HOOK_TOO_DEEP(ctx->rt)) {
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
@@ -1368,7 +1493,7 @@ static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int str
 {
     JSObject *p = JS_VALUE_GET_OBJ(ctx->global_obj);
     JSRuntime *rt = ctx->rt;
-    int r = js_hook_set(ctx, p, prop, val, ctx->global_obj, strict);
+    int r = js_hook_set(ctx, p, prop, val, JS_UNDEFINED, strict); /* a name has no receiver, by which the host tells it from this.name */
 
     if (r != 0) {
         JS_FreeValue(ctx, val);
@@ -1427,7 +1552,8 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
     JSObject *p, *next;
     int r;
 
-    *out = JS_UNDEFINED;
+    if (out)
+        *out = JS_UNDEFINED;
     if (JS_IsObject(obj))
         p = JS_VALUE_GET_OBJ(obj);
     else if (JS_IsNull(obj) || JS_IsUndefined(obj))
@@ -1439,9 +1565,11 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
             js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
             r = JS_HasProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name);
             if (r > 0) {
-                *out = JS_GetPropertyInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name, obj, false);
-                if (JS_IsException(*out))
-                    r = -1;
+                if (out) {
+                    *out = JS_GetPropertyInternal(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name, obj, false);
+                    if (JS_IsException(*out))
+                        r = -1;
+                }
                 if (flags)
                     *flags = JS_PROP_C_W_E;
             }
@@ -1453,7 +1581,11 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
             return -1;
         if (r > 0) {
             if (flags)
-                *flags = d.flags & JS_PROP_C_W_E;
+                *flags = d.flags & (JS_PROP_C_W_E | JS_PROP_GETSET);
+            if (!out) {
+                js_free_desc(ctx, &d);
+                return 1;
+            }
             if (d.flags & JS_PROP_GETSET) {
                 JS_FreeValue(ctx, d.setter);
                 *out = JS_IsUndefined(d.getter) ? JS_UNDEFINED : JS_CallFree(ctx, d.getter, obj, 0, NULL);

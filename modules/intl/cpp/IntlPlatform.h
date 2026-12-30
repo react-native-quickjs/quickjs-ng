@@ -855,7 +855,9 @@ class PlatformDefaults : public Platform {
 };
 
 /// Installed by the platform layer during startup, before any JavaScript runs.
-void setPlatform(Platform *platform);
+void setPlatform(Platform *p);
+/** Called once, by the first platform(). */
+void setPlatformInstaller(void (*installer)());
 
 /**
  * The active platform. **Never null.**

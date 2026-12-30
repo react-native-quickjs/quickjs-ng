@@ -146,6 +146,7 @@ static bool js_store_set_length(QJSStore *s, size_t len)
 static void js_buffer_count(JSRuntime *rt, int64_t change)
 {
     rt->malloc_state.malloc_size += (size_t)change;
+    rt->embed.buffer_bytes += change;
     if (change > 0)
         js_drc_malloc_pressure(rt);
 }
@@ -402,8 +403,20 @@ void JS_GetViewInfo(JSValueConst view, QJSViewInfo *out)
 static JSValue js_new_view(JSContext *ctx, JSValueConst buffer, size_t offset, size_t length, int type, int argc)
 {
     JSValueConst args[3] = { buffer, JS_NewInt64(ctx, offset), argc == 3 ? JS_NewInt64(ctx, length) : JS_UNDEFINED };
+    JSArrayBuffer *abuf = js_buffer_of(buffer);
 
-    if (js_buffer_of(buffer) == NULL || type < -1 || type >= JS_TYPED_ARRAY_COUNT)
+    if (abuf != NULL && abuf->detached && offset == 0 && length == 0 && type >= -1 && type < JS_TYPED_ARRAY_COUNT) {
+        JSValue view;
+
+        /* A script cannot make one, an embedder can: an empty view of a buffer that is gone. */
+        args[2] = js_int32(0);
+        abuf->detached = false;
+        view = type < 0 ? js_dataview_constructor(ctx, JS_UNDEFINED, 3, args) :
+            js_typed_array_constructor(ctx, JS_UNDEFINED, 3, args, JS_CLASS_UINT8C_ARRAY + type);
+        abuf->detached = true;
+        return view;
+    }
+    if (abuf == NULL || type < -1 || type >= JS_TYPED_ARRAY_COUNT)
         return JS_ThrowTypeError(ctx, "not an ArrayBuffer, or no type of a view");
     if (offset > INT32_MAX || length > INT32_MAX)
         return JS_ThrowRangeError(ctx, "invalid offset or length");
@@ -472,6 +485,9 @@ struct QJSWasmModule {
 #endif
     uint8_t *bytes;
     size_t len;
+    bool js_string; /* as in JWModule */
+    char *consts;
+    size_t nconsts;
 };
 
 QJSWasmModule *JS_WasmModuleRef(QJSWasmModule *m)
@@ -485,6 +501,7 @@ void JS_WasmModuleUnref(QJSWasmModule *m)
     if (m == NULL || __atomic_fetch_sub(&m->refs, 1, __ATOMIC_ACQ_REL) != 1)
         return;
     free(m->bytes);
+    free(m->consts);
     free(m);
 }
 
@@ -527,6 +544,7 @@ static void js_wasm_module_gone(JWModule *m)
     s->m = NULL;
     m->shared = NULL;
     m->bytes = NULL; /* they are those of `s` */
+    m->consts = NULL;
     JS_WasmModuleUnref(s);
 }
 #endif
@@ -549,6 +567,9 @@ QJSWasmModule *JS_GetWasmModule(JSContext *ctx, JSValueConst obj)
         s->rt = ctx->rt;
         s->bytes = m->bytes;
         s->len = m->len;
+        s->js_string = m->js_string;
+        s->consts = m->consts;
+        s->nconsts = m->nconsts;
         m->shared = s;
     }
     return m->shared;
@@ -580,6 +601,16 @@ JSValue JS_NewWasmModuleObject(JSContext *ctx, QJSWasmModule *s)
         m = jw_module_new(ctx, p, (uint32_t)s->len, "WebAssembly.Module()");
         if (m == NULL)
             return JS_EXCEPTION;
+        m->js_string = s->js_string;
+        if (s->consts != NULL) {
+            m->consts = malloc(s->nconsts + 1);
+            if (m->consts == NULL) {
+                jw_module_put(ctx->rt, m);
+                return JS_ThrowOutOfMemory(ctx);
+            }
+            memcpy(m->consts, s->consts, s->nconsts + 1);
+            m->nconsts = s->nconsts;
+        }
     }
     v = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
     if (JS_IsException(v))

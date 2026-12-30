@@ -25,6 +25,14 @@ static void jit_rx_drop(JSJit *J, int all);
 /* Every runtime's JIT in this process: some functions of the C API change an object without naming its runtime. */
 static pthread_mutex_t js_jit_all_lock = PTHREAD_MUTEX_INITIALIZER;
 static JSJit *js_jit_all;
+#if QJS_EMBED
+static const char *js_jit_perf_dir;
+
+void JS_SetJITPerfMap(const char *dir)
+{
+    JS_RELAXED_STORE(js_jit_perf_dir, dir);
+}
+#endif
 
 /*
  * How deep compiled code may go on the C stack. The interpreter keeps its frames elsewhere, so a recursion that is too deep for compiled
@@ -72,6 +80,24 @@ static void js_jit_set_limit(JSRuntime *rt)
     }
 #endif
 }
+
+#if QJS_EMBED
+/* A function that has no code yet never gets any. */
+static void js_jit_never(JSRuntime *rt, JSValueConst func)
+{
+    JSFunctionBytecode *b;
+    JSJitFn *jf;
+
+    if (rt->jit == NULL || !JS_IsObject(func) || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+        return;
+    b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
+    jf = jit_fn(rt, b);
+    if (jf != NULL && jf->state == JIT_COLD && !jf->base_tried) {
+        jf->state = JIT_REFUSED;
+        js_jit_set_tab(rt, b);
+    }
+}
+#endif
 
 /* The runtime belongs to this thread now. */
 static void js_jit_here(JSRuntime *rt)
@@ -255,6 +281,11 @@ static void js_jit_new(JSRuntime *rt)
 #endif
     {
         const char *dir = js_env("QJS_JIT_PERFMAP");    /* the directory perf looks in */
+
+#if QJS_EMBED
+        if (dir == NULL)
+            dir = JS_RELAXED_LOAD(js_jit_perf_dir);
+#endif
 
         if (dir != NULL && *dir == '/') {
             char name[512];

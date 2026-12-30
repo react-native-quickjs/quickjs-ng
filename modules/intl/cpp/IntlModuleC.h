@@ -38,6 +38,20 @@ void qjs_intl_install(struct JSContext *ctx);
  */
 void qjs_intl_install_desktop_platform(void);
 
+/** The same when Intl is used for the first time: the program starts without
+ *  opening ICU. */
+void qjs_intl_install_desktop_platform_lazily(void);
+
+/** The program changed its time zone, for example the variable TZ. */
+void qjs_intl_time_zone_changed(void);
+
+/**
+ * The name of the local time zone at `ms` (from 1970) in US English, as in
+ * "Central European Summer Time". The desktop platform only. 0 without ICU,
+ * else the length of the UTF-8 text in `out`.
+ */
+size_t qjs_intl_time_zone_name(double ms, char *out, size_t size);
+
 /**
  * `mini` and `compressed`: other language data than what is linked in, written
  * by icu/pack.mjs, for example a file with all languages for a program built

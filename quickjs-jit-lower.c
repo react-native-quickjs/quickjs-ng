@@ -14,6 +14,10 @@
 #if QJS_JIT
 #include "quickjs-jit-asm.h"
 
+#ifndef QJS_EMBED
+#define QJS_EMBED 0
+#endif
+
 /* ---- labels ---- */
 
 void ja_bytes(JAsm *A, const void *p, uint32_t n)
@@ -289,6 +293,22 @@ static const uint8_t *flat_const(L *l, uint32_t n)
     s = (const uint8_t *)(uintptr_t)(l->g->consts.v[x->aux] & 0xffffffffffffull);
     memcpy(&kind, s + l->lay->off_str_kind, 2);
     return kind & l->lay->str_other ? NULL : s;
+}
+
+/* The register `v` of the double `n`, for a store into a typed array; else JF_S0 has it as that keeps it. */
+static int stored(L *l, uint32_t n, int v)
+{
+    const JNode *x = jj_at(l->g, n);
+
+    if (!QJS_EMBED || x->op == J_I32_TO_F64 || x->op == J_U32_TO_F64)
+        return v;
+    if (jj_is_const(x)) {
+        uint64_t bits = const_bits(l, jj_at(l->g, n));
+
+        if ((bits & ~((uint64_t)1 << 63)) <= 0x7ff0000000000000ull)
+            return v;
+    }
+    return ja_fstored(&l->A, JF_S0, v);
 }
 
 static int fpr(L *l, uint32_t n, int scratch)
@@ -5610,7 +5630,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
 
         ja_lea(A, JR_S1, gp(l, x->in[0], JR_S0), gp(l, x->in[1], JR_S1), 0, 0);
         if (kind >= TA_F32) {
-            v = fpr(l, x->in[2], JF_S1);
+            v = stored(l, x->in[2], fpr(l, x->in[2], JF_S1));
             if (kind == TA_F64 && !swap) {
                 ja_fst(A, v, JR_S1, 0);
                 break;
@@ -5667,7 +5687,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
                 v = fpr(l, x->in[2], JF_S1);
                 a = gp(l, x->in[0], JR_S0);
             }
-            ja_fstx(A, x->aux == TA_F32, v, a, b);
+            ja_fstx(A, x->aux == TA_F32, stored(l, x->in[2], v), a, b);
         } else {
             int v = l->al->loc[x->in[2]].reg;
 
@@ -6198,10 +6218,12 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     }
     case J_VLD: case J_VST: {
-        int st = x->op == J_VST;
+        int st = x->op == J_VST, way = (int)(x->aux >> 24 & 31), r = st ? fpr(l, x->in[1], JF_S1) : fdst(l, n, JF_S0);
 
+        if (QJS_EMBED && st && !l->g->cabi && (way == VK_F32X2 || (way == VK_FULL && x->aux >> 29 == 3)))
+            r = ja_fstored(A, JF_S0, r);
         a = gp(l, x->in[0], JR_S0);
-        ja_vway(A, st, (int)(x->aux >> 24 & 31), st ? fpr(l, x->in[1], JF_S0) : fdst(l, n, JF_S0), a, gp(l, x->in[1 + st], JR_S1), (int)(x->aux >> 29),
+        ja_vway(A, st, way, r, a, gp(l, x->in[1 + st], JR_S1), (int)(x->aux >> 29),
                 (int32_t)(x->aux << 8) >> 8);
         break;
     }
@@ -7385,3 +7407,4 @@ const uint8_t *jj_shared(JJArena *a, const JJLayout *lay, uint32_t key, uint32_t
     return l->A.buf;
 }
 #endif /* QJS_JIT */
+

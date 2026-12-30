@@ -31,6 +31,13 @@
 #include <sys/time.h>
 #endif
 
+#ifndef QJS_EMBED
+#define QJS_EMBED 0
+#endif
+#if QJS_EMBED
+#include "quickjs-embed.h"
+#endif
+
 typedef struct Json Json;
 typedef struct QJSCDPSession Session;
 
@@ -274,6 +281,7 @@ struct QJSCDPAgent {
   Context **contexts;
   int ncontexts;
   Context *gone; /* taken out, but a call may still hold them */
+  Context *collected; /* without a context: the engine freed it */
   Script **scripts;
   int nscripts;
   bool knows;        /* the scripts there are */
@@ -288,6 +296,7 @@ struct QJSCDPAgent {
   Message **messages;
   int nmessages;
   bool keep_messages;
+  int paused_depth; /* of the stack when it paused: a session of the program itself has its own functions on top of it */
   JSValue kind_key, stack_key;
   int exception_id;
   Throw thrown;
@@ -754,6 +763,21 @@ static void handle_message(
 
 /* ---- agents ---- */
 
+/* The engine frees a context, so no value of it is held here. */
+static void on_context_freed(const JSContext *ctx, void *opaque) {
+  QJSCDPAgent *agent = opaque;
+  for (int i = 0; i < agent->ncontexts; i++) {
+    Context *c = agent->contexts[i];
+    if (c->ctx != ctx) continue;
+    memmove(agent->contexts + i, agent->contexts + i + 1,
+            sizeof(Context *) * (size_t)(--agent->ncontexts - i));
+    c->ctx = NULL;
+    c->next_gone = agent->collected;
+    agent->collected = c;
+    return;
+  }
+}
+
 QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
   static _Atomic long long last_isolate; /* agents of other threads count too */
   QJSCDPAgent *agent = calloc(1, sizeof(*agent));
@@ -775,6 +799,7 @@ QJSCDPAgent *qjs_cdp_new_agent(JSRuntime *rt, const QJSCDPClient *client) {
   JS_SetDebugScriptHandler(rt, on_script, agent);
   JS_SetDebugInterruptHandler(rt, on_interrupt, agent);
   JS_SetDebugMemoryHandler(rt, on_memory, agent);
+  JS_SetDebugContextHandler(rt, on_context_freed, agent);
   return agent;
 }
 
@@ -791,6 +816,10 @@ static void free_context(QJSCDPAgent *agent, Context *c) {
 
 static void sweep_contexts(QJSCDPAgent *agent) {
   Context *c;
+  while (agent->dead && (c = agent->collected) != NULL) {
+    agent->collected = c->next_gone;
+    free_context(agent, c);
+  }
   while ((c = agent->gone) != NULL) {
     JSContext *ctx = c->ctx;
     agent->gone = c->next_gone;
@@ -829,6 +858,9 @@ int qjs_cdp_context_created(
   }
   agent->contexts[agent->ncontexts++] = c;
   if (agent->tracing) JS_SetDebugTraceHandler(ctx, on_statement, agent);
+#if QJS_EMBED
+  if (agent->ncontexts == 1) JS_TellOfScripts(ctx, on_script, agent);
+#endif
   update_armed(agent);
   watch_exceptions(agent);
   enter(agent);
@@ -841,6 +873,31 @@ int qjs_cdp_context_created(
   if (agent->knows) JS_ListKeptScripts(ctx, on_script, agent);
   leave(agent);
   return id;
+}
+
+void qjs_cdp_make_stops(QJSCDPAgent *agent) {
+  if (agent->tracing || agent->dead) return;
+  agent->tracing = true;
+  for (int i = 0; i < agent->ncontexts; i++)
+    JS_SetDebugTraceHandler(agent->contexts[i]->ctx, on_statement, agent);
+  update_armed(agent);
+}
+
+void qjs_cdp_contexts_collected(QJSCDPAgent *agent) {
+  Context *c;
+  enter(agent);
+  while (!agent->dead && (c = agent->collected) != NULL) {
+    agent->collected = c->next_gone;
+    EACH_SESSION(s, agent, c->group) {
+      if (s->shared || !s->runtime_enabled || !reported(s, c->id)) continue;
+      Json *p = json_object();
+      json_set_int(p, "executionContextId", c->id);
+      json_set_string(p, "executionContextUniqueId", c->unique);
+      send_event(s, "Runtime.executionContextDestroyed", p);
+    }
+    free_context(agent, c);
+  }
+  leave(agent);
 }
 
 static void unhook(JSContext *ctx) {
@@ -1406,6 +1463,7 @@ void qjs_cdp_free(QJSCDPAgent *agent) {
   JS_SetDebugRunEndHandler(agent->rt, NULL, NULL);
   JS_SetDebugInterruptHandler(agent->rt, NULL, NULL);
   JS_SetDebugMemoryHandler(agent->rt, NULL, NULL);
+  JS_SetDebugContextHandler(agent->rt, NULL, NULL);
   JS_RestoreMemoryLimit(agent->rt);
   JS_SetDebugPromiseHook(agent->rt, NULL, NULL);
   for (Session *s = agent->sessions; s; s = s->next) close_session(s);

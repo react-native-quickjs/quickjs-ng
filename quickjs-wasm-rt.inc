@@ -298,7 +298,7 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
     msg = JS_NewString(ctx, buf);
     if (JS_IsException(msg))
         return msg;
-    obj = JS_NewObjectProtoClass(ctx, ctx->class_proto[ctx->rt->wasm->cls[cls]], JS_CLASS_ERROR);
+    obj = js_new_error_object(ctx, ctx->class_proto[ctx->rt->wasm->cls[cls]]);
     if (JS_IsException(obj)) {
         JS_FreeValue(ctx, msg);
         return obj;
@@ -532,11 +532,19 @@ static __attribute__((noreturn)) void jw_unwind(JSRuntime *rt)
 static void js_wasm_set_trap(JSValueConst err)
 {
     if (JS_GetClassID(err) == JS_CLASS_ERROR)
+#if QJS_EMBED
+        js_error_set_trap(err);
+#else
         JS_VALUE_GET_OBJ(err)->holey = 1;
+#endif
 }
 static int jw_never_caught(JSValueConst err)
 {
+#if QJS_EMBED
+    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || js_error_is_trap(err));
+#else
     return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_VALUE_GET_OBJ(err)->holey);
+#endif
 }
 
 /* Where an exception goes that a call throws which returns to `ret`: the call has an instruction behind it that says so (ja_wpad), or NULL. */
@@ -4201,6 +4209,135 @@ static int jw_take_import(JSContext *ctx, JWInstance *in, const JWImport *im, JS
     }
 }
 
+/* ---- the functions of wasm:js-string ---- */
+
+static const char *const jw_string_names[] = { "cast", "test", "fromCharCode", "fromCodePoint", "charCodeAt", "codePointAt", "length", "concat",
+                                               "substring", "equals", "compare" };
+enum { JWX_CAST, JWX_TEST, JWX_FROM_CHAR, JWX_FROM_POINT, JWX_CHAR_AT, JWX_POINT_AT, JWX_LENGTH, JWX_CONCAT, JWX_SUBSTRING, JWX_EQUALS, JWX_COMPARE };
+
+/* 0: the program has to give it; -1: a string constant; else a function of jw_string_names, from 1 */
+static int jw_builtin_import(const JWModule *m, uint32_t i)
+{
+    const JWImport *im = &m->imports[i];
+    const char *mod = (const char *)m->bytes + im->mod.off, *name = (const char *)m->bytes + im->name.off;
+    uint32_t k;
+
+    if (m->consts != NULL && im->kind == JWK_GLOBAL && im->mod.len == m->nconsts && !memcmp(mod, m->consts, m->nconsts))
+        return -1;
+    if (!m->js_string || im->kind != JWK_FUNC || im->mod.len != 14 || memcmp(mod, "wasm:js-string", 14))
+        return 0;
+    for (k = 0; k < countof(jw_string_names); k++) {
+        if (im->name.len == strlen(jw_string_names[k]) && !memcmp(name, jw_string_names[k], im->name.len))
+            return (int)k + 1;
+    }
+    return 0;
+}
+
+static JSValue jw_flat(JSContext *ctx, JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE ? js_linearize_string_rope(ctx, v) : js_dup(v);
+}
+
+static JSValue jw_string_function(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
+{
+    const bool is_string = JS_IsString(argv[0]);
+    uint32_t c, len, from, to;
+    JSValue s, r;
+    JSString *p;
+
+    (void)this_val;
+    (void)argc;
+    switch (magic) {
+    case JWX_TEST:
+        return js_int32(is_string);
+    case JWX_FROM_CHAR:
+    case JWX_FROM_POINT: {
+        uint16_t u[2];
+
+        if (JS_ToUint32(ctx, &c, argv[0]))
+            return JS_EXCEPTION;
+        if (magic == JWX_FROM_CHAR || c < 0x10000) {
+            u[0] = (uint16_t)c;
+            return js_new_string16_len(ctx, u, 1);
+        }
+        if (c > 0x10FFFF)
+            return jw_throw(ctx, JO_RUNTIME_ERROR, "Invalid code point %d", (int)c), JS_EXCEPTION;
+        u[0] = get_hi_surrogate(c);
+        u[1] = get_lo_surrogate(c);
+        return js_new_string16_len(ctx, u, 2);
+    }
+    case JWX_EQUALS:
+        if (JS_IsNull(argv[0]) || JS_IsNull(argv[1])) {
+            if ((JS_IsNull(argv[0]) || is_string) && (JS_IsNull(argv[1]) || JS_IsString(argv[1])))
+                return js_int32(JS_IsNull(argv[0]) && JS_IsNull(argv[1]));
+        }
+        /* fall through */
+    case JWX_COMPARE:
+    case JWX_CONCAT:
+        if (!JS_IsString(argv[1]))
+            goto no_string;
+        break;
+    default:
+        break;
+    }
+    if (!is_string) {
+no_string:
+        jw_throw(ctx, JO_RUNTIME_ERROR, "illegal cast");
+        return JS_EXCEPTION;
+    }
+    switch (magic) {
+    case JWX_CAST:
+        return js_dup(argv[0]);
+    case JWX_CONCAT:
+        return JS_ConcatString(ctx, js_dup(argv[0]), js_dup(argv[1]));
+    case JWX_EQUALS:
+        return js_int32(JS_IsStrictEqual(ctx, argv[0], argv[1]));
+    }
+    s = jw_flat(ctx, argv[0]);
+    if (JS_IsException(s))
+        return s;
+    p = JS_VALUE_GET_STRING(s);
+    len = p->len;
+    r = JS_EXCEPTION;
+    switch (magic) {
+    case JWX_LENGTH:
+        r = js_int32((int)len);
+        break;
+    case JWX_CHAR_AT:
+    case JWX_POINT_AT:
+        if (JS_ToUint32(ctx, &from, argv[1]))
+            break;
+        if (from >= len) {
+            r = js_int32(-1);
+            break;
+        }
+        c = string_get(p, from);
+        if (magic == JWX_POINT_AT && is_hi_surrogate(c) && from + 1 < len && is_lo_surrogate(string_get(p, from + 1)))
+            c = from_surrogate(c, string_get(p, from + 1));
+        r = js_int32((int)c);
+        break;
+    case JWX_SUBSTRING:
+        if (JS_ToUint32(ctx, &from, argv[1]) || JS_ToUint32(ctx, &to, argv[2]))
+            break;
+        to = to > len ? len : to;
+        r = from >= to ? js_empty_string(ctx->rt) : js_sub_string(ctx, p, (int)from, (int)to);
+        break;
+    default: {
+        JSValue o = jw_flat(ctx, argv[1]);
+
+        if (JS_IsException(o))
+            break;
+        const int d = js_string_compare(p, JS_VALUE_GET_STRING(o));
+
+        JS_FreeValue(ctx, o);
+        r = js_int32(d < 0 ? -1 : d > 0);
+        break;
+    }
+    }
+    JS_FreeValue(ctx, s);
+    return r;
+}
+
 /* Make an instance. */
 static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports, JSValueConst new_target)
 {
@@ -4212,7 +4349,9 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
 
     if (!JS_IsUndefined(imports) && !JS_IsObject(imports))
         return JS_ThrowTypeError(ctx, "WebAssembly.Instance(): Argument 1 must be an object");
-    if (m->nimports != 0 && JS_IsUndefined(imports))
+    for (i = 0; i < m->nimports && jw_builtin_import(m, i); i++)
+        ;
+    if (i < m->nimports && JS_IsUndefined(imports))
         return JS_ThrowTypeError(ctx, "WebAssembly.Instance(): Imports argument must be present and must be an object");
     if (jw_sigs(rt, m))
         return JS_ThrowOutOfMemory(ctx);
@@ -4238,6 +4377,21 @@ static JSValue jw_instantiate(JSContext *ctx, JWModule *m, JSValueConst imports,
     /* reading runs anything: all of it is done before something is made that is not complete yet */
     for (; n < m->nimports; n++) {
         const JWImport *im = &m->imports[n];
+        const int own = jw_builtin_import(m, n);
+
+        if (own) {
+            vals[n] = own < 0 ? JS_NewStringLen(ctx, (const char *)m->bytes + im->name.off, im->name.len) :
+                JS_NewCFunctionMagic(ctx, jw_string_function, jw_string_names[own - 1], 3, JS_CFUNC_generic_magic, own - 1);
+            if (JS_IsException(vals[n])) {
+                vals[n] = JS_UNDEFINED;
+                goto done;
+            }
+            if (jw_check_import(ctx, m, n, vals[n])) {
+                n++;
+                goto done;
+            }
+            continue;
+        }
         JSAtom a = JS_NewAtomLen(ctx, (const char *)m->bytes + im->mod.off, im->mod.len);
         JSValue o;
 
@@ -4340,17 +4494,89 @@ JS_RARE_END
 
 static JSValue jw_not_a(JSContext *ctx, const char *what) { return JS_ThrowTypeError(ctx, "Receiver is not a WebAssembly.%s", what); }
 
+/* The options of a compilation: { builtins: ["js-string"], importedStringConstants: "name" } */
+static int jw_get_options(JSContext *ctx, JSValueConst options, int *js_string, JSValue *consts)
+{
+    JSValue v, e;
+    int64_t len, i;
+
+    *js_string = 0;
+    *consts = JS_UNDEFINED;
+    if (!JS_IsObject(options))
+        return 0;
+    v = JS_GetPropertyStr(ctx, options, "builtins");
+    if (JS_IsException(v))
+        return -1;
+    if (JS_IsObject(v)) {
+        if (JS_GetLength(ctx, v, &len)) {
+            JS_FreeValue(ctx, v);
+            return -1;
+        }
+        for (i = 0; i < len; i++) {
+            const char *str;
+
+            e = JS_GetPropertyInt64(ctx, v, i);
+            str = JS_IsException(e) ? NULL : JS_ToCString(ctx, e);
+            JS_FreeValue(ctx, e);
+            if (str == NULL) {
+                JS_FreeValue(ctx, v);
+                return -1;
+            }
+            *js_string |= !strcmp(str, "js-string");
+            JS_FreeCString(ctx, str);
+        }
+    }
+    JS_FreeValue(ctx, v);
+    v = JS_GetPropertyStr(ctx, options, "importedStringConstants");
+    if (JS_IsException(v))
+        return -1;
+    if (JS_IsString(v))
+        *consts = v;
+    else
+        JS_FreeValue(ctx, v);
+    return 0;
+}
+
+static int jw_set_options(JSContext *ctx, JWModule *m, int js_string, JSValueConst consts)
+{
+    m->js_string = js_string;
+    if (JS_IsString(consts)) {
+        size_t n;
+        const char *str = JS_ToCStringLen(ctx, &n, consts);
+
+        if (str == NULL)
+            return -1;
+        m->consts = malloc(n + 1);
+        if (m->consts != NULL)
+            memcpy(m->consts, str, n + 1);
+        m->nconsts = n;
+        JS_FreeCString(ctx, str);
+        if (m->consts == NULL) {
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static JSValue js_wasm_module_ctor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv)
 {
+    JSValue consts;
+    int js_string;
+
     uint8_t *p;
     uint32_t n;
     JWModule *m;
     JSValue v;
 
-    (void)argc;
-    if (!jw_may_compile(ctx, "WebAssembly.Module()") || jw_bytes(ctx, argv[0], &p, &n, "WebAssembly.Module()") || (m = jw_module_new(ctx, p, n, "WebAssembly.Module()")) == NULL)
+    if (!jw_may_compile(ctx, "WebAssembly.Module()") || jw_get_options(ctx, argc > 1 ? argv[1] : JS_UNDEFINED, &js_string, &consts))
         return JS_EXCEPTION;
-    v = jw_object(ctx, new_target, JO_MODULE, m);
+    if (jw_bytes(ctx, argv[0], &p, &n, "WebAssembly.Module()") || (m = jw_module_new(ctx, p, n, "WebAssembly.Module()")) == NULL) {
+        JS_FreeValue(ctx, consts);
+        return JS_EXCEPTION;
+    }
+    v = jw_set_options(ctx, m, js_string, consts) ? JS_EXCEPTION : jw_object(ctx, new_target, JO_MODULE, m);
+    JS_FreeValue(ctx, consts);
     if (JS_IsException(v))
         jw_module_put(ctx->rt, m);
     return v;
@@ -4433,7 +4659,7 @@ static JSValue js_wasm_module_list(JSContext *ctx, JSValueConst this_val, int ar
     const char *name = NULL;
     size_t len = 0;
     JSValue list;
-    uint32_t i, n;
+    uint32_t i, n, k;
     int r = 0;
 
     (void)this_val;
@@ -4453,11 +4679,13 @@ static JSValue js_wasm_module_list(JSContext *ctx, JSValueConst this_val, int ar
         r = jw_custom(ctx, m, list, name, len);
     } else {
         n = magic == JWL_EXPORTS ? m->nexports : m->nimports;
-        for (i = 0; i < n && r == 0; i++) {
+        for (i = k = 0; i < n && r == 0; i++) {
+            if (magic == JWL_IMPORTS && jw_builtin_import(m, i))
+                continue;
             JSValue v = magic == JWL_EXPORTS ? jw_describe(ctx, m, NULL, m->exports[i].name, m->exports[i].kind)
                                              : jw_describe(ctx, m, &m->imports[i].mod, m->imports[i].name, m->imports[i].kind);
 
-            r = JS_IsException(v) || JS_DefinePropertyValueUint32(ctx, list, i, v, JS_PROP_C_W_E) < 0 ? -1 : 0;
+            r = JS_IsException(v) || JS_DefinePropertyValueUint32(ctx, list, k++, v, JS_PROP_C_W_E) < 0 ? -1 : 0;
         }
     }
     if (name != NULL)
@@ -4984,13 +5212,20 @@ static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc,
     return js_bool(ok);
 }
 
-enum { JWJ_COMPILE, JWJ_INSTANTIATE };
+enum { JWJ_COMPILE, JWJ_INSTANTIATE, JWJ_STREAMING = 2 /* with one of these */ };
+
+static const char *jw_what(int kind)
+{
+    static const char *const names[] = { "WebAssembly.compile()", "WebAssembly.instantiate()", "WebAssembly.compileStreaming()",
+                                         "WebAssembly.instantiateStreaming()" };
+    return names[kind & 3];
+}
 
 JS_RARE_BEGIN
 /* The result of a promise: a module, { module, instance }, or an instance of the module that was given. */
-static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValueConst imports)
+static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValueConst imports, int js_string, JSValueConst consts)
 {
-    const char *what = kind == JWJ_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
+    const char *what = jw_what(kind);
     JWModule *m;
     JSValue mod, inst, o;
     uint8_t *p;
@@ -4998,7 +5233,8 @@ static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValue
 
     if (!jw_may_compile(ctx, what) || jw_bytes(ctx, src, &p, &n, what) || (m = jw_module_new(ctx, p, n, what)) == NULL)
         return JS_EXCEPTION;
-    mod = jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
+    kind &= 1;
+    mod = jw_set_options(ctx, m, js_string, consts) ? JS_EXCEPTION : jw_object(ctx, JS_UNDEFINED, JO_MODULE, m);
     if (JS_IsException(mod)) {
         jw_module_put(ctx->rt, m);
         return mod;
@@ -5024,10 +5260,10 @@ static JSValue jw_job_result(JSContext *ctx, int kind, JSValueConst src, JSValue
     return JS_EXCEPTION;
 }
 
-/* argv: resolve, reject, the bytes, the imports, the kind */
+/* argv: resolve, reject, the bytes, the imports, the kind, and what jw_get_options gave */
 static JSValue jw_job(JSContext *ctx, int argc, JSValueConst *argv)
 {
-    JSValue v = jw_job_result(ctx, JS_VALUE_GET_INT(argv[4]), argv[2], argv[3]), r;
+    JSValue v = jw_job_result(ctx, JS_VALUE_GET_INT(argv[4]), argv[2], argv[3], JS_VALUE_GET_INT(argv[5]), argv[6]), r;
     int bad = JS_IsException(v);
 
     (void)argc;
@@ -5042,17 +5278,18 @@ static JSValue jw_job(JSContext *ctx, int argc, JSValueConst *argv)
 
 static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
 {
-    JSValue funcs[2], promise, src = JS_UNDEFINED, r;
-    JSValueConst imports = argc > 1 ? argv[1] : JS_UNDEFINED, args[5];
-    const char *what = magic == JWJ_COMPILE ? "WebAssembly.compile()" : "WebAssembly.instantiate()";
-    int ok = 0;
+    const bool compiles = (magic & 1) == JWJ_COMPILE;
+    JSValue funcs[2], promise, src = JS_UNDEFINED, r, consts = JS_UNDEFINED;
+    JSValueConst imports = argc > 1 && !compiles ? argv[1] : JS_UNDEFINED, options = argc > 2 - compiles ? argv[2 - compiles] : JS_UNDEFINED, args[7];
+    const char *what = jw_what(magic);
+    int ok = 0, js_string = 0;
 
     (void)this_val;
     promise = JS_NewPromiseCapability(ctx, funcs);
     if (JS_IsException(promise))
         return promise;
-    if (magic == JWJ_INSTANTIATE && !JS_IsUndefined(imports) && !JS_IsObject(imports)) {
-        JS_ThrowTypeError(ctx, "WebAssembly.instantiate(): Argument 1 must be an object");
+    if (!compiles && !JS_IsUndefined(imports) && !JS_IsObject(imports)) {
+        JS_ThrowTypeError(ctx, "%s: Argument 1 must be an object", what);
     } else if (magic == JWJ_INSTANTIATE && JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]) != NULL) {
         /* the imports are read before the call returns, and there is nothing to wait for behind that */
         JSValue in = jw_instantiate(ctx, JS_GetOpaque(argv[0], ctx->rt->wasm->cls[JO_MODULE]), imports, JS_UNDEFINED);
@@ -5077,7 +5314,7 @@ static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JS
         uint32_t n;
 
         /* what the caller does with the bytes from now on is not seen */
-        if (jw_bytes(ctx, argv[0], &p, &n, what) == 0) {
+        if (jw_get_options(ctx, options, &js_string, &consts) == 0 && jw_bytes(ctx, argv[0], &p, &n, what) == 0) {
             src = JS_NewArrayBufferCopy(ctx, p, n);
             free(p);
             ok = !JS_IsException(src);
@@ -5089,7 +5326,9 @@ static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JS
         args[2] = src;
         args[3] = imports;
         args[4] = js_int32(magic);
-        ok = JS_EnqueueJob(ctx, jw_job, 5, args) == 0;
+        args[5] = js_int32(js_string);
+        args[6] = consts;
+        ok = JS_EnqueueJob(ctx, jw_job, 7, args) == 0;
     }
     if (!ok) {
         JSValue e = JS_GetException(ctx);
@@ -5099,17 +5338,29 @@ static JSValue js_wasm_async(JSContext *ctx, JSValueConst this_val, int argc, JS
         JS_FreeValue(ctx, r);
     }
     JS_FreeValue(ctx, src);
+    JS_FreeValue(ctx, consts);
     JS_FreeValue(ctx, funcs[0]);
     JS_FreeValue(ctx, funcs[1]);
     return promise;
 }
+
+#if QJS_EMBED
+JSValue JS_WasmFromStream(JSContext *ctx, bool instantiate, JSValueConst bytes, JSValueConst imports, JSValueConst options)
+{
+    JSValueConst argv[3] = { bytes, instantiate ? imports : options, options };
+
+    if (ctx->rt->wasm == NULL)
+        return JS_ThrowTypeError(ctx, "the context has no WebAssembly");
+    return js_wasm_async(ctx, JS_UNDEFINED, instantiate ? 3 : 2, argv, JWJ_STREAMING | (instantiate ? JWJ_INSTANTIATE : JWJ_COMPILE));
+}
+#endif
 
 /* The bytes of a response are there. data: the imports */
 static JSValue jw_on_bytes(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValueConst *data)
 {
     (void)this_val;
     (void)argc;
-    return jw_job_result(ctx, magic, argv[0], data[0]);
+    return jw_job_result(ctx, magic | JWJ_STREAMING, argv[0], data[0], 0, JS_UNDEFINED);
 }
 
 /* Is the type the response came with application/wasm? 1 also when it has no headers to ask. */
@@ -5551,6 +5802,41 @@ int JS_SetWasmCache(JSRuntime *rt, const JSWasmCache *cache) { (void)rt; (void)c
 #endif
 
 JS_RARE_BEGIN
+/* %AbstractModuleSource%, which WebAssembly.Module extends */
+static JSValue js_wasm_module_source(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    (void)this_val;
+    (void)argc;
+    (void)argv;
+    return JS_ThrowTypeError(ctx, "AbstractModuleSource is not a constructor");
+}
+
+static JSValue js_wasm_module_source_tag(JSContext *ctx, JSValueConst this_val)
+{
+    return JS_GetOpaque(this_val, ctx->rt->wasm->cls[JO_MODULE]) != NULL ? JS_NewString(ctx, "WebAssembly.Module") : JS_UNDEFINED;
+}
+
+static const JSCFunctionListEntry js_wasm_module_source_proto[] = {
+    JS_CGETSET_DEF("[Symbol.toStringTag]", js_wasm_module_source_tag, NULL),
+};
+
+static JSValue jw_module_source(JSContext *ctx)
+{
+    JSValue f = JS_NewCFunction2(ctx, js_wasm_module_source, "AbstractModuleSource", 0, JS_CFUNC_constructor_or_func, 0), proto = JS_NewObject(ctx);
+
+    if (JS_IsException(f) || JS_IsException(proto) || JS_SetPropertyFunctionList(ctx, proto, js_wasm_module_source_proto, 1) ||
+        JS_DefinePropertyValueStr(ctx, proto, "constructor", js_dup(f), JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0) {
+        JS_FreeValue(ctx, proto);
+        JS_FreeValue(ctx, f);
+        return JS_EXCEPTION;
+    }
+    if (JS_DefinePropertyValueStr(ctx, f, "prototype", proto, 0) < 0) {
+        JS_FreeValue(ctx, f);
+        return JS_EXCEPTION;
+    }
+    return f;
+}
+
 int JS_AddIntrinsicWebAssembly(JSContext *ctx)
 {
     static const struct {
@@ -5588,8 +5874,13 @@ int JS_AddIntrinsicWebAssembly(JSContext *ctx)
     if (JS_SetPropertyFunctionList(ctx, ns, js_wasm_funcs, countof(js_wasm_funcs)))
         goto fail;
     for (i = 0; i < JO_FUNC; i++) {
-        v = JS_NewCConstructor(ctx, (int)rt->wasm->cls[i], classes[i].name, classes[i].ctor, 1 + (i == JO_EXCEPTION), JS_CFUNC_constructor, 0, JS_UNDEFINED,
+        JSValue parent = i == JO_MODULE ? jw_module_source(ctx) : JS_UNDEFINED;
+
+        if (JS_IsException(parent))
+            goto fail;
+        v = JS_NewCConstructor(ctx, (int)rt->wasm->cls[i], classes[i].name, classes[i].ctor, 1 + (i == JO_EXCEPTION), JS_CFUNC_constructor, 0, parent,
                                classes[i].stat, classes[i].nstat, classes[i].proto, classes[i].nproto, JS_NEW_CTOR_NO_GLOBAL);
+        JS_FreeValue(ctx, parent);
         if (JS_IsException(v) ||
             JS_DefinePropertyValueStr(ctx, ns, classes[i].name, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE) < 0)
             goto fail;
