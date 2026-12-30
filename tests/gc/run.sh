@@ -41,8 +41,6 @@ often() {
     echo "QJS_NONURSERY=1 QJS_GC_PIECES=1000|rests|$RUN rests.js x 0"
     for w in maps regs; do echo "QJS_NONURSERY=1 QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at free|$RUN goes-while-garbage-waits.js $w free"; done
     for a in pieces busy; do for m in "" "QJS_NONURSERY=1"; do echo "$m|switched-off $a|$RUN switched-off.js $a 0"; done; done
-    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit arrays; do
-        echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|dropped-trees|$RUN dropped-trees.js $((FEW ? 15000 : 60000)) $((FEW ? 4 : 1))"; done
     for m in "" "SAVED=1 "; do for a in "" " QJS_JIT_MODE=off" " QJS_GC_SMALL=1" " QJS_GC_SMALL=1 QJS_JIT_MODE=off"; do
         echo "${m}QJS_GC_PIECES=1000$a|never-called|$RUN never-called.js $((FEW ? 40000 : 300000)) $((FEW ? 4 : 1))"; done; done
@@ -53,13 +51,19 @@ often() {
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_JIT_MODE=off" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|ticker|$RUN ticker.js $((FEW ? 20 : 8)) 1"; done
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
-    echo "QJS_GC_PIECES=1000|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 1))"
-    # nothing waits until it is dead there: only the search of the whole heap finds garbage, while the program makes 2 GB a second
-    echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) 4"
     for a in ui list dom pages editor weak churn feed game domvals; do echo "QJS_GC_PIECES=300 QJS_GC_SMALL=1 QJS_Y_KEEP=2 QJS_Y_CHECK=1|program $a|$RUN programs.js $a 5 ${FEW:+1}5 fast"; done
     # with few processors
     ! command -v taskset > /dev/null || for a in 1 2; do echo "QJS_GC_PIECES=1000|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done
     for w in maps regs; do for a in restore free end; do echo "QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done
+}
+# One at a time, with nothing beside them: how much is in use while garbage is found depends on how the time of the processors is shared
+alone() {
+    local a m
+    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit arrays; do
+        echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
+    echo "QJS_GC_PIECES=1000|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 1))"
+    # nothing waits until it is dead there: only the search of the whole heap finds garbage, while the program makes 2 GB a second
+    echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) 4"
 }
 one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the moment was met
     local mode=${1%%|*} rest=${1#*|} f n=0 r
@@ -73,7 +77,9 @@ one() { # MODE|NAME|COMMAND: with a + before the name the test says ok when the 
     if [ $r = 0 ] && ! grep -q "Sanitizer\|runtime error:" "$f"; then echo good; else echo "FAIL  $name [$mode], exit $r"; tail -n 12 "$f" | cut -c1-300 | sed 's/^/    /'; fi
 }
 export -f one
-{ for m in "${modes[@]}"; do jobs_of "$m"; done; often; } | grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -n 1 -P "${JOBS:-4}" bash -c 'one "$1"' x > "$OUT/all"
+run() { grep -- "${ONLY:-.}" | tr '\n' '\0' | xargs -0 -r -n 1 -P "$1" bash -c 'one "$1"' x >> "$OUT/all"; }
+{ for m in "${modes[@]}"; do jobs_of "$m"; done; often; } | run "${JOBS:-4}"
+alone | run 1
 grep -v "^good$" "$OUT/all"
 good=$(grep -c "^good$" "$OUT/all"); bad=$(grep -c "^FAIL" "$OUT/all")
 echo "$good good, $bad bad"
