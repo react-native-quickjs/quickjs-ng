@@ -210,6 +210,7 @@ int jj_rw(const JIns *s, RW *q)
     case ROP_branch_if: case ROP_branch_if_not: case ROP_branch_null: case ROP_branch_not_null: case ROP_branch_nullish:
     case ROP_branch_not_nullish: RD(v[0]); q->tgt = v[1]; break;
     case ROP_branch_cmp_reg_reg: case ROP_branch_cmp_reg_reg_s: RD(v[1]); RD(v[2]); q->tgt = v[3]; break;
+    case ROP_branch_cmp_imm: case ROP_branch_cmp_imm_s: RD(v[1]); q->tgt = v[3]; break;
     case ROP_branch_cmp_loc_loc: RD(VARB + v[1]); RD(VARB + v[2]); q->tgt = v[3]; break;
     case ROP_branch_cmp_loc_reg: RD(VARB + v[1]); RD(v[2]); q->tgt = v[3]; break;
     case ROP_branch_cmp_reg_loc: RD(v[1]); RD(VARB + v[2]); q->tgt = v[3]; break;

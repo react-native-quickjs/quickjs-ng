@@ -124,6 +124,10 @@ static regvm_handler tpl_handler(const uint8_t *ip)
         s = regvm_cmp_reg_reg_sub[ip[1]];
     else if (h == regvm_t_branch_cmp_reg_reg_s)
         s = regvm_cmp_reg_reg_s_sub[ip[1]];
+    else if (h == regvm_t_branch_cmp_imm)
+        s = regvm_cmp_imm_sub[ip[1]];
+    else if (h == regvm_t_branch_cmp_imm_s)
+        s = regvm_cmp_imm_s_sub[ip[1]];
     return s ? s : h;
 }
 

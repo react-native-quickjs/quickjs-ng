@@ -626,6 +626,9 @@ typedef enum JSRegOpcode {
     /* Two register moves in order: d, s, d2, s2. */
     ROP_move2,
 
+    /* ROP_branch_cmp_reg_reg with an int32 as its right operand; the narrow form has a one-byte immediate. */
+    ROP_branch_cmp_imm, ROP_branch_cmp_imm_s,
+
     ROP_COUNT
 } JSRegOpcode;
 

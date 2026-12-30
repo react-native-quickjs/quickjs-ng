@@ -6685,6 +6685,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_with_get_ref: case ROP_with_get_ref_undef: eval_name(jb, v[1], v[0], v[2], (uint32_t)v[3], (uint32_t)v[5]); break;
     case ROP_branch_not_nullish: branch(jb, compare(jb, REG_BIN_NEQ, REG(v[0]), jb_const(jb, JJ_NULL)), (uint32_t)v[1]); break;
     case ROP_branch_cmp_reg_reg: case ROP_branch_cmp_reg_reg_s: branch(jb, compare(jb, v[0], REG(v[1]), REG(v[2])), (uint32_t)v[3]); break;
+    case ROP_branch_cmp_imm: case ROP_branch_cmp_imm_s: branch(jb, compare(jb, v[0], REG(v[1]), jb_i32(jb, v[2])), (uint32_t)v[3]); break;
     case ROP_branch_cmp_loc_loc: branch(jb, compare(jb, v[0], VAR(v[1]), VAR(v[2])), (uint32_t)v[3]); break;
     case ROP_branch_cmp_loc_reg: branch(jb, compare(jb, v[0], VAR(v[1]), REG(v[2])), (uint32_t)v[3]); break;
     case ROP_branch_cmp_reg_loc: branch(jb, compare(jb, v[0], REG(v[1]), VAR(v[2])), (uint32_t)v[3]); break;

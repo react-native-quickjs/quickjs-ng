@@ -848,6 +848,48 @@ static uint8_t *REGVM_CC regvm_s_ROP_branch_cmp_reg_loc(uint8_t *ip, JSValue *fr
     return NULL;
 }
 
+static uint8_t *REGVM_CC regvm_s_ROP_branch_cmp_imm(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+
+                { int sub = RD_U8(); int la = RD_REG(); int32_t imm = RD_I32();
+                  int32_t off = RD_I32();
+                  REGVM_CMP_BRANCH(regs[la], js_int32(imm)); }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
+static uint8_t *REGVM_CC regvm_s_ROP_branch_cmp_imm_s(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
+{
+    JSFunctionBytecode *b = rf->b;
+    JSObject *p = rf->func;   /* not rf->sf->cur_func: a light frame has no JSStackFrame */
+    JSRegPIC *pic = rf->pic;
+    uint8_t *rpc = ip;
+    int op = *rpc++;
+    JSValue ret_val = JS_UNDEFINED;
+    JSValue *regs = fr;
+    JSValue *arg_buf = rf->arg_buf;
+    int argc = rf->argc;
+    (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
+
+                { int sub = RD_U8(); int la = RD_REG8(); int32_t imm = RD_OFF8();
+                  int32_t off = RD_OFF8();
+                  REGVM_CMP_BRANCH(regs[la], js_int32(imm)); }
+ exception:
+    rf->ret = JS_EXCEPTION;
+    return NULL;
+}
+
 static uint8_t *REGVM_CC regvm_s_ROP_branch_cmp_reg_reg(uint8_t *ip, JSValue *fr, JSRegRun *rf, JSContext *ctx)
 {
     JSFunctionBytecode *b = rf->b;
@@ -6930,6 +6972,8 @@ static const regvm_step_handler regvm_step_table[ROP_COUNT] = {
     [ROP_branch_cmp_loc_reg] = regvm_s_ROP_branch_cmp_loc_reg,
     [ROP_branch_cmp_reg_loc] = regvm_s_ROP_branch_cmp_reg_loc,
     [ROP_branch_cmp_reg_reg] = regvm_s_ROP_branch_cmp_reg_reg,
+    [ROP_branch_cmp_imm] = regvm_s_ROP_branch_cmp_imm,
+    [ROP_branch_cmp_imm_s] = regvm_s_ROP_branch_cmp_imm_s,
     [ROP_local_rmw_branch] = regvm_s_ROP_local_rmw_branch,
     [ROP_put_element_xfer] = regvm_s_ROP_put_element_xfer,
     [ROP_put_field_xfer] = regvm_s_ROP_put_field_xfer,
@@ -7188,6 +7232,8 @@ static const uint8_t regvm_step_covered[ROP_COUNT] = {
     [ROP_branch_cmp_loc_reg] = 1,
     [ROP_branch_cmp_reg_loc] = 1,
     [ROP_branch_cmp_reg_reg] = 1,
+    [ROP_branch_cmp_imm] = 1,
+    [ROP_branch_cmp_imm_s] = 1,
     [ROP_local_rmw_branch] = 1,
     [ROP_put_element_xfer] = 1,
     [ROP_put_field_xfer] = 1,

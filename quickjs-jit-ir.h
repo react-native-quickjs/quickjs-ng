@@ -44,12 +44,12 @@
 #define JJ_INL_WITHIN       0.01    /* what the callee's instructions gain from what is known where it is called, each time one runs */
 #define JJ_INL_WHOLE        1e-4    /* the same for all the code around the call: the more of the run it is, the larger it may get */
 #define JJ_INL_TINY         12      /* the call would be as large */
-#define JJ_INL_MAX          400
-#define JJ_INL_CTOR         800     /* a constructor without a loop: most of it are stores that become part of the allocation */
+#define JJ_INL_MAX          340
+#define JJ_INL_CTOR         700     /* a constructor without a loop: most of it are stores that become part of the allocation */
 #define JJ_INL_SELF         1200    /* the JS version of a builtin, with loops around the function it is given */
-#define JJ_INL_WATCHED      1000    /* of a function that was watched only the part that ran counts, against the limits above */
-#define JJ_INL_TOTAL        4000
-#define JJ_INL_LOOP         350
+#define JJ_INL_WATCHED      850     /* of a function that was watched only the part that ran counts, against the limits above */
+#define JJ_INL_TOTAL        3400
+#define JJ_INL_LOOP         300
 #define JJ_INL_DEPTH        10
 #define JJ_MAX_VOBJ         32                  /* at one time */
 #define JJ_MAX_VIDS         255                 /* in one graph */

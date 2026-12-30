@@ -1345,6 +1345,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             BIN(v[0], PVAR(v[1]), js_int32(v[2]));
         break;
     case ROP_branch_cmp_reg_reg: case ROP_branch_cmp_reg_reg_s: BIN(v[0], PREG(v[1]), PREG(v[2])); break;
+    case ROP_branch_cmp_imm: case ROP_branch_cmp_imm_s: BIN(v[0], PREG(v[1]), js_int32(v[2])); break;
     case ROP_branch_cmp_loc_loc: BIN(v[0], PVAR(v[1]), PVAR(v[2])); break;
     case ROP_branch_cmp_loc_reg: BIN(v[0], PVAR(v[1]), PREG(v[2])); break;
     case ROP_branch_cmp_reg_loc: BIN(v[0], PREG(v[1]), PVAR(v[2])); break;

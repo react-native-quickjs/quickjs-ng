@@ -42618,6 +42618,8 @@ typedef uint8_t *(*regvm_handler)(uint8_t *ip, JSValue *fr, JSRegRun *f,
 #define T_SZ_RT     7    /* "rt"    */
 #define T_SZ_BRRT  10    /* "brrt"  */
 #define T_SZ_BRRT_S 5    /* "brrt"  narrow */
+#define T_SZ_BRIT  12    /* "brIt"  */
+#define T_SZ_BRIT_S 5    /* "brit"  narrow */
 #define T_SZ_RRT_S  4    /* "rrt"   narrow */
 #define T_SZ_RRT    9    /* "rrt"   counter, bound, target */
 #define T_SZ_RIT    8    /* "rit"   */
@@ -43221,6 +43223,8 @@ static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_slow(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg_s_slow(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_branch_cmp_imm(REGVM_ARGS);
+static uint8_t *REGVM_CC regvm_t_branch_cmp_imm_s(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_lt_s(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_lt_s_slow(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_branch_nlt_s(REGVM_ARGS);
@@ -43645,6 +43649,8 @@ static uint8_t *REGVM_CC regvm_t_cold(REGVM_ARGS)
     X(branch_not_nullish, regvm_t_branch_not_nullish) \
     X(branch_cmp_reg_reg, regvm_t_branch_cmp_reg_reg) \
     X(branch_cmp_reg_reg_s, regvm_t_branch_cmp_reg_reg_s) \
+    X(branch_cmp_imm, regvm_t_branch_cmp_imm) \
+    X(branch_cmp_imm_s, regvm_t_branch_cmp_imm_s) \
     X(branch_lt_s, regvm_t_branch_lt_s) \
     X(branch_nlt_s, regvm_t_branch_nlt_s) \
     X(branch_lte_s, regvm_t_branch_lte_s) \
@@ -43741,6 +43747,7 @@ static const uint8_t regvm_is_cond_branch[ROP_COUNT] = {
     [ROP_branch_cmp_loc_loc] = 1, [ROP_branch_cmp_loc_reg] = 1,
     [ROP_branch_cmp_reg_loc] = 1, [ROP_branch_cmp_reg_reg] = 1,
     [ROP_branch_cmp_reg_reg_s] = 1,
+    [ROP_branch_cmp_imm] = 1, [ROP_branch_cmp_imm_s] = 1,
     [ROP_branch_lt_s] = 1, [ROP_branch_nlt_s] = 1,
     [ROP_branch_lte_s] = 1, [ROP_branch_nlte_s] = 1,
     [ROP_branch_gt_s] = 1, [ROP_branch_ngt_s] = 1,
@@ -49670,6 +49677,108 @@ static const regvm_handler regvm_cmp_reg_reg_s_sub[256] = T_CMP_TABLE(branch_cmp
 #pragma GCC diagnostic pop
 #endif
 
+/* A register against an int32 of the instruction: one handler per comparison and sense for a number in the register, and for strict
+   equality any other kind too, which is never equal to a number. The slow half answers the rest. */
+#define T_DEF_CMP_IMM_ORD(FORM, NM, OP_, INV_, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT)) \
+            T_CMP_GO((js_int_at(&FR(LAEXPR)) OP_ (IMMEXPR)) != INV_, OFFEXPR, SZ_); \
+        JSValue _a = FR(LAEXPR); \
+        if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(_a))) \
+            T_CMP_GO((JS_VALUE_GET_FLOAT64(_a) OP_ js_i32_to_f64(IMMEXPR)) != INV_, OFFEXPR, SZ_); \
+        __attribute__((musttail)) return regvm_t_##FORM##_slow(REGVM_PASS); \
+    }
+#define T_DEF_CMP_IMM_EQ(FORM, NM, WANT_, STRICT_, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        if (likely(js_tag_at(&FR(LAEXPR)) == JS_TAG_INT)) \
+            T_CMP_GO((js_int_at(&FR(LAEXPR)) == (IMMEXPR)) == WANT_, OFFEXPR, SZ_); \
+        JSValue _a = FR(LAEXPR); \
+        if (JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(_a))) \
+            T_CMP_GO((JS_VALUE_GET_FLOAT64(_a) == js_i32_to_f64(IMMEXPR)) == WANT_, OFFEXPR, SZ_); \
+        if (STRICT_) \
+            T_CMP_GO(!WANT_, OFFEXPR, SZ_); \
+        __attribute__((musttail)) return regvm_t_##FORM##_slow(REGVM_PASS); \
+    }
+/* `flags & mask` as a condition; undefined has no bits */
+#define T_DEF_CMP_IMM_AND(FORM, NM, WANT_, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    static uint8_t *REGVM_CC regvm_t_##FORM##_##NM(REGVM_ARGS) \
+    { \
+        int _t = js_tag_at(&FR(LAEXPR)); \
+        if (likely(_t == JS_TAG_INT)) \
+            T_CMP_GO(((js_int_at(&FR(LAEXPR)) & (IMMEXPR)) != 0) == WANT_, OFFEXPR, SZ_); \
+        if (_t == JS_TAG_UNDEFINED) \
+            T_CMP_GO(!WANT_, OFFEXPR, SZ_); \
+        __attribute__((musttail)) return regvm_t_##FORM##_slow(REGVM_PASS); \
+    }
+#define T_DEF_CMP_IMM(FORM, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_##FORM##_slow(REGVM_ARGS) \
+    { \
+        int32_t _off = (OFFEXPR); \
+        int _take; \
+        /* the comparison can coerce with valueOf/toString */ \
+        REGVM_CAPTURE_IP(); \
+        _take = regvm_cmp_take(ctx, T_U8(1), FR(LAEXPR), js_int32(IMMEXPR)); \
+        if (unlikely(_take < 0)) \
+            T_FAIL(); \
+        T_NEXT((SZ_) + (_take ? _off : 0)); \
+    } \
+    T_DEF_CMP_IMM_ORD(FORM, lt, <, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, nlt, <, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, lte, <=, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, nlte, <=, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, gt, >, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, ngt, >, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, gte, >=, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_ORD(FORM, ngte, >=, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_EQ(FORM, eq, 1, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_EQ(FORM, neq, 0, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_EQ(FORM, seq, 1, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_EQ(FORM, sneq, 0, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_AND(FORM, and, 1, LAEXPR, IMMEXPR, OFFEXPR, SZ_) \
+    T_DEF_CMP_IMM_AND(FORM, nand, 0, LAEXPR, IMMEXPR, OFFEXPR, SZ_)
+
+T_DEF_CMP_IMM(branch_cmp_imm, T_REG(2), T_I32(4), T_I32(8), T_SZ_BRIT)
+T_DEF_CMP_IMM(branch_cmp_imm_s, T_REG8(2), T_OFF8(3), T_OFF8(4), T_SZ_BRIT_S)
+
+#define T_CMP_IMM_TABLE(FORM) { \
+        [0 ... 255] = regvm_t_##FORM##_slow, \
+        [REG_BIN_LT] = regvm_t_##FORM##_lt, [REG_BIN_LT | REG_CMP_INVERT] = regvm_t_##FORM##_nlt, \
+        [REG_BIN_LTE] = regvm_t_##FORM##_lte, [REG_BIN_LTE | REG_CMP_INVERT] = regvm_t_##FORM##_nlte, \
+        [REG_BIN_GT] = regvm_t_##FORM##_gt, [REG_BIN_GT | REG_CMP_INVERT] = regvm_t_##FORM##_ngt, \
+        [REG_BIN_GTE] = regvm_t_##FORM##_gte, [REG_BIN_GTE | REG_CMP_INVERT] = regvm_t_##FORM##_ngte, \
+        [REG_BIN_EQ] = regvm_t_##FORM##_eq, [REG_BIN_EQ | REG_CMP_INVERT] = regvm_t_##FORM##_neq, \
+        [REG_BIN_NEQ] = regvm_t_##FORM##_neq, [REG_BIN_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_eq, \
+        [REG_BIN_STRICT_EQ] = regvm_t_##FORM##_seq, [REG_BIN_STRICT_EQ | REG_CMP_INVERT] = regvm_t_##FORM##_sneq, \
+        [REG_BIN_STRICT_NEQ] = regvm_t_##FORM##_sneq, [REG_BIN_STRICT_NEQ | REG_CMP_INVERT] = regvm_t_##FORM##_seq, \
+        [REG_BIN_AND] = regvm_t_##FORM##_and, [REG_BIN_AND | REG_CMP_INVERT] = regvm_t_##FORM##_nand, \
+    }
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winitializer-overrides"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverride-init"
+#endif
+static const regvm_handler regvm_cmp_imm_sub[256] = T_CMP_IMM_TABLE(branch_cmp_imm);
+static const regvm_handler regvm_cmp_imm_s_sub[256] = T_CMP_IMM_TABLE(branch_cmp_imm_s);
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+static uint8_t *REGVM_CC regvm_t_branch_cmp_imm(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_cmp_imm_sub[T_U8(1)](REGVM_PASS);
+}
+
+static uint8_t *REGVM_CC regvm_t_branch_cmp_imm_s(REGVM_ARGS)
+{
+    __attribute__((musttail)) return regvm_cmp_imm_s_sub[T_U8(1)](REGVM_PASS);
+}
+
 static uint8_t *REGVM_CC regvm_t_branch_cmp_reg_reg(REGVM_ARGS)
 {
     __attribute__((musttail)) return regvm_cmp_reg_reg_sub[T_U8(1)](REGVM_PASS);
@@ -52531,6 +52640,8 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
             [ROP_branch_cmp_loc_reg] = REGVM_MONO_ENTRY(L_ROP_branch_cmp_loc_reg),
             [ROP_branch_cmp_reg_loc] = REGVM_MONO_ENTRY(L_ROP_branch_cmp_reg_loc),
             [ROP_branch_cmp_reg_reg] = REGVM_MONO_ENTRY(L_ROP_branch_cmp_reg_reg),
+            [ROP_branch_cmp_imm] = REGVM_MONO_ENTRY(L_ROP_branch_cmp_imm),
+            [ROP_branch_cmp_imm_s] = REGVM_MONO_ENTRY(L_ROP_branch_cmp_imm_s),
             [ROP_local_rmw_branch] = REGVM_MONO_ENTRY(L_ROP_local_rmw_branch),
 
             [ROP_get_local] = REGVM_MONO_ENTRY(L_ROP_get_local),
@@ -53190,6 +53301,14 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 { int sub = RD_U8(); int la = RD_REG(); int rb = RD_REG();
                   int32_t off = RD_I32();
                   REGVM_CMP_BRANCH(regs[la], regs[rb]); }
+            L_ROP_branch_cmp_imm:
+                { int sub = RD_U8(); int la = RD_REG(); int32_t imm = RD_I32();
+                  int32_t off = RD_I32();
+                  REGVM_CMP_BRANCH(regs[la], js_int32(imm)); }
+            L_ROP_branch_cmp_imm_s:
+                { int sub = RD_U8(); int la = RD_REG8(); int32_t imm = RD_OFF8();
+                  int32_t off = RD_OFF8();
+                  REGVM_CMP_BRANCH(regs[la], js_int32(imm)); }
             L_ROP_branch_cmp_reg_reg_s:
                 { int sub = RD_U8(); int la = RD_REG8(); int rb = RD_REG8();
                   int32_t off = RD_OFF8();
@@ -87811,6 +87930,8 @@ static const char *const regvm_rop_fmt[ROP_COUNT] = {
     [ROP_branch_cmp_loc_reg] = "burt",
     [ROP_branch_cmp_reg_loc] = "brut",
     [ROP_branch_cmp_reg_reg] = "brrt",
+    [ROP_branch_cmp_imm] = "brIt",
+    [ROP_branch_cmp_imm_s] = "brit",
     [ROP_local_rmw_branch] = "buIt",
     [ROP_get_local] = "ru",
     [ROP_get_local_s0] = "r",
@@ -88091,6 +88212,8 @@ static void js_regvm_thread_check_sizes(void)
     T_CHK(T_SZ_RBUU, binary_loc_loc);
     T_CHK(T_SZ_RBR_I, binary_imm);
     T_CHK(T_SZ_RBRI_S, binary_imm_s);
+    T_CHK(T_SZ_BRIT, branch_cmp_imm);
+    T_CHK(T_SZ_BRIT_S, branch_cmp_imm_s);
     T_CHK(T_SZ_CHAIN, get_field_chain);
     T_CHK(T_SZ_PF2, put_field2);
     T_CHK(T_SZ_PF3, put_field3);
@@ -88138,7 +88261,7 @@ int js_regvm_encoder_uncovered(void)
 static int regvm_rop_narrow(uint16_t rop)
 {
     return rop == ROP_load_i8_s || rop == ROP_move_s ||
-           rop == ROP_branch_cmp_reg_reg_s || rop == ROP_binary_imm_s ||
+           rop == ROP_branch_cmp_reg_reg_s || rop == ROP_binary_imm_s || rop == ROP_branch_cmp_imm_s ||
            rop == ROP_branch_s || rop == ROP_inc_branch_lt_s ||
            (rop >= ROP_branch_lt_s && rop <= ROP_branch_neq_s) ||
            rop == ROP_add_imm_s || rop == ROP_sub_imm_s ||
@@ -88252,6 +88375,9 @@ static int regvm_widen(JSRegInsn *in)
     case ROP_branch_cmp_reg_reg_s:
         in->rop = ROP_branch_cmp_reg_reg;
         return 0;
+    case ROP_branch_cmp_imm_s:
+        in->rop = ROP_branch_cmp_imm;
+        return 0;
     case ROP_add_imm_self_branch_s:
         in->rop = ROP_add_imm_self_branch;
         return 0;
@@ -88363,7 +88489,7 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri)
         if ((fmt && strchr(fmt, 's')) || op == ROP_get_local || op == ROP_put_local || op == ROP_put_local_xfer)
             ri[op].flags |= REGVM_INFO_SITE;
         if (op == ROP_binary || op == ROP_unary || op == ROP_branch_cmp_reg_reg || op == ROP_binary_imm || op == ROP_branch || op == ROP_load_i8 ||
-            op == ROP_move || op == ROP_add_imm_self_branch || op == ROP_inc_branch_lt)
+            op == ROP_move || op == ROP_add_imm_self_branch || op == ROP_inc_branch_lt || op == ROP_branch_cmp_imm)
             ri[op].flags |= REGVM_INFO_SELECT;
         if (regvm_rop_window(op))
             ri[op].flags |= REGVM_INFO_WINDOW;
@@ -92591,6 +92717,10 @@ static int regvm_encode_and_verify(JSContext *ctx, JSFunctionDef *fd, JSRegIR *i
                     in->rop = ROP_branch_cmp_reg_reg_s;
                 }
             }
+        } else if (in->rop == ROP_branch_cmp_imm) {
+            a = regvm_reg_of(in, 1, ireg, n_values, scratch_reg, win_base, cycle_reg);
+            if (a >= 0 && a < REGVM_NARROW_REG_MAX && in->ops[2] >= -128 && in->ops[2] <= 127)
+                in->rop = ROP_branch_cmp_imm_s;
         } else if (in->rop == ROP_binary_imm) {
             a = regvm_reg_of(in, 0, ireg, n_values, scratch_reg, win_base, cycle_reg);
             b = regvm_reg_of(in, 2, ireg, n_values, scratch_reg, win_base, cycle_reg);
@@ -93922,10 +94052,13 @@ static void regvm_fuse_branches(JSContext *ctx, JSRegIR *ir, int *pc_to_insn,
  *
  * Only a right-hand constant folds: operand order is observable (`"v" + x` is
  * not `x + "v"`, and conversions run left first). Remaps pc_to_insn.
+ *
+ * With `branches` the instruction is the branch on a comparison. That is asked for when the loops have been put in shape, for what does it
+ * looks for a comparison of two registers.
  */
 static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
                                      int *pc_to_insn, int n_pcs, int n_values,
-                                     const uint8_t *phi_uses)
+                                     const uint8_t *phi_uses, bool branches)
 {
     int n = ir->n_insns, i, out = 0;
     uint8_t *nref = NULL;
@@ -93933,7 +94066,8 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
     int *remap = NULL, *first = NULL;
 
     if (n < 2 || n_values <= 0 ||
-        !(regvm_ir_has_pair(ir, ROP_load_i8, ROP_load_i32, ROP_binary, -1) || regvm_ir_has_pair(ir, ROP_load_const, -1, ROP_binary, -1) ||
+        !(branches ? regvm_ir_has_pair(ir, ROP_load_i8, ROP_load_i32, ROP_branch_cmp_reg_reg, -1) :
+          regvm_ir_has_pair(ir, ROP_load_i8, ROP_load_i32, ROP_binary, -1) || regvm_ir_has_pair(ir, ROP_load_const, -1, ROP_binary, -1) ||
           regvm_ir_has_pair(ir, ROP_load_undefined, ROP_load_null, ROP_put_field, -1)))
         return;
     nref = lower_malloc(ctx, (size_t)n_values);
@@ -93995,6 +94129,14 @@ static void regvm_fuse_const_operand(JSContext *ctx, JSRegIR *ir,
         K = ld->ops[1];
         if (dc < 0 || dc >= n_values || nref[dc] != 2)
             continue;                       /* the constant is used elsewhere */
+        if (branches) {
+            if (bn->rop == ROP_branch_cmp_reg_reg && bn->ops[2] == dc && bn->ops[1] != dc) {
+                bn->rop = ROP_branch_cmp_imm;
+                bn->ops[2] = K;
+                drop[i] = 1;
+            }
+            continue;
+        }
         if (bn->rop != ROP_binary || bn->n_ops != 4)
             continue;
         sub = bn->ops[1];
@@ -97278,7 +97420,7 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     regvm_fuse_branches(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                         n_values, phi_in);
     regvm_fuse_const_operand(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
-                             n_values, phi_in);
+                             n_values, phi_in, false);
     regvm_fuse_self_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                            n_values, ireg);
     if (!fd->regvm_conservative)
@@ -97288,6 +97430,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
                            n_values);
     regvm_fuse_inc_branch(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
                           n_values, ireg);
+    regvm_fuse_const_operand(ctx, &ir, pc_to_insn, bc_len + n_stubs_used,
+                             n_values, phi_in, true);
     }
     /*
      * Forward a frame read to a value still in its register: a local stored
@@ -101427,6 +101571,200 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
     return -1;
 }
 
+/* A conditional branch at `pos`: where it goes and on which truth of its operand. Returns its size, or 0. */
+static int regvm_cond_at(const uint8_t *bc, int pos, int *target, bool *truth)
+{
+    switch (bc[pos]) {
+    case OP_if_true: case OP_if_false:
+        *truth = bc[pos] == OP_if_true;
+        *target = pos + 1 + (int32_t)get_u32(bc + pos + 1);
+        return 5;
+    case OP_if_true8: case OP_if_false8:
+        *truth = bc[pos] == OP_if_true8;
+        *target = pos + 1 + (int8_t)bc[pos + 1];
+        return 2;
+    default:
+        return 0;
+    }
+}
+
+/* Where a jump to `pos` ends up with a value of that truth on top of the stack: at a test of the value the way is known already. The place
+   returned is the start of a block, and the value's register may keep it there whether the code behind still has it or not; `*dead` tells
+   that nothing reads it any more. */
+static int regvm_follow_truth(const uint8_t *bc, int pos, bool truth, bool *dead)
+{
+    int n, size, target;
+    bool on;
+
+    *dead = false;
+    for (n = 0; n < 8; n++) {
+        switch (bc[pos]) {
+        case OP_goto: pos += 1 + (int32_t)get_u32(bc + pos + 1); continue;
+        case OP_goto16: pos += 1 + (int16_t)get_u16(bc + pos + 1); continue;
+        case OP_goto8: pos += 1 + (int8_t)bc[pos + 1]; continue;
+        case OP_dup:
+            size = regvm_cond_at(bc, pos + 1, &target, &on);
+            if (!size)
+                return pos;
+            pos = on == truth ? target : pos + 1 + size;
+            continue;
+        case OP_drop:
+            *dead = true;
+            return pos;
+        default:
+            size = regvm_cond_at(bc, pos, &target, &on);
+            if (size) {
+                pos = on == truth ? target : pos + size;
+                *dead = true;
+            }
+            return pos;
+        }
+    }
+    return pos;
+}
+
+/* The int32 pushed at `pos`: returns the instruction's size, or 0. */
+static int regvm_int_at(const uint8_t *bc, int pos, int32_t *v)
+{
+    int op = bc[pos];
+
+    if (op >= OP_push_minus1 && op <= OP_push_7) {
+        *v = op - OP_push_minus1 - 1;
+        return 1;
+    }
+    switch (op) {
+    case OP_push_i8: *v = (int8_t)bc[pos + 1]; return 2;
+    case OP_push_i16: *v = (int16_t)get_u16(bc + pos + 1); return 3;
+    case OP_push_i32: *v = (int32_t)get_u32(bc + pos + 1); return 5;
+    default: return 0;
+    }
+}
+
+/* A push of a value that is there already: it runs nothing and cannot throw. */
+static bool regvm_plain_push(int op)
+{
+    return op == OP_push_const || op == OP_push_const8 || op == OP_push_atom_value || op == OP_push_empty_string || op == OP_push_true ||
+           op == OP_push_false || op == OP_get_loc || op == OP_get_loc8 || (op >= OP_get_loc0 && op <= OP_get_loc3) || op == OP_get_arg ||
+           (op >= OP_get_arg0 && op <= OP_get_arg3);
+}
+
+/* Several stack instructions that one register instruction does: a comparison and the branch on it, with the constant it compares to and
+   the copy of its operand, or arithmetic with a constant. All of them are within one block, so nothing jumps between them. Returns where
+   the next instruction is and sets the depth there, 0 if there is nothing to join, or -1 with an exception. */
+static int regvm_baseline_join(JSContext *ctx, JSRegIR *ir, const JSFunctionDef *fd, const uint8_t *bc, int pos, int end, const int *ident,
+                               int *pd)
+{
+    int d = *pd, p = pos, at, sub, size, target, a = d - 1, b = -1, q, dup;
+    enum { WITH_REG, WITH_IMM, WITH_NULL, WITH_UNDEFINED } kind = WITH_REG;
+    bool truth, dead;
+    int32_t imm = 0, ops[4];
+
+    dup = bc[p] == OP_dup;
+    p += dup;
+    if (p >= end)
+        return 0;
+    if (dup && (size = regvm_cond_at(bc, p, &target, &truth))) {
+        ops[0] = a;
+        ops[1] = regvm_follow_truth(bc, target, truth, &dead);
+        ir->next_origin = bc[p];
+        return regvm_ir_add(ctx, ir, truth ? ROP_branch_if : ROP_branch_if_not, p, ops, 2) ? -1 : p + size;
+    }
+    /* the comparison and its operands; `d` becomes the depth of the result */
+    q = 0;
+    if ((size = regvm_int_at(bc, p, &imm))) {
+        kind = WITH_IMM;
+        q = p + size;
+    } else if (bc[p] == OP_null || bc[p] == OP_undefined) {
+        kind = bc[p] == OP_null ? WITH_NULL : WITH_UNDEFINED;
+        q = p + 1;
+    } else if (dup && regvm_plain_push(bc[p])) {
+        q = p + short_opcode_info(bc[p]).size;
+        b = d;
+    } else if (!dup) {
+        q = p;
+        a = d - 2;
+        b = d - 1;
+    }
+    if (!q || q >= end)
+        return 0;
+    if (kind == WITH_REG && b == d - 1 && (bc[q] == OP_is_null || bc[q] == OP_is_undefined)) {
+        kind = bc[q] == OP_is_null ? WITH_NULL : WITH_UNDEFINED;
+        sub = REG_BIN_STRICT_EQ;
+        a = d - 1;
+    } else {
+        sub = regvm_binary_subop(bc[q]);
+    }
+    if (sub < 0)
+        return 0;
+    at = q++;
+    d = dup ? d : a;
+    /* the branch, on the result or on a copy of it that nothing uses on either way */
+    size = 0;
+    if (q < end && ((sub >= REG_BIN_LT && sub <= REG_BIN_GTE) || (sub >= REG_BIN_EQ && sub <= REG_BIN_STRICT_NEQ) || sub == REG_BIN_AND ||
+                    (sub == REG_BIN_INSTANCEOF && kind == WITH_REG))) {
+        int copy = bc[q] == OP_dup;
+
+        if (q + copy < end)
+            size = regvm_cond_at(bc, q + copy, &target, &truth);
+        if (size && copy) {
+            target = regvm_follow_truth(bc, target, truth, &dead);
+            if (!dead || bc[q + 1 + size] != OP_drop)
+                size = 0;
+        }
+        size += size ? copy : 0;
+    }
+    ir->next_origin = bc[at];
+    if (kind == WITH_NULL || kind == WITH_UNDEFINED) {
+        bool eq = sub == REG_BIN_EQ || sub == REG_BIN_STRICT_EQ, loose = sub == REG_BIN_EQ || sub == REG_BIN_NEQ;
+
+        if (!size || sub < REG_BIN_EQ)
+            return 0;
+        ops[0] = a;
+        ops[1] = target;
+        if (kind == WITH_UNDEFINED && !loose) {
+            ops[0] = eq == truth ? REG_BIN_IS_UNDEF : REG_BIN_IS_NOT_UNDEF;
+            ops[1] = ops[2] = a;
+            ops[3] = target;
+            if (regvm_ir_add(ctx, ir, ROP_branch_cmp_reg_reg, at, ops, 4))
+                return -1;
+        } else if (regvm_ir_add(ctx, ir, loose ? (eq == truth ? ROP_branch_nullish : ROP_branch_not_nullish)
+                                               : (eq == truth ? ROP_branch_null : ROP_branch_not_null), at, ops, 2)) {
+            return -1;
+        }
+    } else if (kind == WITH_IMM) {
+        if (size) {
+            ops[0] = sub | (truth ? 0 : REG_CMP_INVERT);
+            ops[1] = a;
+            ops[2] = imm;
+            ops[3] = target;
+        } else {
+            /* the forms with a constant have no quick answer for values that are not numbers, which equality often meets */
+            if (sub >= REG_BIN_INSTANCEOF)
+                return 0;
+            ops[0] = d;
+            ops[1] = sub;
+            ops[2] = a;
+            ops[3] = imm;
+        }
+        if (regvm_ir_add(ctx, ir, size ? ROP_branch_cmp_imm : ROP_binary_imm, at, ops, 4))
+            return -1;
+    } else {
+        if (!size && !dup)
+            return 0;
+        if (dup && regvm_lower_insn(ctx, ir, bc, p, ident + b, NULL, b, b, fd, NULL, NULL, NULL, NULL, 0))
+            return -1;
+        ir->next_origin = bc[at];
+        ops[0] = size ? sub | (truth ? 0 : REG_CMP_INVERT) : d;
+        ops[1] = size ? a : sub;
+        ops[2] = size ? b : a;
+        ops[3] = size ? target : b;
+        if (regvm_ir_add(ctx, ir, size ? ROP_branch_cmp_reg_reg : ROP_binary, at, ops, 4))
+            return -1;
+    }
+    *pd = d + 1; /* not read behind a branch, which ends the block */
+    return q + size;
+}
+
 /* Writes the program when every depth has a register. The value at depth d is in register d all the time, so an instruction finds its operands
    from the depth alone, and a jump moves nothing. What each instruction means is in regvm_lower_insn, as for the optimized programs.
    Returns -1 with an exception, or with the reason in `pwhy` if there is no program. */
@@ -101434,7 +101772,7 @@ static int regvm_baseline_spill(JSContext *ctx, JSRegIR *ir,
 static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBaseline *B, int cycle_reg, const char **pwhy)
 {
     const uint8_t *bc = B->bc;
-    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, win_size;
+    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, next, win_size;
     JSRegBaselineLayout L;
     uint16_t *ctl_ops = NULL;
     int *ident, *pc_to_insn;
@@ -101481,9 +101819,17 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
             if (regvm_ir_add(ctx, &ir, ROP_debug, B->bstart[b], &kind, 1))
                 goto done;
         }
-        for (pos = B->bstart[b]; pos < B->bstart[b + 1]; pos += short_opcode_info(bc[pos]).size) {
+        for (pos = B->bstart[b]; pos < B->bstart[b + 1]; pos = next) {
             int op = bc[pos], np, ns, base, drops = 0;
 
+            j = regvm_baseline_join(ctx, &ir, fd, bc, pos, B->bstart[b + 1], ident, &d);
+            if (j < 0)
+                goto done;
+            if (j > 0) {
+                next = j;
+                continue;
+            }
+            next = pos + short_opcode_info(op).size;
             regvm_effect(fd, bc, pos, &np, &ns);
             base = d - np; /* the depths have been computed: there is no underflow */
             if (regvm_baseline_is_shaper(bc, pos)) {
