@@ -17669,7 +17669,7 @@ static inline uint32_t y_visit(YNursery *yn, JSObject **stk, JSValue v, uint32_t
             o = JS_VALUE_GET_OBJ(vr->value);
             vr->is_lexical = 0;
             JS_REF_COUNT(o)++;
-            return js_rc(o)->mark ? sp : y_stk_push(yn, stk, o, sp);
+            return js_rc(o)->mark || !Y_IS(o) ? sp : y_stk_push(yn, stk, o, sp);
         }
         assert(!Y_REG(vr) || Y_KIND(vr) != 0x20);       /* freed before */
         return Y_IS(vr) && !js_rc(vr)->mark ? y_stk_push(yn, stk, o, sp) : sp;
@@ -17816,6 +17816,7 @@ static void y_collect(JSRuntime *rt)
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
     uint64_t t0 = y_tsc(), t1, t2, used = yn->budget, room = (uint64_t)yn->max * (y_chunk_sz - 64), t = rt->gcp.on ? js_cycles() : 0;
     uint32_t was_n = yn->kept_n, was_old = 0;
+    bool at_once;
     yn->cnt[0]++;
     /* In a nursery that can still grow most of them would live through the next collection as well. */
     yn->keep = yn->may_keep && rt->gco.on && gco_short(rt) && yn->max >= yn->own / 4 * 3 && yn->own != 0 && !rt->gcp.ending && js_memory_limit(rt) == 0 && y_keep_on;
@@ -17912,6 +17913,9 @@ static void y_collect(JSRuntime *rt)
     /* Mark: every young cell reachable from the roots through young slots. A marked cell that names a dead old object resurrects
        it: its holds come back and the young cells it holds are marked. What a marked cell's slots name is counted. */
     q.head = q.n = 0;
+    /* A survivor is made old as soon as its slots are counted, while it is in the cache. Not when something asks later which cells were young or marked:
+       those that stay, those that stayed before, and the dead old objects that let go of theirs. */
+    at_once = !yn->keep && was_n == 0 && yn->dold_n == 0;
     while (sp || q.n) {
         JSObject *p;
         JSShape *sh;
@@ -17934,6 +17938,8 @@ static void y_collect(JSRuntime *rt)
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
             sp = y_slot_queue(yn, stk, &q, ((JSVarRef *)p)->value, sp, stay);
             ((JSVarRef *)p)->gc_age = 0;
+            if (at_once)
+                y_promote_marked(rt, yn, p);
             mk[ns++] = p;
             continue;
         }
@@ -17966,6 +17972,8 @@ static void y_collect(JSRuntime *rt)
         JS_REF_COUNT(sh)++;
         if (stay)
             y_kept_ref(yn, sh, Y_KR_SHAPE);
+        if (at_once)
+            y_promote_marked(rt, yn, p);
         mk[ns++] = p;
     }
     /* The dead old objects left are freed by the reconcile; their holds on young cells are already dropped, so their young slots
@@ -18006,7 +18014,7 @@ static void y_collect(JSRuntime *rt)
     yn->roots_n = 0;
     yn->kept_n = 0;
     /* Not before all are marked and the dead old objects cleared: what those hold is told by being young (Y_OLD_SLOTS). */
-    for (i = 0; i < ns; i++) {
+    for (i = 0; i < ns && !at_once; i++) {
         if (i + 8 < ns)
             __builtin_prefetch(js_rc(mk[i + 8]), 1, 3);
         if (y_stays(yn, mk[i]))
