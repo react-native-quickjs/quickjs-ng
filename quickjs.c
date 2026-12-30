@@ -1199,6 +1199,8 @@ struct JSRuntime {
     /* The same jobs in a ring, so that one far behind the first is found without reading those between: job_tab[(job_head + k) & (job_cap - 1)] is the k'th
        of the job_tail - job_head there are. Without memory for it job_lost is set until the list is empty, and nothing is fetched ahead. */
     struct JSJobEntry **job_tab;
+    struct JSJobEntry *job_pool;    /* entries that are free (js_job_alloc), and how many */
+    uint32_t job_pool_n;
     uint32_t job_cap, job_head, job_tail;
     bool job_lost;
 
@@ -3293,6 +3295,7 @@ typedef struct JSJobEntry {
     int argc;
     uint8_t kind;
     uint8_t is_reject;          /* of a reaction which is queued */
+    bool small;                 /* has room for JS_JOB_ROOM values */
 #if QJS_EMBED
     JSValue continuation;       /* what JS_GetContinuationData gives while it runs */
 #endif
@@ -6832,10 +6835,50 @@ static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
         rt->job_tab[rt->job_tail++ & (rt->job_cap - 1)] = e;
 }
 
+/* Entries come and go with every step of a program that waits, so the runtime keeps some of the usual size. */
+#define JS_JOB_ROOM 4
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(QJS_GC_STRESS)
+#define JS_JOB_POOL 0
+#else
+#define JS_JOB_POOL 128
+#endif
+
+static inline JSJobEntry *js_job_alloc(JSRuntime *rt, int room)
+{
+    const bool small = room <= JS_JOB_ROOM;
+    JSJobEntry *e = rt->job_pool;
+
+    if (likely(small && e != NULL)) {
+        rt->job_pool = e->next;
+        rt->job_pool_n--;
+        return e;
+    }
+    e = js_malloc_rt(rt, sizeof(*e) + (small ? JS_JOB_ROOM : room) * sizeof(JSValue));
+    if (e != NULL)
+        e->small = small;
+    return e;
+}
+
+static inline void js_job_free(JSRuntime *rt, JSJobEntry *e)
+{
+    if (likely(e->small && rt->job_pool_n < JS_JOB_POOL)) {
+        e->next = rt->job_pool;
+        rt->job_pool = e;
+        rt->job_pool_n++;
+    } else {
+        js_free_rt(rt, e);
+    }
+}
+
 /* An entry with room for `room` values, which takes `argc` ones over. Without memory it is NULL, and there is no exception. */
 static JSJobEntry *js_job_new(JSContext *ctx, int kind, int room, int argc, JSValueConst *argv)
 {
-    JSJobEntry *e = js_malloc_rt(ctx->rt, sizeof(*e) + room * sizeof(JSValue));
+    JSJobEntry *e = js_job_alloc(ctx->rt, room);
     int i;
 
     if (!e)
@@ -7117,7 +7160,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
         for (i = 0; i < e->argc; i++)
             JS_FreeValue(ctx, e->argv[i]);
         JS_JOB_DATA_FREE(rt, e);
-        js_free(ctx, e);
+        js_job_free(rt, e);
     }
 #if QJS_EMBED
     JS_FreeValueRT(rt, rt->embed.continuation);
@@ -8504,7 +8547,7 @@ static void js_free_job_list(JSRuntime *rt, JSJobEntry *e)
         for (i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
         JS_JOB_DATA_FREE(rt, e);
-        js_free_rt(rt, e);
+        js_job_free(rt, e);
     }
 }
 
@@ -8786,6 +8829,12 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if QJS_JIT
     js_jit_free(rt);
 #endif
+    while (rt->job_pool != NULL) {
+        JSJobEntry *e = rt->job_pool;
+
+        rt->job_pool = e->next;
+        js_free_rt(rt, e);
+    }
     y_nursery_free(rt);
 
     /* free the classes */
@@ -64237,9 +64286,11 @@ static JSJobEntry *js_async_function_wait(JSContext *ctx, JSAsyncFunctionData *s
 #endif
         return e;
     }
-    e = js_malloc(ctx, sizeof(*e) + 2 * sizeof(JSValue));
-    if (e == NULL)
+    e = js_job_alloc(ctx->rt, 2);
+    if (e == NULL) {
+        JS_ThrowOutOfMemory(ctx);
         return NULL;
+    }
     e->ctx = ctx;
     e->argc = 0;
     e->kind = JS_JOB_AWAIT;
@@ -64392,7 +64443,7 @@ static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e)
     if (e != NULL) {
         s->job = NULL;
         JS_JOB_DATA_FREE(ctx->rt, e);
-        js_free(ctx, e);
+        js_job_free(ctx->rt, e);
         js_async_function_free(ctx->rt, s);
     }
     return ok;
