@@ -17675,6 +17675,7 @@ static inline uint32_t y_slot_queue(YNursery *yn, JSObject **stk, YSlotQueue *q,
     if (!JS_VALUE_HAS_REF_COUNT(v))
         return sp;
     __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(v)), 1, 3);
+    __builtin_prefetch((char *)JS_VALUE_GET_PTR(v) + 56, 0, 3);        /* most of its slots are in the next line */
     if (q->n < Y_PFQ) {
         q->stay[(q->head + q->n) % Y_PFQ] = stay;
         q->v[(q->head + q->n++) % Y_PFQ] = v;
@@ -17835,6 +17836,10 @@ static void y_collect(JSRuntime *rt)
             continue;
         }
         p = stk[--sp];
+        if (sp >= 6) {
+            __builtin_prefetch(js_rc(stk[sp - 6]), 1, 3);
+            __builtin_prefetch((char *)stk[sp - 6] + 56, 0, 3);
+        }
         stay = y_stays(yn, p);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
             sp = y_slot_queue(yn, stk, &q, ((JSVarRef *)p)->value, sp, stay);
