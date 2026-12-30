@@ -124912,6 +124912,18 @@ static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val,
             if (ad >= 1.0 && ad < 1e21)
                 return js_number(trunc(d));
         }
+        if (vtag == JS_TAG_STRING && !JS_VALUE_GET_STRING(argv[0])->is_wide_char) {
+            /* a few digits, and whatever follows */
+            const JSString *q = JS_VALUE_GET_STRING(argv[0]);
+            const uint8_t *c = str8(q);
+            uint32_t i, n = q->len, m = 0;
+
+            for (i = 0; i < n && i < 10 && (uint8_t)(c[i] - '0') < 10; i++)
+                m = m * 10 + (c[i] - '0');
+            /* `0x` is of another base */
+            if (i != 0 && i < 10 && (c[0] != '0' || i > 1 || n == 1 || (c[1] | 0x20) != 'x'))
+                return js_int32((int32_t)m);
+        }
     }
 
     str = JS_ToCString(ctx, argv[0]);
@@ -125618,6 +125630,15 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
     JSString *p;
     JSString *p1;
 
+    if (!lastIndexOf && JS_VALUE_GET_TAG(this_val) == JS_TAG_STRING && JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING &&
+        (argc < 2 || JS_VALUE_GET_TAG(argv[1]) == JS_TAG_INT)) {
+        p = JS_VALUE_GET_STRING(this_val);
+        p1 = JS_VALUE_GET_STRING(argv[0]);
+        pos = argc < 2 ? 0 : min_int(max_int(JS_VALUE_GET_INT(argv[1]), 0), p->len);
+        if (likely(p1->len == 1))
+            return js_int32(string_indexof_char(p, string_get(p1, 0), pos));
+        return js_int32(p1->len <= p->len - pos ? string_indexof(p, p1, pos) : -1);
+    }
     str = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
         return str;
