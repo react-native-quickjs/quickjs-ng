@@ -7011,6 +7011,8 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh);
    cache misses, so without that effect the count goes back. */
 #define JS_DRC_LIM_LONG 65536
 #define JS_DRC_LIM_PIECES 131072 /* while the collector works in pieces: looking at each of what is parked takes time in one stop */
+#define JS_DRC_PARKED_SHARE 24     /* one that waits counts as so many bytes of the nursery's room: js_drc_early */
+#define JS_DRC_LIM_FEW 4096       /* so many wait at least: js_drc_early */
 #define JS_DRC_LIM_LOOK 8       /* collections that are looked at together */
 static void drc_pace_look(JSRuntime *rt, uint32_t made, uint32_t surv)
 {
@@ -18211,7 +18213,7 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     rt->zct_limit = (rt->zct_len + rt->zct_nobj) * 2;
     if (rt->zct_limit < rt->drc_pace.lim)
         rt->zct_limit = rt->drc_pace.lim;
-    if (rt->nursery != NULL ? rt->nursery->gate : y_gate_init) rt->zct_limit = rt->gcp.on ? JS_DRC_LIM_PIECES : 0x7fffffff;
+    if (rt->nursery != NULL ? rt->nursery->gate : y_gate_init) rt->zct_limit = rt->gcp.on ? JS_DRC_LIM_FEW : 0x7fffffff;
 #ifdef QJS_DRC_STRESS
     rt->zct_limit = 0;
 #endif
@@ -18257,12 +18259,14 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
 }
 
 /* Whether a reconcile that only the count of what is parked asks for can wait until the nursery is full, when the work is done in pieces: it empties the
-   nursery, and what had no time to die there is made old, counted, and freed one by one. How much memory may wait is bounded by drc_malloc_mark. */
+   nursery, and what had no time to die there is made old, counted, and freed one by one. How much memory may wait is bounded by drc_malloc_mark. Where much is
+   parked for the room of the nursery, most was made old at once: it is freed while it is in the caches, and its memory is used again. */
 static no_inline bool js_drc_early(JSRuntime *rt)
 {
     uint32_t n = rt->zct_len + rt->zct_nobj;
 
-    if (!rt->gcp.on || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark)
+    if (!rt->gcp.on || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
+        (n >= JS_DRC_LIM_FEW && (uint64_t)n * JS_DRC_PARKED_SHARE >= rt->nursery->budget))
         return false;
     rt->zct_limit = n + 1024;
     return true;
