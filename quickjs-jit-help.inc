@@ -4567,6 +4567,34 @@ static int jit_js_step(JSContext *ctx, JSValue it, JSValue next, int want, JSVal
     return done < 0 ? -1 : done + 1;
 }
 
+static JSValue JJ_CC jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place);
+
+/* The same where it was a Map's or a Set's keys or values before: compiled code makes the steps in between itself, and the first and the last come here. */
+static JSValue JJ_CC jh_map_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
+{
+    if (likely(JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(next) == JS_TAG_OBJECT)) {
+        JSObject *t = JS_VALUE_GET_OBJ(it), *f = JS_VALUE_GET_OBJ(next);
+        const int set = t->class_id - JS_CLASS_MAP_ITERATOR;
+        JSMapIteratorData *d;
+
+        if (likely((unsigned)set <= 1 && f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.c_function.iterator_next == js_map_iterator_next &&
+                   f->u.cfunc.magic == set && (d = t->u.map_iterator_data)->kind != JS_ITERATOR_KIND_KEY_AND_VALUE)) {
+            JSMapRecord *mr = js_map_iterator_move(ctx, d, set);
+            JSJit *J = ctx->rt->jit;
+
+            J->step_out[0] = index;
+            if (mr == NULL) {
+                J->step_out[1] = JS_UNDEFINED;
+                jit_mapit_keep(ctx->rt, t);
+                return JS_UNINITIALIZED;
+            }
+            J->step_out[1] = it;
+            return d->kind == JS_ITERATOR_KIND_KEY || set ? mr->key : mr->value;
+        }
+    }
+    return jh_iter_step(ctx, it, next, index, place);
+}
+
 static JSValue JJ_CC jh_iter_step(JSContext *ctx, JSValue it, JSValue next, JSValue index, JSValue place)
 {
     JSJit *J = ctx->rt->jit;
@@ -5356,7 +5384,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
 #if QJS_EMBED
     H(FAST_BOX, jh_fast_box);
 #endif
-    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_iter_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
+    H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_map_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
     H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);

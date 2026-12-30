@@ -2100,6 +2100,12 @@ struct JSContext {
     } iter_facts[4];
     struct {
         uint32_t epoch;
+        int16_t state;          /* the same */
+        int16_t magic;          /* what js_create_map_iterator is called with */
+        struct JSObject *next;  /* the builtin, a property of the iterators' prototype */
+    } map_facts[2];             /* js_map_iteration_pristine for maps and for sets */
+    struct {
+        uint32_t epoch;
         uint32_t looked, yes;   /* js_typed_species_is_default, one bit for each class of typed arrays */
     } species_facts;
     /* The original `next` of generators while nothing on their prototypes is changed, else NULL: js_gen_iter_next_pristine's answer, kept
@@ -36278,6 +36284,9 @@ static JSObject *js_gen_iter_next_pristine(JSContext *ctx);
 static JSValue regvm_map_iterator(JSContext *ctx, JSValue v);
 static JSValue regvm_iterator_next(JSContext *ctx, JSValue it);
 
+static inline bool js_map_iteration_pristine(JSContext *ctx, const JSObject *p);
+static JSValue js_map_iterator_open(JSContext *ctx, JSValueConst map, int magic);
+
 static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
                                           bool is_async)
 {
@@ -36288,6 +36297,19 @@ static __exception int regvm_for_of_start(JSContext *ctx, JSValue *regs_sp,
     if (unlikely(ctx->delegate_result != NULL) && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT &&
         JS_VALUE_GET_OBJ(regs_sp[-1]) == ctx->delegate_result) {
         regs_sp[0] = JS_UNDEFINED;
+        return 0;
+    }
+    if (!is_async && JS_VALUE_GET_TAG(regs_sp[-1]) == JS_TAG_OBJECT && js_map_iteration_pristine(ctx, JS_VALUE_GET_OBJ(regs_sp[-1]))) {
+        const int set = JS_VALUE_GET_OBJ(regs_sp[-1])->class_id - JS_CLASS_MAP;
+
+        obj = js_map_iterator_open(ctx, regs_sp[-1], ctx->map_facts[set].magic);
+        if (JS_IsException(obj))
+            return -1;
+        regs_sp[-1] = obj;
+        REG_ADOPT(ctx->rt, obj);
+        method = js_dup(JS_MKPTR(JS_TAG_OBJECT, ctx->map_facts[set].next));
+        regs_sp[0] = method;
+        REG_ADOPT(ctx->rt, method);
         return 0;
     }
     /* a primitive string iterated by the original string iterator: a cursor over the string */
@@ -36748,6 +36770,23 @@ static inline JSProperty *js_own_data_hinted(JSObject *o, JSAtom atom, uint32_t 
         return NULL;
     *hint = (uint32_t)(prs - sp);
     return pr;
+}
+
+/* An own data property, made first when it is a builtin that nobody has read yet; NULL when there is none. */
+static JSProperty *js_own_builtin(JSContext *ctx, JSObject *p, JSAtom atom)
+{
+    JSProperty *pr;
+    JSShapeProperty *prs = find_own_property(&pr, p, atom);
+
+    if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
+        JSValue v = JS_GetProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), atom);      /* runs nothing of the program */
+
+        if (JS_IsException(v))
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        JS_FreeValue(ctx, v);
+        prs = find_own_property(&pr, p, atom);
+    }
+    return prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT ? pr : NULL;
 }
 
 static bool js_array_iter_protos_pristine_walk(JSContext *ctx)
@@ -119153,6 +119192,10 @@ fail:
     return JS_EXCEPTION;
 }
 
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+static JSValue js_map_list(JSContext *ctx, JSMapState *s, int kind, bool set);
+#endif
+
 static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -119190,6 +119233,10 @@ static JSValue js_array_from(JSContext *ctx, JSValueConst this_val,
         if (src->class_id == JS_CLASS_ARRAY && src->fast_array && JS_ARR_GENERIC(src) && src->u.array.count <= INT32_MAX &&
             js_array_iteration_pristine(ctx, src))
             return js_create_array(ctx, (int)src->u.array.count, vc(JS_ARR_VALS_RD(src)));
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+        if (js_map_iteration_pristine(ctx, src))
+            return js_map_list(ctx, src->u.map_state, ctx->map_facts[src->class_id - JS_CLASS_MAP].magic >> 2, src->class_id == JS_CLASS_SET);
+#endif
     }
 #if QJS_EMBED
     if (JS_IsUndefined(items) || JS_IsNull(items)) {
@@ -124038,7 +124085,6 @@ static JSObject *js_gen_iter_next_pristine_walk(JSContext *ctx)
 {
     JSObject *gp = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_GENERATOR]);
     JSObject *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ITERATOR]);
-    JSShapeProperty *prs;
     JSProperty *pr;
     JSObject *f, *nf;
 
@@ -124047,15 +124093,13 @@ static JSObject *js_gen_iter_next_pristine_walk(JSContext *ctx)
     if (gp->is_exotic || ip->is_exotic || gp->shape->proto != ip ||
         find_own_property(&pr, gp, JS_ATOM_Symbol_iterator) != NULL)
         return NULL;
-    prs = find_own_property(&pr, gp, JS_ATOM_next);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+    if ((pr = js_own_builtin(ctx, gp, JS_ATOM_next)) == NULL)
         return NULL;
     nf = JS_VALUE_GET_OBJ(pr->u.value);
     if (nf->class_id != JS_CLASS_C_FUNCTION || nf->u.cfunc.cproto != JS_CFUNC_iterator_next ||
         nf->u.cfunc.c_function.iterator_next != js_generator_next || nf->u.cfunc.magic != GEN_MAGIC_NEXT)
         return NULL;
-    prs = find_own_property(&pr, ip, JS_ATOM_Symbol_iterator);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT)
+    if ((pr = js_own_builtin(ctx, ip, JS_ATOM_Symbol_iterator)) == NULL)
         return NULL;
     f = JS_VALUE_GET_OBJ(pr->u.value);
     if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.cproto != JS_CFUNC_generic ||
@@ -137662,6 +137706,45 @@ typedef struct JSMapIteratorData {
 #if QJS_REGVM
 static JSValue js_create_map_iterator(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 
+static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int *pdone, int magic);
+
+static bool js_map_iteration_look(JSContext *ctx, int set)
+{
+    JSObject *home = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP + set]), *ip = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + set]), *f;
+    JSProperty *pr;
+
+    /* a later write to either moves the epoch the answer is kept under */
+    js_aot_mark_prototype(ctx->rt, home);
+    js_aot_mark_prototype(ctx->rt, ip);
+    if ((pr = js_own_builtin(ctx, home, JS_ATOM_Symbol_iterator)) == NULL)
+        return false;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    if (f->class_id != JS_CLASS_C_FUNCTION || f->u.cfunc.realm != ctx || f->u.cfunc.cproto != JS_CFUNC_generic_magic ||
+        f->u.cfunc.c_function.generic_magic != js_create_map_iterator || (f->u.cfunc.magic & 3) != set)
+        return false;
+    ctx->map_facts[set].magic = f->u.cfunc.magic;
+    if ((pr = js_own_builtin(ctx, ip, JS_ATOM_next)) == NULL)
+        return false;
+    f = JS_VALUE_GET_OBJ(pr->u.value);
+    ctx->map_facts[set].next = f;
+    return f->class_id == JS_CLASS_C_FUNCTION && f->u.cfunc.cproto == JS_CFUNC_iterator_next && f->u.cfunc.magic == set &&
+           f->u.cfunc.c_function.iterator_next == js_map_iterator_next;
+}
+
+/* Is it a Map or a Set that the builtins walk, with nothing changed on the way? */
+static inline bool js_map_iteration_pristine(JSContext *ctx, const JSObject *p)
+{
+    int set = p->class_id - JS_CLASS_MAP;
+
+    if ((unsigned)set > 1 || p->shape->prop_count != 0 || p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[p->class_id]))
+        return false;
+    if (unlikely(ctx->map_facts[set].state == 0 || ctx->map_facts[set].epoch != ctx->rt->aot_pic_epoch)) {
+        ctx->map_facts[set].state = js_map_iteration_look(ctx, set) ? 2 : 1;
+        ctx->map_facts[set].epoch = ctx->rt->aot_pic_epoch;
+    }
+    return ctx->map_facts[set].state == 2;
+}
+
 /* The iterator of a for-of over a Map or a Set. */
 static JSValue js_map_iterator_open(JSContext *ctx, JSValueConst map, int magic)
 {
@@ -137943,6 +138026,55 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
 
 /* Append what is left in the map's or set's iterator to the array dst, whose elements end at `pos`, when `method` is its own next(). The iterator
    is at its end after that. -1: exception, 0: not such a case. */
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+/* An array of what a walk over the map or the set gives, whose iterator nobody sees. */
+static JSValue js_map_list(JSContext *ctx, JSMapState *s, int kind, bool set)
+{
+    JSValue t[32], r, pair[2];
+    struct list_head *el;
+    uint32_t n = 0, i;
+    JSObject *q;
+
+    if (s->record_count > countof(t)) {
+        r = js_allocate_fast_array(ctx, s->record_count);
+        if (JS_IsException(r))
+            return r;
+        q = JS_VALUE_GET_OBJ(r);
+        list_for_each(el, &s->records) {
+            JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+
+            if (mr->empty)
+                continue;
+            pair[0] = mr->key;
+            pair[1] = set ? mr->key : mr->value;
+            pair[0] = kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? js_create_array(ctx, 2, vc(pair)) : js_dup(pair[kind == JS_ITERATOR_KIND_VALUE]);
+            if (JS_IsException(pair[0])) {
+                JS_FreeValue(ctx, r);
+                return JS_EXCEPTION;
+            }
+            set_value(ctx, &JS_ARR_VALS(q)[n++], pair[0]);
+        }
+        return r;
+    }
+    list_for_each(el, &s->records) {
+        JSMapRecord *mr = list_entry(el, JSMapRecord, link);
+
+        if (mr->empty)
+            continue;
+        pair[0] = mr->key;
+        pair[1] = set ? mr->key : mr->value;
+        t[n] = kind == JS_ITERATOR_KIND_KEY_AND_VALUE ? js_create_array(ctx, 2, vc(pair)) : pair[kind == JS_ITERATOR_KIND_VALUE];
+        if (JS_IsException(t[n]))
+            break;
+        n++;
+    }
+    r = n == s->record_count ? n != 0 ? js_create_array(ctx, (int)n, vc(t)) : js_empty_result(ctx) : JS_EXCEPTION;
+    for (i = 0; kind == JS_ITERATOR_KIND_KEY_AND_VALUE && i < n; i++)
+        JS_FreeValue(ctx, t[i]);
+    return r;
+}
+#endif
+
 static int js_append_map_iterator(JSContext *ctx, JSObject *dst, uint32_t *ppos, JSValueConst iter, JSValueConst method)
 {
     JSObject *f, *o;
