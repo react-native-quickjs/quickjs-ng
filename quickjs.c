@@ -21754,8 +21754,16 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
         return -1;
 #endif
 #if QJS_JIT
-    if (rt->jit != NULL && js_jit_on_poll(ctx))
-        return 0;               /* a poll of the compiler's, more often than the embedder's handler is asked */
+    if (rt->jit != NULL && js_jit_on_poll(ctx)) {
+        /* a poll of the compiler's, more often than the embedder's handler is asked: a search of the heap goes on at each */
+        if (unlikely(rt->gcp.more)) {
+            js_drc_safepoint(rt);
+            gcp_poll(rt);
+            if (rt->gcp.on && ctx->interrupt_counter > JS_INTERRUPT_COUNTER_INIT / 10)
+                ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT / 10 - (ctx->interrupt_counter & 127);
+        }
+        return 0;
+    }
 #endif
 #ifdef QJS_GC_STRESS
     if (js_gc_stress_poll)

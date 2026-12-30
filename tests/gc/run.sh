@@ -44,6 +44,9 @@ often() {
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do for a in free limit arrays; do
         echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|dropped-trees|$RUN dropped-trees.js $((FEW ? 15000 : 60000)) $((FEW ? 4 : 1))"; done
+    for m in "" "SAVED=1 "; do for a in "" " QJS_JIT_MODE=off" " QJS_GC_SMALL=1" " QJS_GC_SMALL=1 QJS_JIT_MODE=off"; do
+        echo "${m}QJS_GC_PIECES=1000$a|never-called|$RUN never-called.js $((FEW ? 40000 : 300000)) $((FEW ? 4 : 1))"; done; done
+    echo "QJS_GC_PIECES=300 QJS_GC_SMALL=1 QJS_Y_KEEP=2 QJS_Y_CHECK=1 QJS_JIT_MODE=off|never-called|$RUN never-called.js 40000 4"
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
     echo "QJS_GC_PIECES=1000|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 1))"

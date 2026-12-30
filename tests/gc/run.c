@@ -1,4 +1,5 @@
 // Runs the frame programs of this folder: a small host with a tree of nodes of its own, as a browser has. usage: gc-run programs.js PROGRAM MB [FRAMES] [fast]
+// With SAVED in the environment the program is compiled, saved, read again and run from that.
 // A node holds its children and its listeners, and marks them. What a document holds by hold() is a plain count that no mark function mentions.
 #include <stdio.h>
 #include <stdlib.h>
@@ -267,6 +268,31 @@ static int eval(JSContext *ctx, const char *src, size_t len, const char *name, i
     return bad;
 }
 
+// Compiles the program, saves it, and runs what it reads back: its functions wait in the file until they are called, as those of an app do.
+static int run_saved(JSContext *ctx, const char *src, size_t len, const char *name)
+{
+    JSValue v = JS_Eval(ctx, src, len, name, JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    size_t n;
+    uint8_t *file;
+    int bad;
+
+    if (JS_IsException(v)) {
+        js_std_dump_error(ctx);
+        return 1;
+    }
+    file = JS_WriteObject(ctx, &n, v, JS_WRITE_OBJ_BYTECODE);
+    JS_FreeValue(ctx, v);
+    v = file != NULL ? JS_ReadObject(ctx, file, n, JS_READ_OBJ_BYTECODE | JS_READ_OBJ_LAZY) : JS_EXCEPTION;
+    js_free(ctx, file);
+    if (!JS_IsException(v))
+        v = JS_EvalFunction(ctx, v);
+    bad = JS_IsException(v);
+    if (bad)
+        js_std_dump_error(ctx);
+    JS_FreeValue(ctx, v);
+    return bad;
+}
+
 int main(int argc, char **argv)
 {
     static const char imports[] = "import * as std from 'qjs:std'; import * as os from 'qjs:os'; globalThis.std = std; globalThis.os = os;";
@@ -303,7 +329,8 @@ int main(int argc, char **argv)
     src = js_load_file(ctx, &len, argv[1]);
     if (src == NULL)
         return 2;
-    r = eval(ctx, imports, sizeof(imports) - 1, "<imports>", JS_EVAL_TYPE_MODULE) || eval(ctx, (char *)src, len, argv[1], JS_EVAL_TYPE_GLOBAL);
+    r = eval(ctx, imports, sizeof(imports) - 1, "<imports>", JS_EVAL_TYPE_MODULE) ||
+        (getenv("SAVED") ? run_saved(ctx, (char *)src, len, argv[1]) : eval(ctx, (char *)src, len, argv[1], JS_EVAL_TYPE_GLOBAL));
     js_free(ctx, src);
     if (!r)
         r = js_std_loop(ctx);
