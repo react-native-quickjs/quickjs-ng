@@ -5910,7 +5910,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 }
 
 #define Y_CHUNK_IDX 0xfffe
-static void y_chunk_free_cell(void *ptr);
+static void y_chunk_free_cell(JSRuntime *rt, void *ptr);
 void js_free_rt(JSRuntime *rt, void *ptr)
 {
     JSMallocState *s;
@@ -5921,7 +5921,7 @@ void js_free_rt(JSRuntime *rt, void *ptr)
     s = &rt->malloc_state;
     /* A nursery cell is not an arena block, also in a build that allocates every block individually (ASan) */
     if (unlikely(container_of(ptr, JSMallocBlockHeader, user_data)->u.block_idx == Y_CHUNK_IDX)) {
-        y_chunk_free_cell(ptr);
+        y_chunk_free_cell(rt, ptr);
         return;
     }
     if (likely(!JS_ARENA_LARGE_BLOCKS_ONLY)) {
@@ -7058,7 +7058,7 @@ static void drc_pace_look(JSRuntime *rt, uint32_t made, uint32_t surv)
 }
 /* ---- Stage 0 nursery (scratch): chunked bump allocator for ctor-built Pairs ---- */
 uint64_t qjs_y_oldcap[16]; static int y_norec_g; static uint64_t y_stopn;     /* QJS_Y_NOREC, QJS_Y_STOPN */
-typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi, inv; struct YNursery *nur; uint32_t kept; bool listed; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
+typedef struct YChunk { uint8_t *bump; uint32_t pad0; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi, pad1; struct YNursery *nur; uint32_t kept; bool listed; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
 #define Y_REGION_SZ (1ull << 30)
 /* The cells of a chunk that hold an old object, one bit each, in the mapping behind the last chunk: a chunk that is used again finds its free cells without reading any.
    A bit is set when a cell is made old and cleared when that object is freed; a chunk in the pool has none. */
@@ -7066,6 +7066,10 @@ typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec
 #define Y_OCC_WORDS ((65536 / Y_CELL_MIN + 63) / 64)
 typedef uint64_t YOcc[Y_OCC_WORDS];
 #define Y_OCC_SZ (Y_REGION_SZ / 65536 * sizeof(YOcc))
+/* What freeing an old object of a chunk needs, behind the bits: these of all chunks are together, and the chunk's own header is seldom in the cache then.
+   `live`: its old objects; `inv`: 2^32 / stride rounded up. */
+typedef struct YSide { uint32_t live, inv; } YSide;
+#define Y_SIDE_SZ (Y_REGION_SZ / 65536 * sizeof(YSide))
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the prelude");
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
@@ -7291,11 +7295,12 @@ static inline JSValue js_young_result(JSValue v)
 static int y_tsc_on = -1;
 static inline uint64_t y_tsc(void) { int on = JS_RELAXED_LOAD(y_tsc_on); if (unlikely(on < 0)) JS_RELAXED_STORE(y_tsc_on, on = js_env("QJS_Y_STATS") != NULL); return on ? js_cycles() : 0; }
 #define Y_CHUNK_OF(p) ((YChunk *)((uintptr_t)(p) & ~((uintptr_t)y_chunk_sz - 1)))
+#define Y_SIDE_OF(c) (&((YSide *)(uintptr_t)(Y_BASE + Y_REGION_SZ + Y_OCC_SZ))[((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536])
 #define Y_OCC_OF(c) (((YOcc *)(uintptr_t)(Y_BASE + Y_REGION_SZ))[((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536])
-/* The number of the cell with the object `p`. `inv` is 2^32 / stride rounded up, which divides every offset within a chunk exactly. */
+/* The number of the cell with the object `p`. Times `inv` divides every offset within a chunk exactly. */
 static inline uint32_t y_cell_index(const YChunk *c, const void *p)
 {
-    return (uint32_t)(((uint64_t)((uintptr_t)p - 8 - 64 - (uintptr_t)c) * c->inv) >> 32);
+    return (uint32_t)(((uint64_t)((uintptr_t)p - 8 - 64 - (uintptr_t)c) * Y_SIDE_OF(c)->inv) >> 32);
 }
 static inline void y_occ_set(YChunk *c, const void *p)
 {
@@ -7327,8 +7332,8 @@ static void y_occ_check(YChunk *c)
             abort();
         }
     }
-    if (set != c->live) {
-        fprintf(stderr, "QJS_GC_STRESS: the nursery chunk %p has %u old objects and %u cells marked as used\n", (void *)c, c->live, set);
+    if (set != Y_SIDE_OF(c)->live) {
+        fprintf(stderr, "QJS_GC_STRESS: the nursery chunk %p has %u old objects and %u cells marked as used\n", (void *)c, Y_SIDE_OF(c)->live, set);
         abort();
     }
 }
@@ -7424,10 +7429,10 @@ static int y_region_map(void)
     if (state != 0)
         return state == 1;
 #if JS_HAVE_MMAP && UINTPTR_MAX > UINT32_MAX    /* a 32-bit program has no room for the range, and no nursery */
-    r = mmap((void *)Y_BASE, Y_REGION_SZ + Y_OCC_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    r = mmap((void *)Y_BASE, Y_REGION_SZ + Y_OCC_SZ + Y_SIDE_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
     if (r != (void *)Y_BASE) {
         if (r != MAP_FAILED)
-            munmap(r, Y_REGION_SZ + Y_OCC_SZ);
+            munmap(r, Y_REGION_SZ + Y_OCC_SZ + Y_SIDE_SZ);
 #else
     r = NULL;
     {
@@ -7553,7 +7558,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         yn->owned++;
         yn->cnt[12]++;
     }
-    c->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx; c->inv = UINT32_MAX / k->stride + 1;
+    Y_SIDE_OF(c)->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx; Y_SIDE_OF(c)->inv = UINT32_MAX / k->stride + 1;
     y_nurs_add(yn, c);
     k->cur = c;
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
@@ -7608,7 +7613,7 @@ static void y_chunk_release(YChunk *c) {
     YNursery *yn = c->nur;
     if (c->rec == 1) return;
     c->listed = false; c->kept = 0;
-    c->ymode = 0; c->live = 0;
+    c->ymode = 0; Y_SIDE_OF(c)->live = 0;
     c->scan = (uint8_t *)yn->pool; yn->pool = c; yn->pool_n++;
     yn->rt->malloc_state.malloc_count--; yn->rt->malloc_state.malloc_size -= y_chunk_sz;
     y_marks_move(yn->rt, -(ptrdiff_t)y_chunk_sz);
@@ -7666,7 +7671,7 @@ static void y_nursery_free(JSRuntime *rt)
         YChunk *c = gone;
 
         gone = (YChunk *)c->scan;
-        if (c->live)
+        if (Y_SIDE_OF(c)->live)
             memset(Y_OCC_OF(c), 0, sizeof(YOcc));
         /* Nothing of the cells may be left: the next runtime counts its epochs from the start too, and would take an old cell for one of its own.
            Linux gets the memory back and gives a zeroed page when the chunk is used again; another system may give the page with what was in it. */
@@ -7675,7 +7680,7 @@ static void y_nursery_free(JSRuntime *rt)
 #else
         memset((uint8_t *)c + 64, 0, y_chunk_sz - 64);
 #endif
-        c->live = 0; c->ymode = 0; c->rec = 0; c->kept = 0; c->listed = false;
+        Y_SIDE_OF(c)->live = 0; c->ymode = 0; c->rec = 0; c->kept = 0; c->listed = false;
         c->nur = NULL;
         y_region_enter();
         c->scan = (uint8_t *)y_region_pool;
@@ -7705,13 +7710,14 @@ int JS_SetNursery(JSRuntime *rt, bool on)
         y_nursery_new(rt);
     return 0;
 }
-static void y_chunk_free_cell(void *ptr) {
+static void y_chunk_free_cell(JSRuntime *rt, void *ptr) {
     YChunk *c = Y_CHUNK_OF(ptr);
-    YNursery *yn = c->nur;
+    YSide *sd = Y_SIDE_OF(c);
+    YNursery *yn = rt->nursery;
     yn->cnt[4]++;
     Y_KIND(ptr) = 0x20; yn->livecells--;
     y_occ_clear(c, ptr);
-    if (--c->live == 0 && !c->ymode) y_chunk_release(c);
+    if (--sd->live == 0 && !c->ymode) y_chunk_release(c);
 }
 /* Pretenuring. Each shape that nursery cells are made with owns a site record: how many young cells were made with it and how many were promoted. A
    site whose cells almost all survive makes them old (one in 64 stays young to keep measuring); the nursery itself stays on for every other site. A
@@ -7730,7 +7736,7 @@ static inline void y_cell_used(YNursery *yn, YChunk *c, void *p, uint32_t site)
         c->kept--;
         return;
     }
-    c->live++;
+    Y_SIDE_OF(c)->live++;
     yn->livecells++;
     y_occ_set(c, p);
 }
@@ -7974,7 +7980,7 @@ static __attribute__((noinline, preserve_all)) void y_slot_touch_slow(JSValue *p
     if (!ch->stride || (uintptr_t)pval < (uintptr_t)ch + 64)
         return;
     off = (uint32_t)((uintptr_t)pval - ((uintptr_t)ch + 64));
-    idx = (uint32_t)((uint64_t)off * ch->inv >> 32);      /* off / stride, both below 2^16 */
+    idx = (uint32_t)((uint64_t)off * Y_SIDE_OF(ch)->inv >> 32);      /* off / stride, both below 2^16 */
     if ((idx + 1) * ch->stride > y_chunk_sz - 64)
         return;
     p = (uintptr_t)ch + 64 + idx * ch->stride + 8;
@@ -16629,7 +16635,7 @@ static void free_object(JSRuntime *rt, JSObject *p)
 static inline __attribute__((always_inline)) void js_free_block_flat(JSRuntime *rt, void *ptr)
 {
     JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
-    if (unlikely(b->u.block_idx == Y_CHUNK_IDX)) { y_chunk_free_cell(ptr); return; }
+    if (unlikely(b->u.block_idx == Y_CHUNK_IDX)) { y_chunk_free_cell(rt, ptr); return; }
     unsigned int block_idx = b->u.block_idx;
 
     if (likely(!JS_ARENA_LARGE_BLOCKS_ONLY && block_idx != JS_ARENA_FREE_NIL)) {
@@ -16677,7 +16683,7 @@ typedef struct JSFreeAcc {
 static inline __attribute__((always_inline)) void js_free_block_acc(JSRuntime *rt, void *ptr, JSFreeAcc *acc)
 {
     JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
-    if (unlikely(b->u.block_idx == Y_CHUNK_IDX)) { y_chunk_free_cell(ptr); return; }
+    if (unlikely(b->u.block_idx == Y_CHUNK_IDX)) { y_chunk_free_cell(rt, ptr); return; }
     unsigned int block_idx = b->u.block_idx;
 
     if (likely(js_blk_cache_on) && likely(block_idx != JS_ARENA_FREE_NIL)) {
@@ -17935,7 +17941,7 @@ static void y_collect(JSRuntime *rt)
             YChunk *c = Y_CHUNK_OF(p);
             Y_SITE_OF(p) = 0;
             Y_KIND(p) = 0x20;
-            c->live--; c->kept--; yn->livecells--;
+            Y_SIDE_OF(c)->live--; c->kept--; yn->livecells--;
             y_occ_clear(c, p);
         }
     }
@@ -17970,7 +17976,7 @@ static void y_collect(JSRuntime *rt)
         bool waits = c->rec == 1;       /* on the list of those with room already */
         c->ymode = 0; c->rec = waits;
         c->listed = false;
-        if (c->live == 0) { yn->cnt[5]++; y_chunk_release(c); }
+        if (Y_SIDE_OF(c)->live == 0) { yn->cnt[5]++; y_chunk_release(c); }
         else {
             yn->cnt[6]++;
             if (c->kept != 0) {
@@ -17981,7 +17987,7 @@ static void y_collect(JSRuntime *rt)
                 yn->nurs_cells += (y_chunk_sz - 64) / c->stride;
                 rt->gcp.fresh += (size_t)c->kept * c->stride;           /* these are not old */
             }
-            if (!waits && (uint64_t)c->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
+            if (!waits && (uint64_t)Y_SIDE_OF(c)->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
                 YCls *k = &yn->cls[c->bsi];
                 /* without room on the list its free cells stay unused until the chunk is empty */
                 if (y_table_room(&k->rec, &k->rec_cap, k->rec_n + 1, 64)) { c->rec = 1; k->rec[k->rec_n++] = c; }
