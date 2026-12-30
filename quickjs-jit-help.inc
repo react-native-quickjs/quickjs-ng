@@ -2096,6 +2096,39 @@ static __attribute__((noinline)) JSValue jit_binary(JSContext *ctx, JSValue a, J
     return unlikely(e) ? JS_EXCEPTION : jit_out(ctx, r);
 }
 
+/* The digits of an integer, right-aligned before `end`. */
+static inline uint8_t *jit_digits(uint8_t *end, int32_t v)
+{
+    uint32_t u = v < 0 ? 0u - (uint32_t)v : (uint32_t)v;
+
+    do {
+        *--end = (uint8_t)('0' + u % 10);
+        u /= 10;
+    } while (u != 0);
+    if (v < 0)
+        *--end = '-';
+    return end;
+}
+
+/* A short text and an integer, in this order or with `turned` in the other. */
+static JSValue jit_join_int(JSContext *ctx, JSString *p, int32_t v, bool turned)
+{
+    uint8_t t[16], *e = &t[12], *b = jit_digits(e, v), *d;
+    uint32_t n = p->len, m = (uint32_t)(e - b);
+    const uint8_t *c = str8(p);
+    JSString *r;
+
+    JIT_HOLD(c);
+    r = js_alloc_string(ctx, (int)(n + m), 0);
+    if (unlikely(r == NULL))
+        return JS_EXCEPTION;
+    d = str8(r);
+    js_copy_short(turned ? d + m : d, c, n);
+    js_copy_short(turned ? d : d + n, b, m);
+    d[n + m] = '\0';
+    return jit_out_text(ctx, r);
+}
+
 /* Mostly it joins two short texts, which needs nothing of the above. Two names are left to it: their join may be known already. */
 static JSValue JJ_CC jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t sub)
 {
@@ -2118,6 +2151,12 @@ static JSValue JJ_CC jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t su
             return jit_out_text(ctx, r);
         }
     }
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_STRING && JS_VALUE_GET_TAG(b) == JS_TAG_INT && !JS_VALUE_GET_STRING(a)->is_wide_char &&
+        JS_VALUE_GET_STRING(a)->len < JIT_GROW_MIN)
+        return jit_join_int(ctx, JS_VALUE_GET_STRING(a), JS_VALUE_GET_INT(b), false);
+    if (sub == REG_BIN_ADD && JS_VALUE_GET_TAG(a) == JS_TAG_INT && JS_VALUE_GET_TAG(b) == JS_TAG_STRING && !JS_VALUE_GET_STRING(b)->is_wide_char &&
+        JS_VALUE_GET_STRING(b)->len < 255)
+        return jit_join_int(ctx, JS_VALUE_GET_STRING(b), JS_VALUE_GET_INT(a), true);
     return jit_binary(ctx, a, b, sub);
 }
 
