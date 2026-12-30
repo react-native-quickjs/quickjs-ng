@@ -8,11 +8,6 @@
 #include "../quickjs.h"
 #include "../quickjs-embed.h"
 
-/* Whether a host with cells and hooks gets its garbage found in pieces. As long as each of its collections is one stop, begin and end are called for all of them. */
-#ifndef HOOKS_IN_PIECES
-#define HOOKS_IN_PIECES 0
-#endif
-
 #define N 24000     /* host objects in each part */
 #define HELD 64
 #define PARKED 64
@@ -234,7 +229,7 @@ static int on_poll(JSContext *c, void *opaque)
 
 /* ---- hooks ---- */
 
-static int begins, ends, inside, hook_does;
+static int begins, ends, inside, hook_does, collected, in_collected;
 static int parked[PARKED], parked_n;    /* objects that only a slot names */
 static JSValue *const parks = slots + HELD;
 
@@ -273,6 +268,21 @@ static void on_end(JSRuntime *r, void *opaque)
     ends++;
     for (i = 0; i < parked_n; i++)
         CHECK(objs[parked[i]].state == ALIVE && objs[parked[i]].cell != NULL && !JS_IsUninitialized(objs[parked[i]].cell->value), parked[i]);
+}
+
+/* Collections in pieces have ended: it may run JS. */
+static void on_collected(JSRuntime *r, const QJSCollected *c, void *opaque)
+{
+    static const char src[] = "(() => { let n = 0; for (let i = 0; i < 2000; i++) n += [i].map(x => ({ x })).length; return n; })()";
+    JSValue v;
+
+    CHECK(inside == 0 && !in_collected && pieces != 0, collected);
+    CHECK(c->count > 0 && c->began != 0 && c->took > 0 && c->took < 60000000000, collected);
+    collected += (int)c->count;
+    in_collected = 1;
+    v = JS_Eval(ctx, src, sizeof(src) - 1, "<collected>", 0);
+    CHECK(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) == 2000, collected);
+    in_collected = 0;
 }
 
 /* ---- the program ---- */
@@ -343,13 +353,13 @@ static void run(const char *src)
 
 static void open_runtime(bool with_hooks)
 {
-    static const QJSGCHooks gc = { .begin = on_begin, .end = on_end };
+    static const QJSGCHooks gc = { .begin = on_begin, .end = on_end, .collected = on_collected };
     JSValue g;
     int i;
 
     memset(objs, 0, sizeof(objs));
     memset(held, 0, sizeof(held));
-    made = tick = dead_n = oldest = taken_n = taking = begins = ends = inside = hook_does = parked_n = 0;
+    collected = made = tick = dead_n = oldest = taken_n = taking = begins = ends = inside = hook_does = parked_n = 0;
     for (i = 0; i < SLOTS; i++)
         slots[i] = JS_UNDEFINED;
     rt = JS_NewRuntime();
@@ -400,10 +410,8 @@ static void go(void)
     if (getenv("QJS_EMBED_TEST_SHOW"))
         printf("%s, pieces %d: %d of %d objects died and begin was called %d times before the collection asked for\n", part, pieces, dead_n,
                made, begins);
-#if HOOKS_IN_PIECES
     if (pieces)
-        CHECK(dead_n > N / 4, dead_n);
-#endif
+        CHECK(dead_n > N / 10, dead_n);     /* how many depends on how much else the machine does */
     JS_RunGC(rt);
 }
 
@@ -454,6 +462,7 @@ static void reads_with_hooks(void)
     open_runtime(true);
     go();
     CHECK(dead_n > N / 40 && begins > 0, dead_n);
+    CHECK((collected > 0) == (pieces != 0), collected);
     close_runtime();
 }
 
@@ -509,10 +518,8 @@ static void nothing_found(void)
     begins = ends = 0;
     run("for (let i = 0; i < 300000; i++) { const x = { i }; x.me = { x }; old.push(x); }");
     CHECK(begins == ends, begins);
-#if HOOKS_IN_PIECES
     if (pieces)
-        CHECK(begins == 0, begins);
-#endif
+        CHECK(begins == 0, begins);         /* they are called for a collection in one stop */
     close_runtime();
 }
 

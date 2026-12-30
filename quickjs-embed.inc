@@ -769,6 +769,40 @@ static void js_embed_gc_end(JSRuntime *rt)
     }
 }
 
+/* A collection in pieces has ended. The host hears of it where it may run JS. */
+static void js_embed_collected(JSRuntime *rt, bool full, uint64_t began, uint64_t cycles)
+{
+    JSEmbedRT *e = &rt->embed;
+    QJSCollected *c = &e->collected;
+
+    if (!e->has_gc_hooks || e->gc.collected == NULL)
+        return;
+    if (c->count++ == 0 || began < c->began)
+        c->began = began;
+    c->full |= full;
+    c->took += cycles / 3;
+    if (!e->in_collected_hook)
+        __atomic_or_fetch(&e->attention, JS_ATT_COLLECTED, __ATOMIC_RELEASE);
+}
+
+static void js_embed_tell_collected(JSRuntime *rt)
+{
+    JSEmbedRT *e = &rt->embed;
+    QJSCollected c = e->collected;
+
+    __atomic_and_fetch(&e->attention, ~(uint32_t)JS_ATT_COLLECTED, __ATOMIC_ACQ_REL);
+    if (e->in_collected_hook)
+        return;
+    memset(&e->collected, 0, sizeof(e->collected));
+    if (c.count == 0 || !e->has_gc_hooks || e->gc.collected == NULL || rt->in_free)
+        return;
+    e->in_collected_hook = true;
+    e->gc.collected(rt, &c, e->gc.opaque);
+    e->in_collected_hook = false;
+    if (e->collected.count != 0)        /* the hook ran JS, and one has ended meanwhile: the next check tells of it */
+        __atomic_or_fetch(&e->attention, JS_ATT_COLLECTED, __ATOMIC_RELEASE);
+}
+
 static __attribute__((noinline)) bool js_limit_moves(JSRuntime *rt, size_t size)
 {
     JSEmbedRT *e = &rt->embed;
@@ -925,6 +959,14 @@ static __attribute__((noinline)) int js_embed_attention(JSContext *ctx)
             js_host_leave(ctx, &saved);
             free(r);
         }
+        a = __atomic_load_n(&e->attention, __ATOMIC_ACQUIRE);
+    }
+    if (a & JS_ATT_COLLECTED) {
+        JSHostSaved saved;
+
+        js_host_enter(ctx, &saved);
+        js_embed_tell_collected(rt);
+        js_host_leave(ctx, &saved);
         a = __atomic_load_n(&e->attention, __ATOMIC_ACQUIRE);
     }
     if (a & JS_ATT_TERMINATE) {
