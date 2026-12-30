@@ -2292,12 +2292,15 @@ typedef struct JSMapRecord {
 
 typedef struct JSMapState {
     bool is_weak; /* true if WeakSet/WeakMap */
+    uint8_t few_free; /* a bit for each one of `few` that is free */
     struct list_head records; /* list of JSMapRecord.link */
     uint32_t record_count;
     struct JSMapGroup *table;
     void *table_mem;           /* its allocation; NULL: `table` is the empty group all maps begin with */
     uint32_t group_mask;       /* the number of groups less one; a power of two less one */
     uint32_t used;             /* entries that are taken or were, and end no search */
+    /* The first allocation of a map that begins small is a table and MAP_FEW records, and stays as long as the map: this is behind that table. */
+    struct JSMapRecord *few;
     /* Every record before this list node is a deleted one, so a new iterator starts here
        instead of walking the zombies a live iterator still pins. NULL: the first record. */
     struct list_head *scan_start;
@@ -17835,6 +17838,8 @@ static inline bool js_drc_park_array_class(JSObject *p)
     case JS_CLASS_PROMISE:
     case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
     case JS_CLASS_PROMISE_REJECT_FUNCTION:
+    case JS_CLASS_MAP:
+    case JS_CLASS_SET:
         return !p->has_weak_ref;
     default:
         return false;
@@ -136674,15 +136679,35 @@ static void map_table_remove(JSMapState *s, JSMapRecord *mr)
 }
 
 /* A table with nothing in it, for `groups` groups. */
+#define MAP_FEW 2
+
+/* The allocation that `few` is in. */
+static inline void *map_first(const JSMapState *s) { return s->few != NULL ? (void *)((JSMapGroup *)s->few - 1) : NULL; }
+
+static inline void map_free_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
+{
+    uintptr_t at = (uintptr_t)mr - (uintptr_t)s->few;
+
+    if (at < MAP_FEW * sizeof(*mr))
+        s->few_free |= 1u << (at / sizeof(*mr));
+    else
+        js_free_rt(rt, mr);
+}
+
 static int map_table_new(JSContext *ctx, JSMapState *s, uint32_t groups)
 {
     /* a small map is in the cache anyway: only larger tables begin where a cache line does */
     size_t pad = groups > 4 ? 63 : 0;
-    void *mem = js_malloc(ctx, groups * sizeof(JSMapGroup) + pad);
+    const bool few = groups == 1 && s->few == NULL && !s->is_weak;
+    void *mem = js_malloc(ctx, groups * sizeof(JSMapGroup) + pad + (few ? MAP_FEW * sizeof(JSMapRecord) : 0));
     uint32_t i;
 
     if (unlikely(!mem))
         return -1;
+    if (few) {
+        s->few = (JSMapRecord *)((JSMapGroup *)mem + 1);
+        s->few_free = (1u << MAP_FEW) - 1;
+    }
     s->table = (JSMapGroup *)(((uintptr_t)mem + pad) & ~(uintptr_t)pad);
     s->table_mem = mem;
     s->group_mask = groups - 1;
@@ -136714,7 +136739,8 @@ static __attribute__((noinline)) int map_table_grow(JSContext *ctx, JSMapState *
         if (!mr->empty)
             map_table_put(s, mr);
     }
-    js_free(ctx, old);
+    if (old != map_first(s))
+        js_free(ctx, old);
     return 0;
 }
 
@@ -136779,7 +136805,13 @@ static JSValue js_map_constructor(JSContext *ctx, JSValueConst new_target,
 
     is_set = magic & MAGIC_SET;
     is_weak = ((magic & MAGIC_WEAK) != 0);
-    obj = js_create_from_ctor(ctx, new_target, JS_CLASS_MAP + magic);
+    if (likely(JS_VALUE_GET_TAG(new_target) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(new_target)->class_id == JS_CLASS_C_FUNCTION &&
+               JS_VALUE_GET_OBJ(new_target)->u.cfunc.c_function.constructor_magic == js_map_constructor &&
+               JS_VALUE_GET_OBJ(new_target)->u.cfunc.magic == magic && JS_VALUE_GET_OBJ(new_target)->u.cfunc.realm == ctx))
+        /* the `prototype` of a builtin never changes */
+        obj = JS_NewObjectProtoClassCap(ctx, ctx->class_proto[JS_CLASS_MAP + magic], JS_CLASS_MAP + magic, 0);
+    else
+        obj = js_create_from_ctor(ctx, new_target, JS_CLASS_MAP + magic);
     if (JS_IsException(obj))
         return JS_EXCEPTION;
     s = js_object_record(JS_VALUE_GET_OBJ(obj));
@@ -137223,7 +137255,12 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
 
     if (unlikely(s->table_mem == NULL || s->used >= (s->group_mask + 1) * MAP_GROUP_USE) && map_table_grow(ctx, s))
         return NULL;
-    mr = js_malloc(ctx, sizeof(*mr));
+    if (s->few_free != 0) {
+        mr = &s->few[ctz32(s->few_free)];
+        s->few_free &= (uint8_t)(s->few_free - 1);
+    } else {
+        mr = js_malloc(ctx, sizeof(*mr));
+    }
     if (!mr)
         return NULL;
     mr->ref_count = 1;
@@ -137296,7 +137333,7 @@ static void map_delete_record(JSRuntime *rt, JSMapState *s, JSMapRecord *mr)
     JS_FreeValueRT(rt, mr->value);
     if (--mr->ref_count == 0) {
         map_unlink_record(mr);
-        js_free_rt(rt, mr);
+        map_free_record(rt, s, mr);
     } else {
         /* keep a zombie record for iterators */
         mr->empty = true;
@@ -137312,7 +137349,7 @@ static void map_decref_record(JSRuntime *rt, JSMapRecord *mr)
         /* the record can be safely removed */
         assert(mr->empty);
         map_unlink_record(mr);
-        js_free_rt(rt, mr);
+        map_free_record(rt, mr->map, mr);
     }
 }
 
@@ -137649,9 +137686,11 @@ static void js_map_finalizer(JSRuntime *rt, JSValueConst val)
                     JS_FreeValueRT(rt, mr->key);
                 JS_FreeValueRT(rt, mr->value);
             }
-            js_free_rt(rt, mr);
+            map_free_record(rt, s, mr);
         }
-        js_free_rt(rt, s->table_mem);
+        if (s->table_mem != map_first(s))
+            js_free_rt(rt, s->table_mem);
+        js_free_rt(rt, map_first(s));
     }
 }
 
