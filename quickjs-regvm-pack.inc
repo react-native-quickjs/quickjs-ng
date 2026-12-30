@@ -1903,6 +1903,7 @@ static int pk_write_dictionary(BCWriterState *s)
     return w->error ? -1 : 0;
 }
 
+JS_RARE_BEGIN
 static PkWriter *pk_writer_new(JSContext *ctx)
 {
     PkWriter *w = js_mallocz(ctx, sizeof(*w));
@@ -2130,6 +2131,8 @@ typedef struct PkOpen {
 /* PK_O_REG: a register; PK_O_REGN: one by its number; PK_O_BASE is no operand, but the base of the registers after it */
 enum { PK_O_ATOM, PK_O_POS, PK_O_CONST, PK_O_BRANCH, PK_O_BRANCH8, PK_O_IMM, PK_O_CLOSURE, PK_O_LINE, PK_O_REG, PK_O_REGN, PK_O_BASE };
 enum { PK_OR_NARROW = 1, PK_OR_BASE = 2 /* the next base */, PK_OR_NUMBER = 4 /* PK_O_BASE: instead of the phrase's */ };
+
+JS_RARE_END
 
 #define PK_CHECK_BASE (((uint64_t)1 << 32) - ((uint64_t)1 << 16) + 1)
 

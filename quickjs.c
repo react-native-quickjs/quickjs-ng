@@ -20399,6 +20399,7 @@ typedef struct JSMemoryUsage_helper {
 
 static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp);
 
+JS_RARE_BEGIN
 static void compute_jsstring_size(JSString *str, JSMemoryUsage_helper *hp)
 {
     if (!str->atom_type) {  /* atoms are handled separately */
@@ -20951,6 +20952,7 @@ void JS_DumpMemoryUsage(FILE *fp, const JSMemoryUsage *s, JSRuntime *rt)
                 "binary objects", s->binary_object_count, s->binary_object_size);
     }
 }
+JS_RARE_END
 
 JSValue JS_GetGlobalObject(JSContext *ctx)
 {
@@ -76752,6 +76754,7 @@ static JSModuleDef *js_find_loaded_module_by_name(JSContext *ctx, JSAtom name)
     return NULL;
 }
 
+JS_RARE_BEGIN
 /* return NULL in case of exception (e.g. module could not be loaded) */
 /* `base_cname` and `cname1` may be pure ASCII or UTF-8 encoded */
 static JSModuleDef *js_host_resolve_imported_module(JSContext *ctx,
@@ -78672,6 +78675,7 @@ static JSValue js_evaluate_module(JSContext *ctx, JSModuleDef *m)
     }
     return js_dup(m->promise);
 }
+JS_RARE_END
 
 #ifndef QJS_DISABLE_PARSER
 
@@ -137274,6 +137278,7 @@ int JS_AddIntrinsicPromise(JSContext *ctx)
 }
 
 /* URI handling */
+JS_RARE_BEGIN
 
 static int string_get_hex(JSString *p, int k, int n) {
     int c = 0, h;
@@ -137574,7 +137579,10 @@ static const JSCFunctionListEntry js_global_funcs[] = {
     JS_CFUNC_DEF("eval", 1, js_global_eval ),
 };
 
+JS_RARE_END
+
 /* Date */
+JS_RARE_BEGIN
 
 static int64_t math_mod(int64_t a, int64_t b) {
     /* return positive modulo */
@@ -138783,6 +138791,8 @@ int JS_AddIntrinsicEval(JSContext *ctx)
 #endif // QJS_DISABLE_PARSER
     return 0;
 }
+
+JS_RARE_END
 
 /* BigInt */
 
@@ -143196,6 +143206,7 @@ int JS_GetTypedArrayType(JSValueConst obj)
 }
 
 /* Atomics */
+JS_RARE_BEGIN
 #ifdef CONFIG_ATOMICS
 
 typedef enum AtomicsOpEnum {
@@ -144112,6 +144123,8 @@ int JS_AddIntrinsicTypedArrays(JSContext *ctx)
     return 0;
 }
 
+JS_RARE_END
+
 /* Performance */
 
 static double js__now_ms(void)
@@ -144723,6 +144736,7 @@ static void insert_weakref_record(JSRuntime *rt, JSValueConst target,
 }
 
 /* CallSite */
+JS_RARE_BEGIN
 
 #if QJS_EMBED
 static void js_callsite_finalizer(JSRuntime *rt, JSValueConst val);
@@ -145630,6 +145644,8 @@ decode_partial:
     *p_read = src_len;
     return written;
 }
+
+JS_RARE_END
 
 /* Hex helpers */
 static const char u8a_hex_digits[] = "0123456789abcdef";
@@ -147783,8 +147799,10 @@ bool JS_FreeWasmMemory(void *ptr)
 
 #if QJS_EMBED
 #include "quickjs-embed.inc"
+JS_RARE_BEGIN
 #include "quickjs-embed-code.inc"
 #include "quickjs-embed-errors.inc"
+JS_RARE_END
 #include "quickjs-embed-value.inc"
 #include "quickjs-embed-mem.inc"
 #endif

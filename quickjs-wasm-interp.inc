@@ -824,7 +824,9 @@ next:
 #endif
 static const JWCell jw_back[2] = { { .u = 0 }, JW_OP(BACK) }, jw_exit[2] = { { .u = 0 }, JW_OP(EXIT) };
 
+JS_RARE_BEGIN
 #include "quickjs-wasm-itrans.inc"
+JS_RARE_END
 
 /* The clause of `f` for the exception `x`, which was thrown in front of `pc`; `x` is NULL for a value of JavaScript. */
 static const JWClause *jw_clause(JWInstance *in, const JWIFn *f, const JWCell *pc, const JWExn *x)

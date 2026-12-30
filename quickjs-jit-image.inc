@@ -805,5 +805,7 @@ typedef struct JSJitRx {
     void *data[2];
 } JSJitRx;
 
+JS_RARE_BEGIN
 #include "quickjs-jit-image-make.inc"
+JS_RARE_END
 #include "quickjs-jit-image-use.inc"

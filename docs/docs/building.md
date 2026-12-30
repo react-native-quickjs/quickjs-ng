@@ -73,9 +73,14 @@ To enable the std, os and bjson modules, compile quickjs-amalgam.c with
 The times are processor cycles of single runs, so differences of a few percent are noise. Machine code that the JIT makes is the same in all
 three; what gets slower is the engine around it.
 
-Take `-Os` where the download counts more than a tenth of the speed. Another 8% (0.25 MB) goes with
-`-DCMAKE_C_FLAGS="-fno-asynchronous-unwind-tables -fno-unwind-tables"`: the tables are only for debuggers, for crash reports that show the
-engine's own C functions, and for C++ exceptions that pass through the engine, which an embedder's functions must not throw anyway.
+Take `-Os` where the download counts more than a tenth of the speed.
+
+A release build by Clang for Linux or Android has no tables for walking the C stack (7%, 0.27 MB). They are only for debuggers, profilers, crash
+reports that show the engine's own C functions, and C++ exceptions that pass through the engine, which an embedder's functions must not throw anyway.
+`-DQJS_UNWIND_TABLES=ON` keeps them. A build with `-g` has them for debuggers in its debug information.
+
+`-DQJS_PACKED_RELOCS=ON` packs the addresses that are adjusted when the program starts (0.17 MB). Programs built so need glibc 2.36 or later, or
+Android 9; it is off unless asked for.
 
 ## Builds guided by a profile
 
