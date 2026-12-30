@@ -12069,6 +12069,69 @@ static inline unsigned js_char2_slot(const char *buf)
 // XXX: `buf` contains raw 8-bit data, no UTF-8 decoding is performed
 // XXX: no special case for len == 0
 /* `n` bytes that do not overlap: most pieces are a few characters, for which a call costs more than the copy. */
+static inline __attribute__((always_inline)) void js_copy_short(uint8_t *d, const uint8_t *s, size_t n);
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC) && !defined(ENABLE_DUMPS)
+#define JS_COPY_WHOLE 1
+#else
+#define JS_COPY_WHOLE 0
+#endif
+
+/* The n bytes that end at `from` are copied to end at `to`, by whole blocks of 16 from the last one on: up to 15 bytes before them are written too. A
+   string is put together like this from its last part to its first one, and its header after that, with no branch on the length of a short part. What
+   is read before a part is in its page, so it can be read. */
+static inline __attribute__((always_inline)) void js_copy_back(uint8_t *to, const uint8_t *from, size_t n)
+{
+    struct { uint64_t v[2]; } b;
+
+    if (!JS_COPY_WHOLE || unlikely(((uintptr_t)(from - n) & 4095) < 16)) {
+        memcpy(to - n, from - n, n);
+        return;
+    }
+    memcpy(&b, from - 16, 16);
+    memcpy(to - 16, &b, 16);
+    while (unlikely(n > 16)) {
+        n -= 16, from -= 16, to -= 16;
+        memcpy(&b, from - 16, 16);
+        memcpy(to - 16, &b, 16);
+    }
+}
+
+/* An 8-bit string with room for n characters, whose header js_text_seal makes when they are there. */
+static inline JSString *js_text_room(JSContext *ctx, uint32_t n)
+{
+#if JS_COPY_WHOLE
+    JSString *q = js_malloc(ctx, sizeof(JSString) + n + 1);
+
+    static_assert(sizeof(JSString) >= 16, "js_copy_back writes into it");
+    if (likely(q != NULL))
+        JS_REF_COUNT(q) = 1;
+    return q;
+#else
+    return js_alloc_string(ctx, (int)n, 0);
+#endif
+}
+
+static inline __attribute__((always_inline)) void js_text_seal(JSString *q, uint32_t n)
+{
+    q->len = n;
+    q->is_wide_char = 0;
+    q->hash = 0;
+    q->kind = JS_STRING_KIND_NORMAL;
+    q->atom_type = 0;
+    q->hash_next = 0;
+    ((uint8_t *)&q[1])[n] = '\0';
+}
+
+/* How many digits a number has. */
+static inline uint32_t js_digit_count(uint32_t v)
+{
+    static const uint32_t p10[10] = { 0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000 };
+    uint32_t t = (uint32_t)(32 - clz32(v | 1)) * 1233 >> 12;
+
+    return t + (v >= p10[t]);
+}
+
 static inline __attribute__((always_inline)) void js_copy_short(uint8_t *d, const uint8_t *s, size_t n)
 {
     if (n >= 8) {
@@ -12106,11 +12169,11 @@ static JSValue js_new_string8_len(JSContext *ctx, const char *buf, int len)
             return JS_MKPTR(JS_TAG_STRING, c2);
         }
     }
-    str = js_alloc_string(ctx, len, 0);
+    str = js_text_room(ctx, len);
     if (!str)
         return JS_EXCEPTION;
-    js_copy_short(str8(str), (const uint8_t *)buf, len);
-    str8(str)[len] = '\0';
+    js_copy_back((uint8_t *)&str[1] + len, (const uint8_t *)buf + len, len);
+    js_text_seal(str, len);
     if (len == 2) {
         h = js_char2_slot(buf);
         if (ctx->rt->char2[h] == NULL) {

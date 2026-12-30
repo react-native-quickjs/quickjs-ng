@@ -1294,11 +1294,11 @@ static JSValue JJ_CC jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj,
     n = b - a;
     if (likely(!p->is_wide_char && n > 2 && n != (int)p->len && n <= JS_STRING_SLICE_LEN_MAX)) {
         JIT_HOLD(p);
-        q = js_alloc_string(ctx, n, 0);
+        q = js_text_room(ctx, (uint32_t)n);
         if (unlikely(q == NULL))
             return JS_EXCEPTION;
-        js_copy_short(str8(q), str8(p) + a, n);
-        str8(q)[n] = '\0';
+        js_copy_back((uint8_t *)&q[1] + n, str8(p) + b, n);
+        js_text_seal(q, (uint32_t)n);
         return jit_out_text(ctx, q);
     }
     return jit_out(ctx, js_sub_string(ctx, p, a, b));
@@ -2097,7 +2097,7 @@ static __attribute__((noinline)) JSValue jit_binary(JSContext *ctx, JSValue a, J
 }
 
 /* The digits of an integer, right-aligned before `end`. */
-static inline uint8_t *jit_digits(uint8_t *end, int32_t v)
+static inline void jit_digits(uint8_t *end, int32_t v)
 {
     uint32_t u = v < 0 ? 0u - (uint32_t)v : (uint32_t)v;
 
@@ -2107,25 +2107,34 @@ static inline uint8_t *jit_digits(uint8_t *end, int32_t v)
     } while (u != 0);
     if (v < 0)
         *--end = '-';
-    return end;
+}
+
+static inline uint32_t jit_digit_count(int32_t v)
+{
+    return js_digit_count(v < 0 ? 0u - (uint32_t)v : (uint32_t)v) + (v < 0);
 }
 
 /* A short text and an integer, in this order or with `turned` in the other. */
 static JSValue jit_join_int(JSContext *ctx, JSString *p, int32_t v, bool turned)
 {
-    uint8_t t[16], *e = &t[12], *b = jit_digits(e, v), *d;
-    uint32_t n = p->len, m = (uint32_t)(e - b);
-    const uint8_t *c = str8(p);
+    uint32_t n = p->len, m = jit_digit_count(v);
+    const uint8_t *c = str8(p) + n;
     JSString *r;
+    uint8_t *d;
 
     JIT_HOLD(c);
-    r = js_alloc_string(ctx, (int)(n + m), 0);
+    r = js_text_room(ctx, n + m);
     if (unlikely(r == NULL))
         return JS_EXCEPTION;
-    d = str8(r);
-    js_copy_short(turned ? d + m : d, c, n);
-    js_copy_short(turned ? d : d + n, b, m);
-    d[n + m] = '\0';
+    d = (uint8_t *)&r[1] + n + m;
+    if (turned) {
+        js_copy_back(d, c, n);
+        jit_digits(d - n, v);
+    } else {
+        jit_digits(d, v);
+        js_copy_back(d - m, c, n);
+    }
+    js_text_seal(r, n + m);
     return jit_out_text(ctx, r);
 }
 
@@ -2142,12 +2151,12 @@ static JSValue JJ_CC jh_binary(JSContext *ctx, JSValue a, JSValue b, uint64_t su
 
             JIT_HOLD(c);
             JIT_HOLD(d);
-            r = js_alloc_string(ctx, (int)(n + m), 0);
+            r = js_text_room(ctx, n + m);
             if (unlikely(r == NULL))
                 return JS_EXCEPTION;
-            js_copy_short(str8(r), c, n);
-            js_copy_short(str8(r) + n, d, m);
-            str8(r)[n + m] = '\0';
+            js_copy_back((uint8_t *)&r[1] + n + m, d + m, m);
+            js_copy_back((uint8_t *)&r[1] + n, c + n, n);
+            js_text_seal(r, n + m);
             return jit_out_text(ctx, r);
         }
     }
@@ -2204,7 +2213,7 @@ static JSValue JJ_CC jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t s
         JSString *s = JS_VALUE_GET_STRING(a), *q;
         uint32_t len = s->len, i;
         const uint8_t *c = NULL;
-        uint8_t tmp[32];
+        uint8_t tmp[64];            /* the text is in the middle: whole blocks are copied */
         size_t n = 0;
 
         if (likely(JS_VALUE_GET_TAG(b) == JS_TAG_STRING)) {
@@ -2214,17 +2223,21 @@ static JSValue JJ_CC jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t s
                 c = str8(t);
                 n = t->len;
             }
-        } else if (!js_prim_short_text(b, tmp, &c, &n)) {
+        } else if (!js_prim_short_text(b, tmp + 16, &c, &n)) {
             c = NULL;
         }
         if (c != NULL && s->hash == JIT_OWN_FLAT && s->atom_type == 0 && s->kind == JS_STRING_KIND_NORMAL && JS_REF_COUNT(s) == 0 &&
             n <= s->hash_next - len) {
             uint8_t *d = (uint8_t *)&s[1] + len;
 
-            if (n == 1)
-                *d = *c;
-            else
+            if (JS_COPY_WHOLE && likely(n <= 16 && s->hash_next - len >= 16 && ((uintptr_t)c & 4095) <= 4080)) {
+                struct { uint64_t v[2]; } x;
+
+                memcpy(&x, c, 16);
+                memcpy(d, &x, 16);
+            } else {
                 memcpy(d, c, n);
+            }
             d[n] = 0;
             s->len = len + (uint32_t)n;
             return a;
@@ -2250,14 +2263,13 @@ static JSValue JJ_CC jh_str_add(JSContext *ctx, JSValue a, JSValue b, uint64_t s
             uint32_t to = len + (uint32_t)n, cap = (uint32_t)(((sizeof(*q) + 2 * to + 1 + 15) & ~(size_t)15) - sizeof(*q) - 1);
             uint8_t *d;
 
-            q = js_alloc_string(ctx, (int)cap, 0);
+            q = js_text_room(ctx, cap);
             if (unlikely(q == NULL))
                 return JS_EXCEPTION;
             d = (uint8_t *)&q[1];
-            memcpy(d, str8(s), len);
-            memcpy(d + len, c, n);
-            d[to] = 0;
-            q->len = to;
+            js_copy_back(d + to, c + n, n);
+            js_copy_back(d + len, str8(s) + len, len);
+            js_text_seal(q, to);
             q->hash = JIT_OWN_FLAT;
             q->hash_next = cap;
             return jit_out(ctx, JS_MKPTR(JS_TAG_STRING, q));
@@ -2362,33 +2374,39 @@ static int jit_has_name(JSContext *ctx, JSValue k, JSValue o)
 
 static JSValue jit_join(JSContext *ctx, const JSValue *v, int n)
 {
-    uint8_t tmp[JJ_JOIN_MAX][32], *d;
-    const uint8_t *s[JJ_JOIN_MAX];
+    uint8_t tmp[JJ_JOIN_MAX][64], *d;
+    const uint8_t *s[JJ_JOIN_MAX];      /* NULL for an integer */
     size_t len[JJ_JOIN_MAX], total = 0;
     JSString *q;
     JSValue r;
     int i;
 
     for (i = 0; i < n; i++) {
-        if (JS_VALUE_GET_TAG(v[i]) == JS_TAG_STRING) {
+        if (likely(JS_VALUE_GET_TAG(v[i]) == JS_TAG_STRING)) {
             JSString *p = JS_VALUE_GET_STRING(v[i]);
 
             if (p->is_wide_char)
                 goto one_by_one;
             s[i] = str8(p);
             len[i] = p->len;
-        } else if (!js_prim_short_text(v[i], tmp[i], &s[i], &len[i])) {
+        } else if (JS_VALUE_GET_TAG(v[i]) == JS_TAG_INT) {
+            s[i] = NULL;
+            len[i] = jit_digit_count(JS_VALUE_GET_INT(v[i]));
+        } else if (!js_prim_short_text(v[i], tmp[i] + 16, &s[i], &len[i])) {
             goto one_by_one;
         }
         if ((total += len[i]) > 512)
             goto one_by_one;
     }
-    q = js_alloc_string(ctx, (int)total, 0);
+    q = js_text_room(ctx, (uint32_t)total);
     if (unlikely(q == NULL))
         return JS_EXCEPTION;
-    for (d = str8(q), i = 0; i < n; d += len[i++])
-        js_copy_short(d, s[i], len[i]);
-    *d = '\0';
+    for (d = (uint8_t *)&q[1] + total, i = n - 1; i >= 0; d -= len[i--])
+        if (likely(s[i] != NULL))
+            js_copy_back(d, s[i] + len[i], len[i]);
+        else
+            jit_digits(d, JS_VALUE_GET_INT(v[i]));
+    js_text_seal(q, (uint32_t)total);
     return jit_out_text(ctx, q);
 one_by_one:
     {
