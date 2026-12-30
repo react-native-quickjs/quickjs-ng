@@ -439,10 +439,12 @@ void jj_arena_free(JJArena *a)
     a->base = NULL;
 }
 
-/* Ready for the next compile. The pages stay, so a compile neither maps memory nor takes a page fault for it. */
+/* Ready for the next compile. The pages stay, so a compile neither maps memory nor takes a page fault for it. What was used is cleared where it is
+   handed out again: that is mostly on the thread that compiles, while this runs on the one that asks for the code. */
 void jj_arena_reset(JJArena *a)
 {
-    memset(a->base, 0, a->used);
+    if (a->used > a->dirty)
+        a->dirty = a->used;
     a->used = 0;
     a->top = a->cap;
     a->oom = 0;
@@ -471,8 +473,10 @@ void *jj_alloc(JJArena *a, size_t n)
         a->oom = 1;
         return NULL;
     }
-    p = a->base + a->used;          /* zero: fresh from the system, or cleared by the reset */
-    if (a->used + n > a->low)       /* but for what jj_alloc_raw gave out in an earlier compile */
+    p = a->base + a->used;          /* zero when it is fresh from the system */
+    if (a->used < a->dirty)         /* but for what an earlier compile used */
+        memset(p, 0, a->used + n < a->dirty ? n : a->dirty - a->used);
+    if (a->used + n > a->low)       /* or got from jj_alloc_raw */
         memset(a->base + (a->used > a->low ? a->used : a->low), 0, a->used + n - (a->used > a->low ? a->used : a->low));
     a->used += n;
     return p;

@@ -123,6 +123,7 @@ typedef struct JJArena {
     uint8_t *base;
     size_t used, top, cap, low;          /* zeroed memory grows from the start, the rest from the end */
     int oom;
+    size_t dirty;                   /* below this, memory may hold what an earlier compile wrote */
 } JJArena;
 int jj_arena_init(JJArena *a);
 void jj_arena_free(JJArena *a);
