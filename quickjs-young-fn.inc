@@ -135,8 +135,14 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     p->prop = (JSProperty *)(p + 1);
     p->prop[0].u.value = js_int32(c->defined_arg_count);
     p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
-    if (c->has_prototype)
-        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
+    if (c->has_prototype) {                     /* JS_AUTOINIT_ID_PROTOTYPE */
+#if QJS_NAN_BOXING64
+        p->prop[2].u.init = (uintptr_t)ctx;
+#else
+        p->prop[2].u.init.realm_and_id = (uintptr_t)ctx;
+        p->prop[2].u.init.opaque = NULL;
+#endif
+    }
     p->u.func.function_bytecode = c;
     p->u.func.home_object = NULL;
     p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
