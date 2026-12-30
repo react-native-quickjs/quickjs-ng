@@ -3101,6 +3101,32 @@ static inline void jit_undef(JSValue *v, uint32_t n)
 /* An object of a known shape from the values of its fields. */
 /* `cap`: the fields to make room for in the object itself */
 static_assert(sizeof(JSProperty) == sizeof(JSValue), "the fields of an object are copied as an array of values");
+/* A new object that only registers name waits on the list of those with a count of zero. Most are put into the next new object at once: the last one on the list
+   leaves it again then, and the reconcile does not come to it. */
+static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
+{
+    JSRuntime *rt = ctx->rt;
+
+    if (unlikely(!js_drc_zarray || rt->zpark_len >= rt->zpark_cap || rt->drc_in_reconcile))
+        return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+    JS_REF_COUNT(p) = 0;
+    JS_GC_IN_ZCT(p) = 1;
+    rt->zpark[rt->zpark_len++] = &p->header;
+    rt->zct_nobj++;
+    return JS_MKPTR(JS_TAG_OBJECT, p);
+}
+static inline void jit_fill_new(JSRuntime *rt, JSValue *restrict dst, const JSValue *restrict w, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        JSValue v = dst[i] = js_dup(w[i]);
+
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && rt->zpark_len != 0 && rt->zpark[rt->zpark_len - 1] == JS_VALUE_GET_PTR(v) && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) == 1) {
+            JS_GC_IN_ZCT(JS_VALUE_GET_PTR(v)) = 0;
+            rt->zpark_len--;
+            rt->zct_nobj--;
+        }
+    }
+}
 static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue *w, uint64_t n)
 {
     JSRuntime *rt = ctx->rt;
@@ -3124,10 +3150,10 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
 #ifndef QJS_EXP_NOLIST
             list_add_tail(&p->header.link, &rt->gc_obj_list);
 #endif
-            js_dup_values(&p->prop[0].u.value, w, k);
+            jit_fill_new(rt, &p->prop[0].u.value, w, k);
             jit_undef(&p->prop[k].u.value, m - k);
             js_aot_content_filled(rt, p);
-            return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+            return jit_out_new(ctx, p);
         }
     }
     ctx->rt->jit->vals = &h;
