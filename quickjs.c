@@ -979,6 +979,7 @@ struct JSRuntime {
         uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
         size_t clean;                   /* in use when nothing dead was left to be freed (gcp_worth) */
+        uint64_t idle_t;                /* when the host last had time for the collector (JS_RunGCPieces) */
         uint64_t rec_t, young_t;        /* the end of the last reconcile, and how long the nursery took in it */
         uint64_t made, still_t;         /* the chunks that the nursery had taken in all when the host last had time, and since when it has taken none (gcp_look) */
         uint64_t grown;                 /* before the nursery was used: by so many chunks the heap had grown, all in all, at the last gcp_made_note */
@@ -7804,6 +7805,9 @@ static void y_room_look(JSRuntime *rt, bool more)
    with more room, for next to nothing. What a program needs at a time is about as much however large the nursery is, so with twice the room as many live, and it is
    emptied half as often. If twice as many live, it was not that, and emptying it only takes longer: then it is made small again, and tried again later.
    If nearly all live, and live on, a small one is better: it stays in the processor's cache, and to empty it is a short stop. */
+/* Whether the host has time for the collector all the time, between two frames. */
+#define GCP_HOST_TIME 300000000     /* cycles, a tenth of a second: a host that has not come back since then is busy */
+static inline bool gcp_hosted(const JSRuntime *rt, uint64_t now) { return rt->gcp.idle_t != 0 && now - rt->gcp.idle_t < GCP_HOST_TIME; }
 #define Y_ROOM_TIME 4       /* emptying it may take so many pieces if a small one takes less */
 static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cells, uint32_t ns)
 {

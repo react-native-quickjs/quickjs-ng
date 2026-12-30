@@ -1169,6 +1169,13 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
     rt->gcp.last = js_cycles();
 }
 
+/* Whether the next piece is one for the time that the host has for the collector. */
+static inline bool gcp_waits(JSRuntime *rt, uint64_t t)
+{
+    return (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE) && gcp_hosted(rt, t) && !gcp_has_rest(rt) && !gcp_past_bound(rt) &&
+        !gcp_small && gcp_check_on <= 0;
+}
+
 /* At a poll: a piece, when the program has had its share of the time since the last stop. A heap that grows on takes some of the share away. */
 static no_inline void gcp_poll(JSRuntime *rt)
 {
@@ -1188,6 +1195,12 @@ static no_inline void gcp_poll(JSRuntime *rt)
         return;
     if (unlikely(gcp_leave_now(rt)) || t - rt->gcp.last < gap)
         return;
+    /* What needs a reconcile empties the nursery, however little is in it: a host that has time between two frames gives it then, and else the next one that the
+       program itself needs is soon enough. */
+    if (gcp_waits(rt, t)) {
+        rt->gcp.last = t;
+        return;
+    }
     gcp_piece(rt, slice);
 }
 
@@ -1456,6 +1469,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
 
     if (!rt->gcp.on || !gcp_quiet(rt))
         return rt->gcp.on ? 1 : -1;
+    rt->gcp.idle_t = t0;
     gcp_look(rt);
     gcp_note(rt);
     gcp_fill_look(rt);
