@@ -232,6 +232,7 @@ static void js_regvm_rop_info_init(JSRegRopInfo *ri);
 static void js_free_retired_programs(JSRuntime *rt);
 #endif
 static void js_drc_reconcile(JSRuntime *rt);
+static void js_drc_reconcile_some(JSRuntime *rt, uint64_t cycles);
 #ifdef QJS_DRC_STRESS_ALLOC
 /* A reconcile at every QJS_DRC_STRESS_EVERY-th allocation (default every one): the validation mode of the conservative stack roots. */
 #ifdef QJS_GC_STRESS
@@ -1022,6 +1023,7 @@ struct JSRuntime {
     struct {                        /* quickjs-gcage.inc */
         bool on;
         bool fixed;
+        bool soon;                  /* most of it has: a larger nursery, in which the survivors stay for a second collection, may do without making it old */
         bool die;                   /* much of what was made old lately has died: no object is made old where it is made (y_site_eval) */
         bool mixed;                 /* gc_obj_list has old objects, too */
         struct list_head old;       /* what is looked at by the search of the whole heap alone */
@@ -3885,6 +3887,8 @@ static inline bool gcp_freed(JSRuntime *rt, size_t pending)
 
     return t >= rt->gcp.deadline && (rt->malloc_state.malloc_size - pending <= rt->gcp.goal || t >= rt->gcp.free_end) && !gcp_was_away(rt);
 }
+/* Much of what was made old dies: what was made old of late, or what only the search of the whole heap finds. */
+static inline bool gco_short(const JSRuntime *rt) { return rt->gco.soon || rt->gco.hidden; }
 /* What is in use without the chunks that the nursery took since it was last empty: it fills and empties all the time, and that is no growth of the heap. */
 static inline size_t js_old_size(JSRuntime *rt)
 {
@@ -4871,7 +4875,7 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
                collector can free push it up again, and collect then. */
             if (!rt->drc_in_reconcile &&
                 (rt->zct_len != 0 || rt->zct_nobj != 0)) {
-                js_drc_reconcile(rt);
+                js_drc_reconcile_some(rt, rt->gcp.slice * 3);
                 if (rt->malloc_state.malloc_size + size <=
                     rt->malloc_gc_threshold) {
                     /* A reconcile is not a collection: the threshold stays where the last collection put it (its result plus the growth step).
@@ -7038,7 +7042,7 @@ static void drc_pace_look(JSRuntime *rt, uint32_t made, uint32_t surv)
 }
 /* ---- Stage 0 nursery (scratch): chunked bump allocator for ctor-built Pairs ---- */
 uint64_t qjs_y_oldcap[16]; static int y_norec_g; static uint64_t y_stopn;     /* QJS_Y_NOREC, QJS_Y_STOPN */
-typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi, inv; struct YNursery *nur; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
+typedef struct YChunk { uint8_t *bump; uint32_t live; uint8_t ymode; uint8_t rec; uint8_t pad[2]; uint8_t *scan; uint32_t stride, bsi, inv; struct YNursery *nur; uint32_t kept; bool listed; } YChunk; /* rec: 0 none, 1 on the recycle list, 2 reused as a nursery chunk */ /* ymode: 0 old or pooled, 1 young, 2 young with promoted-in-place cells */
 #define Y_REGION_SZ (1ull << 30)
 /* The cells of a chunk that hold an old object, one bit each, in the mapping behind the last chunk: a chunk that is used again finds its free cells without reading any.
    A bit is set when a cell is made old and cleared when that object is freed; a chunk in the pool has none. */
@@ -7061,6 +7065,8 @@ typedef struct YSite { uint8_t pre, tick; uint16_t pad; uint32_t made, surv, am,
 static const uint32_t y_chunk_sz = 65536;
 static uint32_t y_nursery_limit = 512;      /* 32 MB, when garbage is looked for by age (y_room_try) */
 #define Y_NURSERY_LIMIT 256     /* chunks: 16 MB */
+#define Y_NURSERY_FAST 1024     /* 64 MB, if it is full in half a second */
+#define Y_NURSERY_LONG 640      /* 40 MB, for a program whose objects die soon after they were made old (gco.soon) */
 /* The nursery of one runtime. Only the thread that runs the runtime touches it. */
 typedef struct YNursery {
     /* the part compiled code knows, see above */
@@ -7087,6 +7093,20 @@ typedef struct YNursery {
     uint32_t stk_cap, mk_cap;
     JSObject **dold;            /* the old objects whose count reached zero during it */
     uint32_t dold_n, dold_cap;
+    /* The cells that lived through one collection stay in the nursery until the next real one (Y_KEPT). What they hold outside of it is counted, and all that is
+       on a list, with a tag in the low bits (Y_KR_*): what is counted for them then is counted first, and then these counts go back. */
+    JSObject **kept, **kept1;
+    uint32_t kept_n, kept_cap, kept1_cap;
+    uintptr_t *kref, *kold;
+    uint32_t kref_n, kref_cap, kold_n, kold_cap;
+    uint32_t keep_wait, keep_off;   /* so many collections keep none, for too many of those kept lived on */
+    bool may_keep;                  /* the reconcile that comes needs no empty nursery */
+    bool still;                     /* nothing has run since the last collection */
+    uint64_t took_t;                /* when y_room_try was called last */
+    bool quick;                     /* as fast as it fills, the largest one is full in half a second (Y_NURSERY_FAST) */
+    uint32_t own;                   /* the room that y_room_try gives without a trial */
+    bool longer;                    /* the cells that stayed were dead at the next collection: with more time still fewer are made old */
+    bool keep, again;               /* in y_collect: cells stay, also those that did before */
     uint64_t budget, abytes, livecells, livepeak;
     uint32_t chpeak;
     int gate;                   /* reconciles are paced by allocation pressure alone, see y_gate_init */
@@ -7107,11 +7127,15 @@ static uint32_t y_nursery_max_init = 32;
 /* A runtime that makes few objects needs no chunks: the first cells it asks for are refused, and the objects are counted ones. QJS_Y_AFTER sets how many. */
 static uint32_t y_wait_init = 2000;
 static void y_nursery_stats(YNursery *yn);
+static int y_keep_on = 1;       /* QJS_Y_KEEP: whether cells stay in the nursery for a second collection. 2: always, for tests */
 static int y_recfrac = 40;      /* percent of a chunk's cells in use up to which it is used again */
 static int y_sites = -1; static struct { uintptr_t ra; uint64_t n; } y_site[256];
 static bool y_sites_on(void) { if (unlikely(y_sites < 0)) y_sites = js_env("QJS_Y_SITES") != NULL; return y_sites; }
 static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t first);
 static void y_roots_compact(YNursery *yn);
+#define Y_KEPT 0x80000000u      /* in the first word of a nursery cell, beside the number of its site: it lived through a collection */
+#define Y_SITE_OF(p) (*(uint32_t *)(p))
+enum { Y_KR_OBJ, Y_KR_SHAPE, Y_KR_REALM, Y_KR_STRING, Y_KR_ROPE, Y_KR_SYMBOL, Y_KR_BIGINT, Y_KR_CODE };
 #define Y_NUR_OF(p) (((YChunk *)((uintptr_t)(p) & ~(uintptr_t)65535))->nur)
 void qjs_y_note_slow(void *p) {
     YNursery *yn = Y_NUR_OF(p);
@@ -7282,7 +7306,7 @@ static void y_occ_check(YChunk *c)
         if (!(Y_OCC_OF(c)[i / 64] >> (i % 64) & 1))
             continue;
         set++;
-        if (i >= n || *(uint16_t *)b != Y_CHUNK_IDX || Y_KIND(b + 8) != 0x40) {
+        if (i >= n || *(uint16_t *)b != Y_CHUNK_IDX || (Y_KIND(b + 8) != 0x40 && !(Y_KIND(b + 8) == 0x80 && (*(uint32_t *)(b + 8) & 0x80000000u)))) {
             fprintf(stderr, "QJS_GC_STRESS: cell %u of the nursery chunk %p is marked as used and holds no old object\n", i, (void *)c);
             abort();
         }
@@ -7343,6 +7367,9 @@ static bool y_nurs_room(YNursery *yn, uint32_t stride)
 }
 static void y_nurs_add(YNursery *yn, YChunk *c)
 {
+    if (c->listed)          /* since the last collection, for a cell that stayed */
+        return;
+    c->listed = true;
     yn->nurs[yn->nurs_n++] = c;
     yn->nurs_cells += (y_chunk_sz - 64) / c->stride;
 }
@@ -7564,6 +7591,7 @@ static void y_pool_rest(JSRuntime *rt)
 static void y_chunk_release(YChunk *c) {
     YNursery *yn = c->nur;
     if (c->rec == 1) return;
+    c->listed = false; c->kept = 0;
     c->ymode = 0; c->live = 0;
     c->scan = (uint8_t *)yn->pool; yn->pool = c; yn->pool_n++;
     yn->rt->malloc_state.malloc_count--; yn->rt->malloc_state.malloc_size -= y_chunk_sz;
@@ -7631,7 +7659,7 @@ static void y_nursery_free(JSRuntime *rt)
 #else
         memset((uint8_t *)c + 64, 0, y_chunk_sz - 64);
 #endif
-        c->live = 0; c->ymode = 0; c->rec = 0;
+        c->live = 0; c->ymode = 0; c->rec = 0; c->kept = 0; c->listed = false;
         c->nur = NULL;
         y_region_enter();
         c->scan = (uint8_t *)y_region_pool;
@@ -7645,6 +7673,10 @@ static void y_nursery_free(JSRuntime *rt)
     __builtin_free(yn->stk);
     __builtin_free(yn->mk);
     __builtin_free(yn->dold);
+    __builtin_free(yn->kept);
+    __builtin_free(yn->kept1);
+    __builtin_free(yn->kref);
+    __builtin_free(yn->kold);
     __builtin_free(yn);
 }
 int JS_SetNursery(JSRuntime *rt, bool on)
@@ -7674,7 +7706,18 @@ static uint32_t qjs_y_site_assign(YNursery *yn, JSShape *sh) {
     if (!sh->y_site) sh->y_site = yn->site_n < 4096 ? (uint16_t)yn->site_n++ : 0;
     return sh->y_site;
 }
-static inline void y_site_promoted(YNursery *yn, uint32_t si) { if (si) yn->site[si].surv++; }
+static inline void y_site_promoted(YNursery *yn, uint32_t si) { si &= ~Y_KEPT; if (si) yn->site[si].surv++; }
+/* The cell is an old object from now on: it is one of those in use, unless it was already. */
+static inline void y_cell_used(YNursery *yn, YChunk *c, void *p, uint32_t site)
+{
+    if (site & Y_KEPT) {
+        c->kept--;
+        return;
+    }
+    c->live++;
+    yn->livecells++;
+    y_occ_set(c, p);
+}
 /* At the end of a young collection every cell made in the epoch has either been promoted or died, so made/surv are exact; the decision is taken on the
    accumulated counts. */
 static void y_site_eval(YNursery *yn) {
@@ -7760,10 +7803,25 @@ static void y_room_look(JSRuntime *rt, bool more)
 static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cells, uint32_t ns)
 {
     YNursery *yn = rt->nursery;
-    size_t h = js_old_size(rt) / y_chunk_sz * 2;
-    uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < y_nursery_limit ? (uint32_t)h : y_nursery_limit;
+    bool soon = gco_short(rt) && yn->longer;
+    uint64_t now = js_cycles(), took = now - yn->took_t;
+    size_t h = js_old_size(rt) / y_chunk_sz * 2, o = soon ? h / 4 * 3 : h / 2;
+    /* a small part of the room says nothing about how fast it fills */
+    bool quick = used < room / 8 ? yn->quick : (double)took * ((uint64_t)Y_NURSERY_FAST * y_chunk_sz) < (double)used * 1500000000;
+    uint32_t top = soon ? (quick ? Y_NURSERY_FAST : Y_NURSERY_LONG) : Y_NURSERY_LIMIT, most = max_uint32(y_nursery_limit, top);
+    uint32_t lim = h < y_nursery_max_init ? y_nursery_max_init : h < most ? (uint32_t)h : most;
+    uint32_t own = o < y_nursery_max_init ? y_nursery_max_init : o < top ? (uint32_t)o : top;
     bool longs = rt->gcp.young_t > rt->gcp.slice * Y_ROOM_TIME;
 
+    yn->quick = quick;
+    yn->took_t = now;
+    yn->own = own;
+    if (soon) {                             /* known to pay: no trial, and no matter how full it was this time */
+        yn->max = own;
+        yn->room_was = 0;
+        y_pre_none(yn);
+        return;
+    }
     if (yn->max > lim * 2) {
         yn->max /= 2;
         yn->room_was = 0;
@@ -7787,7 +7845,12 @@ static void y_room_try(JSRuntime *rt, uint64_t used, uint64_t room, uint32_t cel
         if (!twice)
             yn->room_wait = 0;
     }
-    if (yn->room_rest != 0) {
+    if (yn->max < own && (rt->gco.die || ns < cells / 8 * 7)) {
+        /* As much as the rest of the heap: that is worth its memory for any program that makes objects all the time. No trial, which a frame that differs from the
+           others would decide. Where all lives, as while a heap is built, more room only makes the stops longer. */
+        yn->max = min_uint32(own, yn->max * 4);
+        y_pre_none(yn);
+    } else if (yn->room_rest != 0) {
         yn->room_rest--;
     } else if (ns >= cells / 8 && yn->max * 2 <= lim && (rt->gco.die || ns < cells / 4 * 3)) {
         yn->room_was = ns;
@@ -7816,7 +7879,9 @@ static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
     YNursery *yn = Y_NUR_OF(c);
     JSObject *p = (JSObject *)c;
 
-    y_site_promoted(yn, *(uint32_t *)p);
+    uint32_t site = Y_SITE_OF(p);
+
+    y_site_promoted(yn, site);
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
     c->gc_age = 0;
@@ -7825,13 +7890,13 @@ static __attribute__((noinline)) void y_promote_var(JSVarRef *c)
     Y_KIND(p) = 0x40;
     js_dup(c->value);
     list_add_tail(&p->header.link, &yn->rt->gc_obj_list);
-    Y_CHUNK_OF(p)->live++; yn->livecells++;
-    y_occ_set(Y_CHUNK_OF(p), p);
+    y_cell_used(yn, Y_CHUNK_OF(p), p, site);
 }
 static inline void y_promote_cell(JSObject *p) {
     YNursery *yn = Y_NUR_OF(p);
     JSShape *sh = p->shape;
-    y_site_promoted(yn, *(uint32_t *)p); JSShapeProperty *pr = get_shape_prop(sh); int j;
+    uint32_t site = Y_SITE_OF(p);
+    y_site_promoted(yn, site); JSShapeProperty *pr = get_shape_prop(sh); int j;
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
     Y_NOTED(p) = 0;
@@ -7866,8 +7931,7 @@ static inline void y_promote_cell(JSObject *p) {
     }
     JS_REF_COUNT(sh)++;
     list_add_tail(&p->header.link, &yn->rt->gc_obj_list);
-    Y_CHUNK_OF(p)->live++; yn->livecells++;
-    y_occ_set(Y_CHUNK_OF(p), p);
+    y_cell_used(yn, Y_CHUNK_OF(p), p, site);
 }
 /* A cell promoted while only a register names it has no counted reference: it is parked like any object whose count reached zero. */
 static void y_promote_now(JSObject *p)
@@ -7929,6 +7993,7 @@ __attribute__((constructor)) static void js_drc_repark_init(void)
     if (js_env("QJS_FORMLESS")) y_formless = 1;
     if (js_env("QJS_Y_GATE")) { y_gate_init = atoi(js_env("QJS_Y_GATE")); y_gate_fixed = 1; }
     if (js_env("QJS_Y_LIM")) y_nursery_limit = (uint32_t)atoi(js_env("QJS_Y_LIM"));
+    if (js_env("QJS_Y_KEEP")) y_keep_on = atoi(js_env("QJS_Y_KEEP"));
     if (js_env("QJS_Y_NCH")) { y_nursery_fixed = 1; y_nursery_max_init = (uint32_t)atoi(js_env("QJS_Y_NCH")); }
     if (js_env("QJS_Y_STOPN")) y_stopn = strtoull(js_env("QJS_Y_STOPN"), NULL, 10);
     if (js_env("QJS_Y_NOREC")) y_norec_g = 1;
@@ -17539,45 +17604,119 @@ static inline uint32_t y_visit(YNursery *yn, JSObject **stk, JSValue v, uint32_t
 }
 /* The slots read from marked cells wait here, their referents' headers on the way into the cache, before they are visited. */
 #define Y_PFQ 8
-typedef struct YSlotQueue { JSValue v[Y_PFQ]; uint32_t head, n; } YSlotQueue;
+typedef struct YSlotQueue { JSValue v[Y_PFQ]; bool stay[Y_PFQ]; uint32_t head, n; } YSlotQueue;
+/* A cell that lives stays young for one collection more: many objects outlive the nursery by little, and one made old is counted, looked at and freed by itself. */
+static inline bool y_stays(const YNursery *yn, const void *p) { return yn->keep && (yn->again || !(Y_SITE_OF(p) & Y_KEPT)); }
+/* A cell that stays holds `p`, which is counted for it. Without room on the list the count is never given back. */
+static inline void y_kept_ref(YNursery *yn, void *p, uint32_t tag)
+{
+    if (yn->kref_n < yn->kref_cap || y_table_room(&yn->kref, &yn->kref_cap, yn->kref_n + 1, 4096))
+        yn->kref[yn->kref_n++] = (uintptr_t)p | tag;
+}
+static no_inline uint32_t y_kept_tag(JSValue v)
+{
+    switch (JS_VALUE_GET_TAG(v)) {
+    case JS_TAG_OBJECT: return Y_KR_OBJ;
+    case JS_TAG_STRING: return Y_KR_STRING;
+    case JS_TAG_STRING_ROPE: return Y_KR_ROPE;
+    case JS_TAG_SYMBOL: return Y_KR_SYMBOL;
+    case JS_TAG_BIG_INT: return Y_KR_BIGINT;
+    case JS_TAG_FUNCTION_BYTECODE: return Y_KR_CODE;
+    default: abort();
+    }
+}
+/* After a collection of the nursery: what the cells held that had stayed at the one before. Those that live are counted for again by now. */
+static void y_kept_let_go(JSRuntime *rt)
+{
+    static const int tag[] = { [Y_KR_STRING] = JS_TAG_STRING, [Y_KR_ROPE] = JS_TAG_STRING_ROPE, [Y_KR_SYMBOL] = JS_TAG_SYMBOL, [Y_KR_BIGINT] = JS_TAG_BIG_INT,
+                               [Y_KR_CODE] = JS_TAG_FUNCTION_BYTECODE };
+    YNursery *yn = rt->nursery;
+    uint32_t i, n = yn->kold_n, cap = yn->kold_cap;
+    uintptr_t *v = yn->kold;
+
+    yn->kold = yn->kref; yn->kold_n = yn->kref_n; yn->kold_cap = yn->kref_cap;
+    yn->kref = v; yn->kref_n = 0; yn->kref_cap = cap;
+    for (i = 0; i < n; i++) {
+        void *p = (void *)(v[i] & ~(uintptr_t)7);
+        uint32_t k = v[i] & 7;
+
+        if (i + 16 < n)
+            __builtin_prefetch(js_rc((void *)(v[i + 16] & ~(uintptr_t)7)), 1, 3);
+        if (k == Y_KR_SHAPE)
+            js_free_shape(rt, p);
+        else if (k == Y_KR_REALM)
+            JS_FreeContext(p);
+        else if (k != Y_KR_OBJ)
+            JS_FreeValueRT(rt, JS_MKPTR(tag[k], p));
+        else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF || JS_GC_TYPE(p) == JS_GC_OBJ_NONE)     /* the latter while its function runs, see gcp_unhold */
+            free_var_ref(rt, p);
+        else
+            JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_OBJECT, p));
+    }
+}
 /* `v`, a counted value in a slot of a marked cell: visited, then counted for the slot (the cell is promoted, so its slots are counted).
    The count comes second: a visit tells a dead old object by its count of zero. */
-static inline uint32_t y_visit_count(YNursery *yn, JSObject **stk, JSValue v, uint32_t sp)
+static inline uint32_t y_visit_count(YNursery *yn, JSObject **stk, JSValue v, uint32_t sp, bool stay)
 {
     sp = y_visit(yn, stk, v, sp);
+    if (stay) {                     /* a cell in the nursery counts nothing that is there too */
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_PTR(v)) && y_stays(yn, JS_VALUE_GET_PTR(v)))
+            return sp;
+        y_kept_ref(yn, JS_VALUE_GET_PTR(v), y_kept_tag(v));
+    }
     JS_REF_COUNT(JS_VALUE_GET_PTR(v))++;
     return sp;
 }
-static inline uint32_t y_slot_queue(YNursery *yn, JSObject **stk, YSlotQueue *q, JSValue v, uint32_t sp)
+static inline uint32_t y_slot_queue(YNursery *yn, JSObject **stk, YSlotQueue *q, JSValue v, uint32_t sp, bool stay)
 {
     JSValue w;
+    bool ws;
 
     if (!JS_VALUE_HAS_REF_COUNT(v))
         return sp;
     __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(v)), 1, 3);
     if (q->n < Y_PFQ) {
+        q->stay[(q->head + q->n) % Y_PFQ] = stay;
         q->v[(q->head + q->n++) % Y_PFQ] = v;
         return sp;
     }
     w = q->v[q->head];
+    ws = q->stay[q->head];
     q->v[q->head] = v;
+    q->stay[q->head] = stay;
     q->head = (q->head + 1) % Y_PFQ;
-    return y_visit_count(yn, stk, w, sp);
+    return y_visit_count(yn, stk, w, sp, ws);
 }
 /* A marked cell whose slots are counted joins the list of objects, in place. */
 static inline void y_promote_marked(JSRuntime *rt, YNursery *yn, JSObject *p)
 {
     YChunk *c = Y_CHUNK_OF(p);
+    uint32_t site = Y_SITE_OF(p);
 
-    y_site_promoted(yn, *(uint32_t *)p);
+    y_site_promoted(yn, site);
     JS_REF_COUNT(p) = Y_RCN(JS_REF_COUNT(p));
     js_rc(p)->mark = 0;
     Y_NOTED(p) = 0;
     list_add_tail(&p->header.link, &rt->gc_obj_list);
-    c->live++;
-    y_occ_set(c, p);
+    y_cell_used(yn, c, p, site);
     c->ymode = 2;
     Y_KIND(p) = 0x40;
+}
+/* A marked cell stays in the nursery, as one made after this collection. The references that are counted make it a root of the next. */
+static inline void y_stay_marked(YNursery *yn, JSObject *p, JSObject **roots)
+{
+    YChunk *c = Y_CHUNK_OF(p);
+
+    js_rc(p)->mark = 0;
+    if ((Y_NOTED(p) = Y_RCN(JS_REF_COUNT(p)) > 0))
+        roots[yn->roots_n++] = p;
+    if (!(Y_SITE_OF(p) & Y_KEPT)) {
+        y_cell_used(yn, c, p, 0);
+        c->kept++;
+        Y_SITE_OF(p) |= Y_KEPT;
+    }
+    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(yn->ep48 >> 48);
+    yn->kept1[yn->kept_n++] = p;
 }
 #define Y_AHEAD 32      /* how far ahead the loops that only look at a count fetch: a few cycles an entry, against some hundred for memory */
 static void y_collect(JSRuntime *rt)
@@ -17590,7 +17729,22 @@ static void y_collect(JSRuntime *rt)
     YSlotQueue q;
     uint32_t i, j, sp = 0, ns = 0, cells = 0, kb;
     uint64_t t0 = y_tsc(), t1, t2, used = yn->budget, room = (uint64_t)yn->max * (y_chunk_sz - 64), t = rt->gcp.on ? js_cycles() : 0;
+    uint32_t was_n = yn->kept_n, was_old = 0;
     yn->cnt[0]++;
+    /* In a nursery that can still grow most of them would live through the next collection as well. */
+    yn->keep = yn->may_keep && rt->gco.on && gco_short(rt) && yn->max >= yn->own / 4 * 3 && yn->own != 0 && !rt->gcp.ending && js_memory_limit(rt) == 0 && y_keep_on;
+    if (unlikely(y_keep_on == 2)) {         /* a test: wherever they may */
+        yn->keep = yn->may_keep && rt->gco.on && !rt->gcp.ending;
+        yn->keep_off = 0;
+    }
+    yn->again = used < room / 4;            /* not enough was made for those that stayed to count as older */
+    if (yn->keep && yn->keep_off != 0) {
+        yn->keep = false;
+        if (!yn->again)
+            yn->keep_off--;
+    }
+    if (yn->keep && !y_table_room(&yn->kept1, &yn->kept1_cap, yn->nurs_cells, 4096))
+        yn->keep = false;
     for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &yn->cls[kb]; if (k->cur) { k->cur->bump = k->bump; yn->abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
        holds on young cells first, so a cell only they held is no root. Each is flagged (mark) while its holds are dropped. */
@@ -17632,6 +17786,7 @@ static void y_collect(JSRuntime *rt)
             if (c->rec) continue;
             for (; blk + stride <= c->bump; blk += stride) {
                 JSObject *p = (JSObject *)(blk + 8);
+                if (c->ymode == 2 && *(uint16_t *)((uint8_t *)p + 22) != (uint16_t)(yn->ep48 >> 48)) continue;     /* a free one */
 #ifdef QJS_GC_STRESS
                 if (Y_IS(p) && p->has_weak_ref) {
                     fprintf(stderr, "QJS_GC_STRESS: young cell %p has weak references (it would die without clearing them)\n", (void *)p);
@@ -17670,16 +17825,19 @@ static void y_collect(JSRuntime *rt)
         JSObject *p;
         JSShape *sh;
         JSShapeProperty *pr;
+        bool stay;
         if (sp == 0) {
             JSValue v = q.v[q.head];
+            stay = q.stay[q.head];
             q.head = (q.head + 1) % Y_PFQ;
             q.n--;
-            sp = y_visit_count(yn, stk, v, sp);
+            sp = y_visit_count(yn, stk, v, sp, stay);
             continue;
         }
         p = stk[--sp];
+        stay = y_stays(yn, p);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_VAR_REF) {
-            sp = y_slot_queue(yn, stk, &q, ((JSVarRef *)p)->value, sp);
+            sp = y_slot_queue(yn, stk, &q, ((JSVarRef *)p)->value, sp, stay);
             ((JSVarRef *)p)->gc_age = 0;
             mk[ns++] = p;
             continue;
@@ -17688,24 +17846,31 @@ static void y_collect(JSRuntime *rt)
         pr = get_shape_prop(sh);
         for (j = 0; j < (uint32_t)sh->prop_count; j++, pr++) {
             if (pr->flags & JS_PROP_TMASK) continue;
-            sp = y_slot_queue(yn, stk, &q, p->prop[j].u.value, sp);
+            sp = y_slot_queue(yn, stk, &q, p->prop[j].u.value, sp, stay);
         }
         if (unlikely(p->class_id == JS_CLASS_ARRAY)) {
             JSValue *e = JS_ARR_REFS_RD(p);
             uint32_t n = e != NULL ? js_array_held(p) : 0;
-            JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(yn, stk, &q, v, sp););
+            JS_EACH_COUNTED(e, n, v, sp = y_slot_queue(yn, stk, &q, v, sp, stay););
         } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
             /* the captured variables wait in the queue with the slots, under the tag of an object */
-            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(yn, stk, &q, JS_MKPTR(JS_TAG_OBJECT, vr), sp));
+            Y_FUNC_HOLDS(p, vr, sp = y_slot_queue(yn, stk, &q, JS_MKPTR(JS_TAG_OBJECT, vr), sp, stay));
+            if (stay) {
+                y_kept_ref(yn, p->u.func.function_bytecode, Y_KR_CODE);
+                if (sh->prop_count > 2 && (get_shape_prop(sh)[2].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT)
+                    y_kept_ref(yn, js_autoinit_get_realm(&p->prop[2]), Y_KR_REALM);
+            }
         } else if (p->class_id == JS_CLASS_BOUND_FUNCTION) {
             JSBoundFunction *bf = p->u.bound_function;
 
-            sp = y_slot_queue(yn, stk, &q, bf->func_obj, sp);
-            sp = y_slot_queue(yn, stk, &q, bf->this_val, sp);
+            sp = y_slot_queue(yn, stk, &q, bf->func_obj, sp, stay);
+            sp = y_slot_queue(yn, stk, &q, bf->this_val, sp, stay);
             for (j = 0; j < (uint32_t)bf->argc; j++)
-                sp = y_slot_queue(yn, stk, &q, bf->argv[j], sp);
+                sp = y_slot_queue(yn, stk, &q, bf->argv[j], sp, stay);
         }
         JS_REF_COUNT(sh)++;
+        if (stay)
+            y_kept_ref(yn, sh, Y_KR_SHAPE);
         mk[ns++] = p;
     }
     /* The dead old objects left are freed by the reconcile; their holds on young cells are already dropped, so their young slots
@@ -17717,21 +17882,65 @@ static void y_collect(JSRuntime *rt)
             js_rc(o)->mark = 0;
         }
     }
+    /* The cells that stayed and are dead now leave room in their chunks. One that was made old in between is none any more. */
+    for (i = 0; i < was_n; i++) {
+        JSObject *p = yn->kept[i];
+        if (i + Y_AHEAD < was_n) __builtin_prefetch(js_rc(yn->kept[i + Y_AHEAD]), 1, 3);
+        if (Y_KIND(p) != 0x80 || !(Y_SITE_OF(p) & Y_KEPT))
+            continue;
+        if (js_rc(p)->mark) {
+            was_old++;
+        } else {
+            YChunk *c = Y_CHUNK_OF(p);
+            Y_SITE_OF(p) = 0;
+            Y_KIND(p) = 0x20;
+            c->live--; c->kept--; yn->livecells--;
+            y_occ_clear(c, p);
+        }
+    }
+    if (!yn->again && was_n >= 256) {
+        yn->longer = was_old < (yn->longer ? was_n / 2 : was_n / 4);
+        if (was_old > was_n / 8 * 5) {      /* they only cost a second look */
+            yn->keep_wait = yn->keep_wait == 0 ? 2 : min_uint32(yn->keep_wait * 3, 64);
+            yn->keep_off = yn->keep_wait;
+        } else {
+            yn->keep_wait = 0;
+        }
+    }
+    yn->epoch++; if ((yn->epoch & 0xffff) == 0) yn->epoch++; yn->ep48 = (uint64_t)(yn->epoch & 0xffff) << 48;
+    yn->roots_n = 0;
+    yn->kept_n = 0;
     /* Not before all are marked and the dead old objects cleared: what those hold is told by being young (Y_OLD_SLOTS). */
     for (i = 0; i < ns; i++) {
         if (i + 8 < ns)
             __builtin_prefetch(js_rc(mk[i + 8]), 1, 3);
-        y_promote_marked(rt, yn, mk[i]);
+        if (y_stays(yn, mk[i]))
+            y_stay_marked(yn, mk[i], roots);
+        else
+            y_promote_marked(rt, yn, mk[i]);
     }
-    yn->livecells += ns;
+    { JSObject **t = yn->kept; yn->kept = yn->kept1; yn->kept1 = t; }
+    { uint32_t t = yn->kept_cap; yn->kept_cap = yn->kept1_cap; yn->kept1_cap = t; }
     t1 = y_tsc();
-    for (i = 0; i < yn->nurs_n; i++) {
+    yn->nurs_cells = 0;
+    rt->gcp.fresh = 0;
+    for (i = j = 0; i < yn->nurs_n; i++) {
         YChunk *c = yn->nurs[i];
-        c->ymode = 0; c->rec = 0;
+        bool waits = c->rec == 1;       /* on the list of those with room already */
+        c->ymode = 0; c->rec = waits;
+        c->listed = false;
         if (c->live == 0) { yn->cnt[5]++; y_chunk_release(c); }
         else {
             yn->cnt[6]++;
-            if ((uint64_t)c->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
+            if (c->kept != 0) {
+                c->ymode = 2;
+                c->bump = (uint8_t *)c + 64 + (size_t)((y_chunk_sz - 64) / c->stride) * c->stride;      /* which cells are young, their epoch tells */
+                c->listed = true;
+                yn->nurs[j++] = c;
+                yn->nurs_cells += (y_chunk_sz - 64) / c->stride;
+                rt->gcp.fresh += (size_t)c->kept * c->stride;           /* these are not old */
+            }
+            if (!waits && (uint64_t)c->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
                 YCls *k = &yn->cls[c->bsi];
                 /* without room on the list its free cells stay unused until the chunk is empty */
                 if (y_table_room(&k->rec, &k->rec_cap, k->rec_n + 1, 64)) { c->rec = 1; k->rec[k->rec_n++] = c; }
@@ -17739,7 +17948,6 @@ static void y_collect(JSRuntime *rt)
         }
     }
     cells = (uint32_t)yn->abytes; yn->abytes = 0; yn->budget = 0;
-    rt->gcp.fresh = 0;
     /* It was full and an eighth of it was still in use: the program's objects live longer than it takes to fill, and with more room more of them
        die before they are made old, counted and freed one by one. */
     rt->gco.taken += used;
@@ -17753,7 +17961,7 @@ static void y_collect(JSRuntime *rt)
     yn->acc_trip = 0;
     yn->acc_cost = 0;
     drc_pace_look(rt, cells, ns);
-    yn->nurs_n = 0; yn->nurs_cells = 0; for (kb = 0; kb < Y_NCLS; kb++) { yn->cls[kb].cur = NULL; yn->cls[kb].bump = (uint8_t *)1; yn->cls[kb].end = NULL; } yn->roots_n = 0; if (y_sites > 0) yn->roots_cap = 0;
+    yn->nurs_n = j; for (kb = 0; kb < Y_NCLS; kb++) { yn->cls[kb].cur = NULL; yn->cls[kb].bump = (uint8_t *)1; yn->cls[kb].end = NULL; } if (y_sites > 0) yn->roots_cap = 0;
     GC_TRACE_LOOKED(ns);
     yn->cnt[1] += cells; yn->cnt[2] += ns; yn->cnt[3] += cells - ns;
     if (unlikely(JS_RELAXED_LOAD(gc_stat_on) > 0)) {
@@ -17765,7 +17973,6 @@ static void y_collect(JSRuntime *rt)
     y_site_eval(yn);
     t2 = y_tsc();
     yn->cyc[0] += t1 - t0; yn->cyc[2] += t2 - t1;
-    yn->epoch++; if ((yn->epoch & 0xffff) == 0) yn->epoch++; yn->ep48 = (uint64_t)(yn->epoch & 0xffff) << 48;
 }
 
 static void js_drc_reconcile_locked(JSRuntime *rt)
@@ -17776,6 +17983,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     JSFreeAcc sacc = { 0 };
     uint32_t i;
     bool over = false;              /* the time of this piece: the rest is freed in later ones */
+    bool collected = false;
 
 #if QJS_JIT
     js_jit_forin_rest(rt);
@@ -17783,12 +17991,13 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 #endif
     rt->drc_in_reconcile = 1;
 
-    if (rt->nursery != NULL && rt->nursery->nurs_n != 0) {
+    if (rt->nursery != NULL && rt->nursery->nurs_n != 0 && !(rt->nursery->still && rt->nursery->budget == 0 && rt->nursery->may_keep)) {
         JS_RELAXED_STORE(qjs_y_force, 0);
 #if QJS_JIT
         js_jit_cells_hold(rt);
 #endif
         y_collect(rt);
+        collected = true;
     }
     uint64_t dead_t = js_cycles();
     rt->gco.st_look_t = 0;
@@ -17810,6 +18019,8 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     rt->gcp.fell = false;
     if (rt->gcp.hold_n != 0)
         gcp_late_free(rt);
+    if (collected)
+        y_kept_let_go(rt);
 #if QJS_JIT
     js_jit_cells_sweep(rt);
 #endif
@@ -17993,6 +18204,15 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
 }
 /* One that is due anyway: it does as much as three pieces, for it is a stop in any case and what it empties the nursery for is paid already. */
 static void js_drc_reconcile(JSRuntime *rt) { js_drc_reconcile_for(rt, rt->gcp.slice * 3); }
+/* One that is only for the memory it gives back: cells may stay in the nursery. */
+static void js_drc_reconcile_some(JSRuntime *rt, uint64_t cycles)
+{
+    if (rt->nursery != NULL)
+        rt->nursery->may_keep = !rt->gcp.rests;       /* a program that waits gives back all it can */
+    js_drc_reconcile_for(rt, cycles);
+    if (rt->nursery != NULL)
+        rt->nursery->may_keep = false;
+}
 
 /* Arm the allocation mark that forces the next safepoint to reconcile: a
    fresh baseline plus at least 4 MB (or 25%) of slack. Called after every
@@ -18003,6 +18223,8 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
 {
     size_t m = rt->malloc_state.malloc_size;
     size_t slack = (gcp_busy(rt) && rt->gcp.clean < m ? rt->gcp.clean : m) >> 2;
+    if (gco_short(rt) && rt->nursery != NULL && rt->nursery->longer)
+        slack *= 2;         /* what waits beside the nursery must not empty it when it is half full */
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;
@@ -18025,7 +18247,7 @@ static inline void js_drc_safepoint(JSRuntime *rt)
 {
     if (unlikely(!rt->drc_in_reconcile &&
                  rt->zct_len + rt->zct_nobj > rt->zct_limit) && !js_drc_early(rt))
-        js_drc_reconcile(rt);
+        js_drc_reconcile_some(rt, rt->gcp.slice * 3);
 }
 
 /* Adopt a value being stored into a register: drop the reference previously
@@ -41240,7 +41462,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_interrupt_slow(REGVM_
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_safepoint_slow(REGVM_ARGS)
 {
     if (!js_drc_early(ctx->rt))
-        js_drc_reconcile(ctx->rt);
+        js_drc_reconcile_some(ctx->rt, ctx->rt->gcp.slice * 3);
     __attribute__((musttail)) return REGVM_GO(ip, fr, f, ctx, regvm_k);
 }
 #endif

@@ -2421,7 +2421,7 @@ static JSObject *jit_setter(JSObject *p, JSAtom atom)
 static inline void jit_outgrown(JSObject *p, JSShape *nsh)
 {
     if (Y_YOUNG(p) && p->class_id == JS_CLASS_OBJECT && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-        YSite *ys = &Y_NUR_OF(p)->site[*(uint32_t *)p];
+        YSite *ys = &Y_NUR_OF(p)->site[Y_SITE_OF(p) & ~Y_KEPT];
 
         if (nsh->prop_size > ys->pad && nsh->prop_size <= JS_OBJ_LEARNED_INLINE_MAX)
             ys->pad = (uint16_t)nsh->prop_size;

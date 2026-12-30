@@ -1104,7 +1104,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
         return;
     }
     if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE) {
-        js_drc_reconcile_for(rt, cycles);       /* and gcp_in_reconcile */
+        js_drc_reconcile_some(rt, cycles);      /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         t = js_cycles();
         gcp_step(rt);
@@ -1260,7 +1260,8 @@ static bool gcp_worth(JSRuntime *rt)
 {
     YNursery *yn = rt->nursery;
 
-    return yn == NULL || yn->budget <= (uint64_t)yn->max * (y_chunk_sz - 64) / 16 || js_cycles() - rt->gcp.rec_t > 300000000 ||
+    return yn == NULL || yn->budget + (uint64_t)yn->kept_n * 64 <= (uint64_t)yn->max * (y_chunk_sz - 64) / 16 ||
+        (!(yn->longer && gco_short(rt)) && js_cycles() - rt->gcp.rec_t > 300000000) ||
         js_old_size(rt) > rt->gcp.clean + max_int64(rt->gcp.clean / 8, 2 << 20);
 }
 /* The nursery is nearly full and there is time to empty it: later that would be done in the middle of something, with more in use. */
@@ -1293,7 +1294,9 @@ static bool gcp_waste(JSRuntime *rt)
 {
     YNursery *yn = rt->nursery;
 
-    return rt->zct_len + rt->zct_nobj > rt->gcp.still_kept + 1000 || (yn != NULL && yn->budget > (uint64_t)yn->max * (y_chunk_sz - 64) / 16);
+    /* cells that stayed hold what else could go, and of a large nursery a sixteenth would be much */
+    return rt->zct_len + rt->zct_nobj > rt->gcp.still_kept + 1000 ||
+        (yn != NULL && (yn->kept_n != 0 || yn->budget > min_int64((uint64_t)yn->max * (y_chunk_sz - 64) / 16, 512 << 10)));
 }
 /* In how many milliseconds there is more to do if the program makes nothing until then, or -1. A program that waits is no reason to work all the time: after
    ten seconds of it, which is enough for the largest heap, once a second. */
@@ -1355,8 +1358,11 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         uint64_t left = (t = js_cycles()) < end ? end - t : 0;
         bool empty;
 
-        if (gcp_leave_now(rt))
+        if (gcp_leave_now(rt)) {
+            if (rt->nursery != NULL)
+                rt->nursery->still = false;
             return -1;
+        }
         empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (gco_wants(rt) && gcp_worth(rt));
 
         if (!empty && !((rt->gcp.more || rt->gcp.fell || gcp_due(rt)) &&
@@ -1365,12 +1371,16 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         if ((over = left == 0))
             break;
         if (empty) {
-            js_drc_reconcile_for(rt, min_int64(left, rt->gcp.slice));
+            js_drc_reconcile_some(rt, min_int64(left, rt->gcp.slice));
+            if (rt->nursery != NULL)
+                rt->nursery->still = true;
             rt->gcp.still_kept = rt->zct_len + rt->zct_nobj;
         } else {
             gcp_piece(rt, min_int64(left, rt->gcp.slice));
         }
     }
+    if (rt->nursery != NULL)
+        rt->nursery->still = false;             /* the program goes on */
     if (rt->gcp.rests && !rt->gcp.rested && !over && !rt->gcp.more) {
         rt->gcp.rested = true;
         gcp_lists_rest(rt);

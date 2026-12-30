@@ -8,8 +8,10 @@ export RUN=$1 QJS=$2 T="" OUT; OUT=$(mktemp -d) || exit 2
 command -v timeout > /dev/null && T="timeout ${LIMIT:-300}"
 trap 'rm -rf "$OUT"' EXIT
 steps=${FEW:+1000}; steps=${steps:-3000}; seeds=${FEW:+1}; seeds=${seeds:-1 2 3}
-# SMALL: a small heap is looked at at every occasion; CHECK: a search of the whole heap is always under way
-modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=300 QJS_GC_SMALL=1" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1")
+# SMALL: a small heap is looked at at every occasion; PIECES_CHECK: a search of the whole heap is always under way; KEEP: what lives stays in the nursery for a second
+# collection whenever that is possible; Y_CHECK: the collection looks whether it knows all of its roots
+modes=("QJS_GC_PIECES=0" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=300 QJS_GC_SMALL=1" "QJS_GC_PIECES=20 QJS_GC_PIECES_CHECK=1" "QJS_GC_PIECES=300 QJS_GC_PIECES_CHECK=1"
+       "QJS_GC_PIECES=300 QJS_GC_SMALL=1 QJS_Y_KEEP=2")
 
 jobs_of() { # MODE
     local m=$1 t s
@@ -19,6 +21,8 @@ jobs_of() { # MODE
     echo "$m|wasm-objects|$QJS --std -m wasm-objects.js"
     for s in $seeds; do echo "$m|pieces $s|$QJS --std -m pieces.js $s $steps"; echo "$m|holders $s|$QJS -C --std holders.js $s $steps"; echo "$m|host-nodes $s|$RUN host-nodes.js $s $((FEW ? 100 : 300))"; done
     for t in let-go looks; do echo "$m|$t|$RUN $t.js x 0"; done
+    echo "$m|stays open|$QJS --std -m open-variable-in-call.js"
+    for s in $seeds; do echo "$m|stays-young $s|$QJS --std -m stays-young.js $s $((FEW ? 40 : 200))"; done
     for t in ui list dom pages editor weak churn; do echo "$m|program $t|$RUN programs.js $t 5 ${FEW:+1}5 fast"; done
     # the collection in one stop does not promise these: with compiled code it needs more than 64 MB
     case $m in *PIECES=0*) ;; *) for t in memory-limit memory-limit-again; do [ -n "$FEW" ] || echo "$m|$t|$QJS --memory-limit 65536 $t.js"; done;; esac
@@ -28,7 +32,7 @@ jobs_of() { # MODE
     case $m in *PIECES=0*|*CHECK=1*) ;; *) echo "$m|rests|$RUN rests.js x 0";; esac
     echo "$m|switch-modes|$RUN switch-modes.js x 0"
     # how much memory is used and how often the heap is searched, which says nothing about a slow build
-    case $m in *CHECK=1*|*PIECES=0*) ;; *) for t in cycles queue grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
+    case $m in *CHECK=1*|*PIECES=0*|*KEEP=2*) ;; *) for t in cycles queue grows leaps loads typed arrays strings; do [ -n "$FEW" ] || echo "$m|keeps up $t|$RUN keeps-up.js $t 0"; done;; esac
 }
 # what has to happen at the right moment, which is chance: tried until it did
 often() {
@@ -42,6 +46,7 @@ often() {
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
     for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
+    for a in ui list dom pages editor weak churn feed game domvals; do echo "QJS_GC_PIECES=300 QJS_GC_SMALL=1 QJS_Y_KEEP=2 QJS_Y_CHECK=1|program $a|$RUN programs.js $a 5 ${FEW:+1}5 fast"; done
     # with few processors
     ! command -v taskset > /dev/null || for a in 1 2; do echo "QJS_GC_PIECES=1000|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done
     for w in maps regs; do for a in restore free end; do echo "QJS_GC_PIECES=100 QJS_GC_SMALL=1|+$w go at $a|$RUN goes-while-garbage-waits.js $w $a"; done; done

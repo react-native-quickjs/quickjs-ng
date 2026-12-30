@@ -251,7 +251,7 @@ static inline __attribute__((always_inline)) bool gco_edge(JSRuntime *rt, JSValu
     int r = JS_REF_COUNT(c);
 
     if (op == GCO_OUT) {
-        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && r < GCO_IN) {
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && r < GCO_IN && r >= 0) {      /* below zero: a cell of the nursery */
             if (unlikely(JS_GC_ENROLLED(c)))
                 return false;           /* its count is in the table of the search of the whole heap */
             if (gco_join(rt, c, r))
@@ -370,7 +370,7 @@ static void gco_out(JSRuntime *rt, JSGCObjectHeader *c)
 
     if (r >= GCO_IN)
         JS_REF_COUNT(c) = r - 1;
-    else
+    else if (r >= 0)
         gco_join(rt, c, r);
 }
 static void gco_in(JSRuntime *rt, JSGCObjectHeader *c)
@@ -724,6 +724,10 @@ static void gco_look(JSRuntime *rt, int age)
             rt->gco.die = true;
         else if (dead < n / 16)
             rt->gco.die = false;
+        if (dead > n / 2)
+            rt->gco.soon = true;
+        else if (dead < n / 4)
+            rt->gco.soon = false;
     }
     if (age == 0 && !rt->gco.fixed) {
         /* Little garbage: it was too early, or there is none. Most of it garbage: that could have been found sooner. */
