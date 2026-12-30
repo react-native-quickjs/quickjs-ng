@@ -45,7 +45,9 @@ often() {
         echo "$m|replaced-all-the-time $a|$RUN replaced-all-the-time.js $a $((FEW ? 8 : 1))"; done; done
     echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|open-cells|$QJS --std open-cells.js"
     for m in "" "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do for a in 20000 100000 400000; do echo "$m|bound $a|$RUN bound.js $a $((FEW ? 8 : a > 100000 ? 2 : 1))"; done; done
-    for m in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=1000 QJS_GC_SMALL=1"; do echo "$m|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 2))"; done
+    echo "QJS_GC_PIECES=1000|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) $((FEW ? 4 : 1))"
+    # nothing waits until it is dead there: only the search of the whole heap finds garbage, while the program makes 2 GB a second
+    echo "QJS_GC_PIECES=1000 QJS_GC_SMALL=1|large-replaced|$RUN large-replaced.js $((FEW ? 6 : 40)) 4"
     for a in ui list dom pages editor weak churn feed game domvals; do echo "QJS_GC_PIECES=300 QJS_GC_SMALL=1 QJS_Y_KEEP=2 QJS_Y_CHECK=1|program $a|$RUN programs.js $a 5 ${FEW:+1}5 fast"; done
     # with few processors
     ! command -v taskset > /dev/null || for a in 1 2; do echo "QJS_GC_PIECES=1000|big-map on two processors $a|taskset -c 0,1 $QJS --std -m big-map.js"; done

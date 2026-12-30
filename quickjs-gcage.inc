@@ -717,6 +717,8 @@ static void gco_look(JSRuntime *rt, int age)
         }
     }
     list_splice_tail_init(&next, &rt->gco.old);
+    if (age == 1)
+        rt->gco.late = dead > n / 8;
     if (age == 0) {                     /* y_site_eval */
         rt->gco.pass = dead > n / 64 ? 0 : min_int(rt->gco.pass * 2 + 1, GCO_PASS);
         rt->gco.passes = rt->gco.pass;
@@ -762,7 +764,7 @@ static size_t gco_behind(JSRuntime *rt, int age)
         return 0;
     return by - gco_need(rt, age) + 1;
 }
-/* The first cohort of this age is old, unseen. */
+/* The first cohort of this age is old, unseen; where garbage is found late, it waits for the second look. */
 static void gco_skip(JSRuntime *rt, int age)
 {
     GCOCohort *c = rt->gco.age[age].first;
@@ -770,6 +772,13 @@ static void gco_skip(JSRuntime *rt, int age)
     rt->gco.age[age].first = c->next;
     if (c->next == NULL)
         rt->gco.age[age].last = NULL;
+    if (rt->gco.late && age + 1 < GCO_AGES) {
+        c->next = NULL;
+        c->n = UINT32_MAX / 2;          /* it was not counted: nothing is added to it */
+        c->born = c->stamp = rt->gco.made;
+        gco_append(rt, age + 1, c);
+        return;
+    }
     list_splice_tail_init(&c->objs, &rt->gco.old);
     c->next = rt->gco.spare;
     rt->gco.spare = c;
