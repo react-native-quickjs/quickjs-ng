@@ -3973,8 +3973,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_make_closure(uint8_t *ip, JSValue *fr, JSRe
  {
                 int d = RD_REG();
                 uint32_t idx = RD_U32();
-                JSValue bfunc = js_dup(b->cpool[idx]);
-                JSValue cl = js_closure(ctx, bfunc, rf->var_refs, rf->sf);
+                JSValue cl = js_closure_reg(ctx, b->cpool[idx], rf->var_refs, rf->sf);
                 if (JS_IsException(cl))
                     goto exception;
                 SET_REG_P(d, cl);

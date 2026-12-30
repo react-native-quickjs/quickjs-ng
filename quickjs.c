@@ -1707,6 +1707,7 @@ static JSValue js_jit_map_iterator(JSContext *ctx, int set);
 static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c);
 static void js_jit_cells_hold(JSRuntime *rt);
 static void js_jit_cells_sweep(JSRuntime *rt);
+static JSObject *js_jit_young_closure(JSContext *ctx, struct JSFunctionBytecode *b, struct JSVarRef **cur_var_refs, struct JSStackFrame *sf);
 #endif
 static void regvm_for_each_root_range(JSRuntime *rt, JSRegRootFn fn,
                                       void *opaque)
@@ -36036,6 +36037,20 @@ static JSValue js_closure(JSContext *ctx, JSValue bfunc,
     return js_closure_impl(ctx, bfunc, cur_var_refs, sf, NULL, 0);
 }
 
+#if QJS_REGVM
+/* js_closure for a register, of the function `bfunc`, which stays the caller's: in the nursery where that is possible. */
+static JSValue js_closure_reg(JSContext *ctx, JSValue bfunc, JSVarRef **cur_var_refs, JSStackFrame *sf)
+{
+#if QJS_JIT
+    JSObject *p = js_jit_young_closure(ctx, JS_VALUE_GET_PTR(bfunc), cur_var_refs, sf);
+
+    if (p != NULL)
+        return JS_MKPTR(JS_TAG_OBJECT, p);
+#endif
+    return js_closure(ctx, js_dup(bfunc), cur_var_refs, sf);
+}
+#endif
+
 #define JS_DEFINE_CLASS_HAS_HERITAGE     (1 << 0)
 
 static int js_op_define_class(JSContext *ctx, JSValue *sp,
@@ -45431,7 +45446,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_make_closure_slow(REG
 {
     int d = T_REG(1);
     uint32_t idx = T_U32(3);
-    JSValue cl = js_closure(ctx, js_dup(f->b->cpool[idx]), f->var_refs, f->sf);
+    JSValue cl = js_closure_reg(ctx, f->b->cpool[idx], f->var_refs, f->sf);
     if (JS_IsException(cl))
         T_FAIL();
     T_SET_NEXT_P(d, cl, T_SZ_RC);
@@ -54727,8 +54742,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
      {
                     int d = RD_REG();
                     uint32_t idx = RD_U32();
-                    JSValue bfunc = js_dup(b->cpool[idx]);
-                    JSValue cl = js_closure(ctx, bfunc, f->var_refs, f->sf);
+                    JSValue cl = js_closure_reg(ctx, b->cpool[idx], f->var_refs, f->sf);
                     if (JS_IsException(cl))
                         goto exception;
                     SET_REG_P(d, cl);

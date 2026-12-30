@@ -812,6 +812,43 @@ static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c
     return jit_fill_function(ctx, c, sh, cell, yk->hdrw, si);
 }
 
+/* The interpreter's function object in the nursery. Its variables are ordinary ones: a new one is on the list of cells until a collection has seen which
+   functions live. NULL: make an ordinary one, nothing was done that matters. */
+static JSObject *js_jit_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRef **cur_var_refs, JSStackFrame *sf)
+{
+    JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + b->has_prototype];
+    JSVarRef *refs[JS_CLOSURE_INLINE_REFS], *vr;
+    JSObject *p;
+    int i;
+
+    /* the variables of a coroutine count it */
+    if (ctx->rt->jit == NULL || b->jit_clos < 2 || b->func_kind != JS_FUNC_NORMAL || b->is_lazy || sf == NULL || sf->cur_gc_obj != NULL || sh == NULL ||
+        sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || jit_young_class(ctx, b, sh) == 0)
+        return NULL;
+    for (i = 0; i < b->closure_var_count; i++) {
+        const JSClosureVar *cv = &b->closure_var[i];
+
+        if (cv->closure_type != JS_CLOSURE_LOCAL && cv->closure_type != JS_CLOSURE_ARG) {
+            refs[i] = cur_var_refs[cv->var_idx];
+            continue;
+        }
+        vr = get_var_ref(ctx, sf, cv->var_idx, cv->closure_type == JS_CLOSURE_ARG);
+        if (vr == NULL) {
+            JS_FreeValue(ctx, JS_GetException(ctx));    /* the ordinary one fails again, or does not */
+            return NULL;
+        }
+        if (JS_REF_COUNT(vr) == 1)
+            js_jit_cell_listed(ctx->rt, vr);
+        else
+            JS_REF_COUNT(vr)--;
+        refs[i] = vr;
+    }
+    p = jit_young_function(ctx, b, sh);
+    if (p != NULL && b->closure_var_count != 0)
+        memcpy(p->u.func.var_refs, refs, b->closure_var_count * sizeof(refs[0]));
+    return p;
+}
+
 /* The frequent case of jit_make_closure: a function that was made in the nursery before, whose class still has room. `cells` are the `n` variables of
    the maker it captures, one each. Nothing here can fail or start a collection. The object is a register's, which owns nothing. NULL: not such a case. */
 static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSContext *ctx, const JSObject *m, JSFunctionBytecode *c, const JSValue *cells, uint32_t n)
