@@ -152,17 +152,15 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
 /* A function object in the nursery, whose variables the caller fills in. It counts nothing it names: its bytecode belongs to the maker's, its cells to
    the maker or to the list of cells, and what those let go is freed by a collection at the earliest, which begins with the nursery. The first
    two of a function are ordinary objects, since compiled code may know the only one there is. NULL: make an ordinary one. */
-static inline JSObject *js_young_fn(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
+static inline JSObject *js_young_fn_in(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh, uint32_t cls)
 {
     static uint8_t bsis[3];
-    uint32_t cls = js_young_fn_class(ctx, c, sh), si;
+    uint32_t si;
     YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     YSite *ys;
     uint8_t *cell;
 
-    if (cls == 0)
-        return NULL;
     yk = &yn->cls[cls];
     si = c->y_site;
     if (unlikely(si == 0) && yn->site_n < countof(yn->site))
@@ -194,6 +192,12 @@ static inline JSObject *js_young_fn(JSContext *ctx, JSFunctionBytecode *c, JSSha
     assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
     return js_young_fn_fill(ctx, c, sh, cell, yk->hdrw, si);
 }
+static inline JSObject *js_young_fn(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
+{
+    const uint32_t cls = js_young_fn_class(ctx, c, sh);
+
+    return cls == 0 ? NULL : js_young_fn_in(ctx, c, sh, cls);
+}
 
 /* The interpreter's function object in the nursery. Its variables are ordinary ones: a new one is on the list of cells until a collection has seen which
    functions live. NULL: make an ordinary one, nothing was done that matters. */
@@ -202,15 +206,15 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
     JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + b->has_prototype];
     JSVarRef *refs[JS_CLOSURE_INLINE_REFS], *vr;
     JSObject *p;
+    uint32_t cls;
     int i;
 
 #if QJS_AOT
     if (unlikely(b->is_lazy))
         js_aot_closure_body(ctx, b);
 #endif
-    /* the variables of a coroutine count it */
-    if (b->func_kind != JS_FUNC_NORMAL || sf == NULL || sf->cur_gc_obj != NULL || sh == NULL ||
-        sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || js_young_fn_class(ctx, b, sh) == 0)
+    if (b->func_kind != JS_FUNC_NORMAL || sf == NULL || sh == NULL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
+        (cls = js_young_fn_class(ctx, b, sh)) == 0)
         return NULL;
     for (i = 0; i < b->closure_var_count; i++) {
         const JSClosureVar *cv = &b->closure_var[i];
@@ -230,8 +234,9 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
             JS_REF_COUNT(vr)--;
         refs[i] = vr;
     }
-    p = js_young_fn(ctx, b, sh);
-    if (p != NULL && b->closure_var_count != 0)
-        memcpy(p->u.func.var_refs, refs, b->closure_var_count * sizeof(refs[0]));
+    p = js_young_fn_in(ctx, b, sh, cls);
+    if (p != NULL)
+        for (i = 0; i < b->closure_var_count; i++)
+            p->u.func.var_refs[i] = refs[i];
     return p;
 }

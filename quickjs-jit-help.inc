@@ -3656,11 +3656,48 @@ static inline void jit_co_wrote(JSContext *ctx, JSRegRun *f)
         ((JSJitCo *)f)->held = ((uint64_t)1 << regvm_frame_regs(f->b)) - 1;
 }
 
+/* The function `c` captures no variable of the function that makes it, only those that one captured itself. */
+static bool jit_no_own(const JSFunctionBytecode *c)
+{
+    int i;
+
+    for (i = 0; i < c->closure_var_count; i++)
+        if (c->closure_var[i].closure_type == JS_CLOSURE_LOCAL || c->closure_var[i].closure_type == JS_CLOSURE_ARG)
+            return false;
+    return true;
+}
+
 static JSValue JJ_CC jh_step(JSContext *ctx, JSRegRun *f, uint64_t pc)
 {
     const uint8_t *ip = f->b->regvm_code + pc;
 
     jit_co_wrote(ctx, f);
+    if (*ip == ROP_make_closure) {
+        JSFunctionBytecode *c = JS_VALUE_GET_PTR(f->b->cpool[regvm_ld_u32(ip + 3)]);
+        JSObject *p = jit_quick_closure(ctx, f->func, c, NULL, 0);
+
+        if (likely(p != NULL)) {
+            f->fr[regvm_ld_u16(ip + 1) / (int)sizeof(JSValue)] = JS_MKPTR(JS_TAG_OBJECT, p);
+            return JS_UNDEFINED;
+        }
+        if (c->y_site != 0 && ctx->rt->nursery != NULL && ctx->rt->nursery->site[c->y_site].pre && c->func_kind == JS_FUNC_NORMAL && jit_no_own(c)) {
+            JSValue v = jit_make_closure(ctx, JIT_OBJVAL(f->func), c, NULL);
+
+            if (JS_IsException(v))
+                return v;
+            f->fr[regvm_ld_u16(ip + 1) / (int)sizeof(JSValue)] = v;
+            REG_ADOPT(ctx->rt, v);
+            return JS_UNDEFINED;
+        }
+        p = js_young_closure(ctx, c, f->var_refs, f->sf);
+        if (likely(p != NULL)) {
+            const JSValue v = JS_MKPTR(JS_TAG_OBJECT, p);
+
+            f->fr[regvm_ld_u16(ip + 1) / (int)sizeof(JSValue)] = v;
+            REG_ADOPT(ctx->rt, v);
+            return JS_UNDEFINED;
+        }
+    }
     if (*ip == ROP_catch_enter && f->nctl < f->b->regvm_ctl_count) {
         JSRegCtl *c = &f->ctl[f->nctl++];
 
