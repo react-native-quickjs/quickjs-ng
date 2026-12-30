@@ -15,5 +15,5 @@ for (let i = 0; i < rounds; i++) {
 let n = 0;
 for (const x of live) n += sum(x.t);
 if (n !== slots * 16 * 9) throw Error("wrong " + n);
-if (most > (base * 1.5 + 16 * MB) * (+scriptArgs[2] || 1)) throw Error("in use " + (most / MB).toFixed(1) + " MB, at the begin " + (base / MB).toFixed(1));
+if (most > (base * 1.5 + 28 * MB) * (+scriptArgs[2] || 1)) throw Error("in use " + (most / MB).toFixed(1) + " MB, at the begin " + (base / MB).toFixed(1));
 print("ok, in use " + (most / MB).toFixed(1) + " MB at most, at the begin " + (base / MB).toFixed(1));

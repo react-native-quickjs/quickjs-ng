@@ -1,11 +1,13 @@
 // Programs that work in frames of 16.7 ms beside a heap of a given size, to see how long memory work stops them. They run in gc-run and in node:
-//   programs.js PROGRAM MB [FRAMES] [fast|paced] [bare]      fast: no waiting for the next frame; bare: without what is in use at the end, which takes two collections
+//   programs.js PROGRAM MB [FRAMES] [fast|paced|FRAME:TIME] [bare]      fast: no waiting for the next frame; paced: 60 in a second; 8:3: one every
+//   8 ms, and at most 3 ms of what is left of it for the collector; bare: without what is in use at the end, which takes two collections
 // Marks in the record of stops: 1 the heap is built, 2 a frame works, 3 it waits for the next one, 4 the end.
 "use strict";
 (function () {
 const node = typeof std === "undefined";
 const args = node ? process.argv.slice(2) : scriptArgs.slice(1);
 const [name, mbs, nf, mode] = args, MB = +mbs, FRAMES = +(nf || 300), fast = mode === "fast";
+const [EVERY, TIME] = /^[0-9.]+:/.test(mode) ? mode.split(":").map(Number) : [16.667, 1e9];
 const now = node ? () => performance.now() : () => os.now() / 1000;
 const mark = !node && std.gcMark || function () {};
 const later = node ? setTimeout : os.setTimeout;
@@ -245,8 +247,8 @@ function frame() {
         mark(3);
         work.push(b - a);
         if (++f >= frames) return finish();
-        due = Math.max(b, a + 16.667);
-        if (!fast && D.idle) D.idle(due - b - 1);     // the rest of the frame, but for a margin
+        due = Math.max(b, a + EVERY);
+        if (!fast && D.idle) D.idle(Math.min(due - b - 1, TIME));     // the rest of the frame, but for a margin
         later(frame, fast ? 0 : Math.max(0, Math.floor(due - now())));
     });
 }
@@ -255,7 +257,7 @@ function finish() {
     later(() => {
         const s = work.slice().sort((x, y) => x - y), q = p => s[Math.min(s.length - 1, Math.floor(s.length * p))].toFixed(2);
         const g = gcs.filter(e => e[0] >= first).map(e => e[1]).sort((x, y) => y - x);
-        console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > 16.667).length, late: fast ? undefined : +late.toFixed(2),
+        console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > EVERY).length, late: fast ? undefined : +late.toFixed(2),
                                      peakMB: Math.round(D.peakKB() / 1024), heapMB: Math.round(D.heap() / 1048576), gcs: g.length, gcmax: g.length ? +g[0].toFixed(2) : undefined,
                                      gctotal: g.length ? +g.reduce((x, y) => x + y).toFixed(1) : undefined }));
         if (D.split && args[4] !== "bare") {
