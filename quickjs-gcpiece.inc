@@ -1177,7 +1177,7 @@ static bool gcp_due(JSRuntime *rt)
     } else {
         /* A heap in which they find no garbage may just as well be growing. How much of that is allowed depends on what the last search has found. */
         if (!rt->gc_bounded)
-            bound += rt->gco.hidden ? GCO_FLOOR : (GCO_FLOOR * 2 + GCP_FLOOR) << rt->gcp.idle;
+            bound += rt->gco.hidden ? GCO_FLOOR : (GCO_FLOOR + GCP_FLOOR * 2) << rt->gcp.idle;
         grow = bound;
     }
     size = js_old_size(rt);
