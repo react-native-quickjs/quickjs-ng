@@ -3140,7 +3140,7 @@ JW_THROWS(THROW)
 static void JJ_CC at_THROW_REF(JWInstance *in, uint64_t v, void **f)
 {
     if (v == 0)
-        jw_trap(in, JWTR_RETHROW);
+        jw_trap_at(in, JWTR_RETHROW, f[1], f[0], NULL);     /* what returns to compiled code is jwh_THROW_REF, not this function */
     jw_throw_exn(in->own->ctx, v);
     jw_raise(in->own->ctx->rt, f);
 }
