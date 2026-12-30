@@ -22,7 +22,7 @@ const D = node ? {
 if (node && process.env.NODE_DOM) Object.assign(D, require(process.env.NODE_DOM));        // node-dom.cc
 
 let seed = 1234567;
-function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; }
+function rnd(n) { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; }
 // how many things of `bytes` make the heap that was asked for
 const count = bytes => Math.max(1, Math.floor(MB * 1048576 / bytes));
 let sink = 0;

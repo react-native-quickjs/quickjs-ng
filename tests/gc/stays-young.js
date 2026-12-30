@@ -2,7 +2,7 @@
 // nursery too or old, whether it is dropped, replaced or handed over to something old meanwhile, and what dies is freed.
 // qjs --std -m tests/gc/stays-young.js SEED ROUNDS, also with QJS_Y_KEEP=2, where cells always stay
 let seed = +scriptArgs[1] || 1;
-const ROUNDS = +scriptArgs[2] || 200, rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return seed % n; };
+const ROUNDS = +scriptArgs[2] || 200, rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
 const old = [];
 for (let i = 0; i < 500; i++) old.push({ i, name: "old " + i, last: null });
 class Box { #v; constructor(v) { this.#v = v; } get v() { return this.#v; } }

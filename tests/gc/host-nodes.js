@@ -3,7 +3,7 @@
 // gc-run tests/gc/host-nodes.js SEED ROUNDS
 const { create, add, set, at, nodes } = dom, N = 3000;
 let seed = +scriptArgs[1] || 1, rounds = +scriptArgs[2] || 300, made = 0, noted = 0, taken = 0;
-const rnd = n => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % n;
+const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
 const registry = new FinalizationRegistry(() => noted++);
 const before = nodes(), live = new Array(N).fill(null), refs = [], shared = [];
 for (let i = 0; i < 50; i++) { const s = create(); s.id = -1 - i; add(s, { text: "s" + i }); shared.push(s); }

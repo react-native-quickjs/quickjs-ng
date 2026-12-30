@@ -1,5 +1,5 @@
 // Old objects lose their last reference while a search has their counts, and then a full collection begins.
-let seed = 7; const rnd = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+let seed = 7; const rnd = n => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
 const N = 60000, live = [];
 const make = i => ({ i, b: { i, c: [i, { i }] }, f: () => i });
 for (let i = 0; i < N; i++) live.push(make(i));
