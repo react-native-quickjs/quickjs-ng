@@ -119434,7 +119434,7 @@ static JSValue js_typed_array___speciesCreate(JSContext *ctx,
  * done once: the interpreter's frame stays in the arena until js_site_close, which the builtin calls on every way out. The builtin holds the
  * function, `this` and the arguments.
  */
-typedef struct JSSite {
+typedef struct JSCallbackSite {
     JSValueConst func, this_obj;
     int argc;
 #ifdef REGVM_CALL_FROM_C
@@ -119452,7 +119452,7 @@ typedef struct JSSite {
 #endif
     JSValue pad[8];             /* the arguments, when the function has more parameters */
 #endif
-} JSSite;
+} JSCallbackSite;
 enum {
     JS_SITE_NEW,                /* no call was made yet */
     JS_SITE_ANY,                /* by JS_Call */
@@ -119461,7 +119461,7 @@ enum {
     JS_SITE_LEAN,               /* a C function that needs no frame */
 };
 
-static inline void js_site_init(JSSite *s, JSValueConst func, JSValueConst this_obj, int argc)
+static inline void js_site_init(JSCallbackSite *s, JSValueConst func, JSValueConst this_obj, int argc)
 {
     s->func = func;
     s->this_obj = this_obj;
@@ -119472,7 +119472,7 @@ static inline void js_site_init(JSSite *s, JSValueConst func, JSValueConst this_
 #endif
 }
 
-static inline void js_site_close(JSContext *ctx, JSSite *s)
+static inline void js_site_close(JSContext *ctx, JSCallbackSite *s)
 {
 #ifdef REGVM_CALL_FROM_C
     if (s->kind == JS_SITE_LIGHT)
@@ -119486,12 +119486,12 @@ static inline void js_site_close(JSContext *ctx, JSSite *s)
 
 #ifdef REGVM_CALL_FROM_C
 #if QJS_JIT
-static bool js_jit_site_open(JSContext *ctx, JSSite *s);
-static JSValue js_jit_site_call(JSContext *ctx, JSSite *s, JSValueConst *argv);
+static bool js_jit_site_open(JSContext *ctx, JSCallbackSite *s);
+static JSValue js_jit_site_call(JSContext *ctx, JSCallbackSite *s, JSValueConst *argv);
 #endif
 
 /* Find out how the calls can be made, and prepare it. */
-static no_inline void js_site_open(JSContext *ctx, JSSite *s)
+static no_inline void js_site_open(JSContext *ctx, JSCallbackSite *s)
 {
     JSRuntime *rt = ctx->rt;
     JSFunctionBytecode *b;
@@ -119563,7 +119563,7 @@ static no_inline void js_site_open(JSContext *ctx, JSSite *s)
 }
 
 /* A call by any other way than the small frame. */
-static no_inline JSValue js_site_call_other(JSContext *ctx, JSSite *s, JSValueConst *argv)
+static no_inline JSValue js_site_call_other(JSContext *ctx, JSCallbackSite *s, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
     JSValue r;
@@ -119615,7 +119615,7 @@ static no_inline JSValue js_site_call_other(JSContext *ctx, JSSite *s, JSValueCo
 #endif
 
 /* Make a call. The result is owned. */
-static inline __attribute__((always_inline)) JSValue js_site_call(JSContext *ctx, JSSite *s, JSValueConst *argv)
+static inline __attribute__((always_inline)) JSValue js_site_call(JSContext *ctx, JSCallbackSite *s, JSValueConst *argv)
 {
 #ifdef REGVM_CALL_FROM_C
     JSRegRun *f = s->f;
@@ -119791,7 +119791,7 @@ static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst fun
     JSValueConst args[3];
     int present;
     JSObject *rp;
-    JSSite site;
+    JSCallbackSite site;
 
     val = JS_UNDEFINED;
     js_site_init(&site, func, this_arg, 3);
@@ -119982,7 +119982,7 @@ static JSValue js_array_reduce_loop(JSContext *ctx, JSValue obj, JSValueConst fu
     JSValueConst args[4];
     int64_t k1;
     int present;
-    JSSite site;
+    JSCallbackSite site;
 
     val = JS_UNDEFINED;
     js_site_init(&site, func, JS_UNDEFINED, 4);
@@ -120419,7 +120419,7 @@ static JSValue js_array_find(JSContext *ctx, JSValueConst this_val,
     JSValue obj, val, index_val, res;
     int64_t len, k, end;
     int dir;
-    JSSite site;
+    JSCallbackSite site;
 
     index_val = JS_UNDEFINED;
     val = JS_UNDEFINED;
@@ -121758,7 +121758,7 @@ struct array_sort_context {
     int exception;
     int has_method;
     JSValueConst method;
-    JSSite site;                /* the comparator's calls, when there is one */
+    JSCallbackSite site;                /* the comparator's calls, when there is one */
 };
 
 static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
@@ -130341,7 +130341,7 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
                                       JSValueConst S, JSValueConst rep,
                                       bool functional)
 {
-    JSSite site;
+    JSCallbackSite site;
     JSRegExp *re = &rxo->u.regexp;
     const uint8_t *bc = str8(re->bytecode);
     int flags = lre_get_flags(bc), ncap = lre_get_capture_count(bc);
@@ -136894,7 +136894,7 @@ static JSValue js_map_forEach(JSContext *ctx, JSValueConst this_val,
     JSValue ret, args[3];
     struct list_head *el;
     JSMapRecord *mr;
-    JSSite site;
+    JSCallbackSite site;
 
     if (!s)
         return JS_EXCEPTION;
@@ -145023,7 +145023,7 @@ static JSValue js_typed_array_find(JSContext *ctx, JSValueConst this_val,
     JSValue val, index_val, res;
     int len, k, end;
     int dir;
-    JSSite site;
+    JSCallbackSite site;
 
     val = JS_UNDEFINED;
     js_site_init(&site, argv[0], argc > 1 ? argv[1] : JS_UNDEFINED, 3);

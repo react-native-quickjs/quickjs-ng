@@ -1783,8 +1783,8 @@ static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj,
     return jit_call_full(ctx, co, this_obj, argv, argv, argc, js);
 }
 
-/* The calls of a builtin (JSSite): what an entry notes about where it comes from is the same each time. */
-static bool js_jit_site_open(JSContext *ctx, JSSite *s)
+/* The calls of a builtin (JSCallbackSite): what an entry notes about where it comes from is the same each time. */
+static bool js_jit_site_open(JSContext *ctx, JSCallbackSite *s)
 {
     JSRuntime *rt = ctx->rt;
     JSFunctionBytecode *b = s->b;
@@ -1808,7 +1808,7 @@ static bool js_jit_site_open(JSContext *ctx, JSSite *s)
 }
 
 /* JS_UNINITIALIZED: it has to be made another way. The result is owned. */
-static JSValue js_jit_site_call(JSContext *ctx, JSSite *s, JSValueConst *argv)
+static JSValue js_jit_site_call(JSContext *ctx, JSCallbackSite *s, JSValueConst *argv)
 {
     JSRuntime *rt = ctx->rt;
     JSJitAct *a = (JSJitAct *)(void *)s->act;
