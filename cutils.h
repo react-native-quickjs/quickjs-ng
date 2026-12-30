@@ -504,7 +504,7 @@ static inline no_inline int dbuf_put_u64(DynBuf *s, uint64_t val)
 }
 static inline int JS_PRINTF_FORMAT_ATTR(2, 3) dbuf_printf(DynBuf *s, JS_PRINTF_FORMAT const char *fmt, ...);
 static inline void dbuf_free(DynBuf *s);
-static inline bool dbuf_error(DynBuf *s) {
+static inline bool dbuf_error(const DynBuf *s) {
     return s->error;
 }
 /* The buffer takes nothing more: what still fits would follow a piece that is missing. */
