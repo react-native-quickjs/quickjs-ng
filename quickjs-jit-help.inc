@@ -277,6 +277,11 @@ static JSValue jit_apply(JSContext *ctx, JSValue f, JSValue this_obj, JSValue ar
                                                     : jit_apply_list(ctx, f, this_obj, p, buf, magic & 1);
         }
     }
+    if (magic == 2) {
+        JSValue rv[3] = { f, this_obj, arr };
+
+        return js_reflect_apply(ctx, JS_UNDEFINED, 3, vc(rv));
+    }
     av[0] = this_obj;
     av[1] = arr;
     return js_function_apply(ctx, f, 2, vc(av), magic);

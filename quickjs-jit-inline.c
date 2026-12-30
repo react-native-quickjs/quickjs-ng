@@ -1384,11 +1384,21 @@ static uint32_t function_apply(JB *jb, const JJCallee *t, uint32_t thisv, const 
     }
     if (!(jj_at(jb->g, f)->type & JT_OBJ) || (jb_virt(jb, f) != NULL && jb_vfunc_of(jb, f) == NULL))
         return JN_NONE;
-    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0 && (t->given == NULL || (n = kept_args(jb, t->given, args[1], a)) < 0))
+    if (argc > 1 && (n = listed_args(jb, args[1], a, JJ_MAX_CALL_ARGS)) < 0 && t->given != NULL)
+        n = kept_args(jb, t->given, args[1], a);
+    if (n < 0 && (jb_virt(jb, args[1]) != NULL || jb_virt(jb, args[0]) != NULL || jb_virt(jb, f) != NULL))
         return JN_NONE;
     if (jb->dead || jb->g->failed)
         return f;
     th = argc > 0 ? args[0] : jb_undef(jb);
+    if (n < 0) {
+        /* the list is an array: its elements are passed from there */
+        a[0] = f;
+        a[1] = th;
+        a[2] = args[1];
+        a[3] = jb_num(jb, t->intrin == JI_REFLAPPLY ? 2 : 0);
+        return jb_call(jb, J_CALL_H, JH_APPLY, R_TAG, JT_ANY, 4, a);
+    }
     if (t->given != NULL)
         return call_seen(jb, t->given, f, th, a, n, dst, 0);
     if ((r = given_function(jb, t->extra, f, th, a, n, dst)) != JN_NONE)
