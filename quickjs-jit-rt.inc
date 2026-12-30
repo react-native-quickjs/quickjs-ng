@@ -46,6 +46,7 @@
 #define JIT_POLLS           5
 #define JIT_SITE_EXITS      10      /* exits at one place, and in all, after which code is thrown away */
 #define JIT_CODE_EXITS      50
+#define JIT_LOOP_EXITS      10      /* what an exit counts more when a loop goes on without that code */
 #ifndef JIT_EXIT_BYTES
 #define JIT_EXIT_BYTES 100
 #endif
@@ -331,6 +332,8 @@ typedef struct JSJit {
     const JSRegRun *watch_f;        /* the frame regvm_t_watch saw last, and where */
     const uint8_t *watch_ip;
     int watch_left;
+    JSJitCode *left;                /* the code for a whole function that was left last, and at which exit; NULL once that was looked at */
+    JSJitExit *left_at;
     uint32_t nrx;
     int rx_busy;
     uint8_t rx_arena_ok;
@@ -3199,6 +3202,13 @@ static uint8_t *REGVM_CC regvm_t_watch(REGVM_ARGS)
     if (unlikely(ip < last) && pc != 0 && pc < (uint32_t)b->regvm_len && b->jit != NULL && b->jit->state == JIT_READY) {
         JSJitCode *co = jit_frame_code(f, pc);
 
+        if (J->left != NULL && J->left->b == b) {
+            /* The code for the whole function left this loop, and the rest of its turns run here or in code that keeps the frame: such an exit costs far more
+               than one at the end of a call. */
+            J->left_at->count += JIT_LOOP_EXITS;
+            J->left->nexit += JIT_LOOP_EXITS;
+            J->left = NULL;
+        }
         if (co != NULL) {
             ip = js_jit_run_frame(ctx, f, co);
             if (ip == NULL) {
@@ -3355,6 +3365,8 @@ static void jit_code_free(JSRuntime *rt, JSJitCode *co)
         if (jf->gen[i] == co)
             jf->gen[i] = NULL;
     jit_undepend(rt, co);
+    if (rt->jit->left == co)
+        rt->jit->left = NULL;
     if (co->dead && co->code != NULL)
         rt->jit->ndead--;
     list_del(&co->link);
@@ -3780,6 +3792,8 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
     }
     e->count = (uint16_t)(e->count + w);
     co->nexit += w;
+    rt->jit->left = co->framed ? NULL : co;
+    rt->jit->left_at = e;
     /* an exit costs about what compiling a few bytes does: the larger the code, the more of them a new one has to save */
     w = co->ninstr / JIT_EXIT_BYTES;
     if (im_only(rt->jit) && !co->late)
