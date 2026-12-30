@@ -3855,6 +3855,10 @@ static inline JSObject *js_jit_only(JSRuntime *rt, const JSFunctionBytecode *b)
 #endif
 static no_inline void js_gc_in_one(JSRuntime *rt);
 static bool gcp_dead_add(JSRuntime *rt, JSValue v);
+static bool gcp_is_whole(JSObject *p);
+/* How an object is named on the list of the dead when all that hangs from it goes with it. */
+#define GCP_WHOLE(p) JS_MKPTR(JS_TAG_OBJECT, (uint8_t *)(p) + 1)
+#define GCP_IS_WHOLE(v) (((uintptr_t)JS_VALUE_GET_PTR(v) & 1) != 0)
 static inline bool js_is_name(JSValueConst v) { return JS_VALUE_GET_TAG(v) == JS_TAG_STRING || JS_VALUE_GET_TAG(v) == JS_TAG_SYMBOL; }
 static inline void js_hide_dead(JSRuntime *rt, JSObject *p);
 struct JSFreeNode;
@@ -18186,7 +18190,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
             }
             if (rt->gcp.on && (i & 15) == 15 && !over)
                 over = gcp_freed(rt, facc.size);
-            if (unlikely(over) && gcp_dead_add(rt, JS_MKPTR(JS_TAG_OBJECT, p)))
+            if (unlikely(over) && gcp_dead_add(rt, js_in_tree((JSObject *)p) && gcp_is_whole((JSObject *)p) ? GCP_WHOLE(p) : JS_MKPTR(JS_TAG_OBJECT, p)))
                 continue;
 #ifdef QJS_DRC_STATS
             drc_fate[drc_fate_slot(drc_zra[i])].fre++;

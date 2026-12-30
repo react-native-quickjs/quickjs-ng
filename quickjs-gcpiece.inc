@@ -967,6 +967,56 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
 #endif
 }
 
+/* Whether everything that hangs from the dead `p` is held by nothing else, and is little: it is asked in a reconcile, when the counts say it all. Nobody can get
+   hold of any of it later, so a poll frees it together with `p`. Otherwise what loses its last reference at a poll may be in a register or in the nursery,
+   and has to wait for the next reconcile. Of strings only those that no table finds. */
+#define GCP_WHOLE_MAX 32
+static bool gcp_is_whole(JSObject *p)
+{
+    JSObject *stk[GCP_WHOLE_MAX];
+    uint32_t sp = 0, seen = 0, i;
+
+    for (;;) {
+        JSShapeProperty *pr = get_shape_prop(p->shape);
+        const JSValue *e = NULL;
+        uint32_t np = p->shape->prop_count, n = np;
+
+        if (p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
+            e = JS_ARR_VALS_RD(p);
+            n += js_array_held(p);
+        }
+        if (n > GCP_WHOLE_MAX)
+            return false;
+        for (i = 0; i < np; i++)
+            if (!(pr[i].flags & JS_PROP_TMASK) && JS_VALUE_HAS_REF_COUNT(p->prop[i].u.value))
+                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(p->prop[i].u.value)), 1, 3);
+        for (i = 0; i < n; i++) {
+            JSValue v;
+            void *c;
+
+            if (i < np && (pr[i].flags & JS_PROP_TMASK))
+                return false;
+            v = i < np ? p->prop[i].u.value : e[i - np];
+            if (!JS_VALUE_HAS_REF_COUNT(v))
+                continue;
+            c = JS_VALUE_GET_PTR(v);
+            if (JS_REF_COUNT(c) != 1 || JS_GC_ENROLLED(c) || JS_GC_IN_ZCT(c))
+                return false;
+            if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
+                if (((JSString *)c)->kind != JS_STRING_KIND_NORMAL || ((JSString *)c)->atom_type != 0)
+                    return false;
+                continue;
+            }
+            if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || JS_GC_TYPE(c) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_in_tree(c) || ++seen >= GCP_WHOLE_MAX)
+                return false;
+            stk[sp++] = c;
+        }
+        if (sp == 0)
+            return true;
+        p = stk[--sp];
+    }
+}
+
 /* `v` has no reference left, and no register names it: it is freed when its turn comes. Nothing may find it any more, but for a name: the table of atoms finds
    it by its characters. So a string on this list is marked (enrolled), and one that has got a reference again stays (gcp_free_dead_value). */
 static bool gcp_dead_add(JSRuntime *rt, JSValue v)
@@ -981,6 +1031,8 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
         rt->gcp.dead_cap = cap;
     }
     rt->gcp.dead[rt->gcp.dead_n++] = v;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && GCP_IS_WHOLE(v))
+        return true;                    /* nothing leads to a plain object without weak references */
     if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
         js_hide_dead(rt, JS_VALUE_GET_OBJ(v));
     else if (js_is_name(v))
@@ -1070,7 +1122,9 @@ static void gcp_dead_free(JSRuntime *rt)
 
             if (rt->gcp.dead_at + 8 < rt->gcp.dead_n)
                 __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(rt->gcp.dead[rt->gcp.dead_at + 8])), 1, 3);
-            if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
+            if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && GCP_IS_WHOLE(v))
+                free_tree_whole(rt, (JSObject *)((uint8_t *)JS_VALUE_GET_PTR(v) - 1), 0, &acc);
+            else if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
                 gcp_free_dead_object(rt, JS_VALUE_GET_PTR(v), &acc);
             else
                 gcp_free_dead_value(rt, v);
