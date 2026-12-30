@@ -679,6 +679,34 @@ void jf_hand_over(JB *jb)
     jb->dead = 1;
 }
 
+/* A step of `for await` in the registers from `w` on: the iterator, `next`, one that is free, and what the step gave. That becomes its value with
+   whether it is the end behind it; at the end the iterator is forgotten. */
+static void iter_result(JB *jb, Inst *in, uint32_t w)
+{
+    uint32_t r = jb_tag(jb, jf_load_reg(jb, in, w + 3)), end, on, old, val[2];
+    PEdge e[2];
+
+    r = jb_call(jb, J_CALL_H, JH_ITER_RESULT, R_TAG, JT_ALL, 1, &r);
+    old = jb_tag(jb, jf_load_reg(jb, in, w));
+    jf_store_reg(jb, in, w + 3, jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0));
+    end = jb_node(jb, J_TAGCMP, R_BOOL, JT_BOOL, r, JN_NONE, JN_NONE, JJ_TAG_UNINIT);
+    jf_store_reg(jb, in, w + 4, end);
+    val[0] = old;
+    val[1] = jb_tag(jb, jb_undef(jb));
+    on = jb_split(jb, end, &end);
+    if (jb->g->failed)
+        return;
+    memset(e, 0, sizeof(e));
+    jb->g->b.v[end].cold = 1;
+    jb_enter(jb, end);
+    jb_end_block(jb);
+    jb_enter(jb, on);
+    jb_end_block(jb);
+    e[0].from = on;
+    e[1].from = end;
+    jf_store_reg(jb, in, w, jb_join(jb, on, e, 2, val));
+}
+
 /* An `await`: the function stays in this code when it may go on at once, and is parked when not. */
 static void go_on(JB *jb, Inst *in, const JIns *s)
 {
@@ -1199,6 +1227,9 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
         return;
     case ROP_finally_enter: enter_finally(jb, in, s); return;
     case ROP_finally_leave: leave_finally(jb, in, s); return;
+    case ROP_iter_value_done:
+        iter_result(jb, in, (uint32_t)v[0]);
+        return;
     case ROP_iter_next:
         /* one node: the element of an array under a cursor is read in place, everything else is a call */
         r = jb_node(jb, J_ITER, R_TAG, JT_ALL, jb->run, jb->runfr, JN_NONE, (uint32_t)v[0]);
