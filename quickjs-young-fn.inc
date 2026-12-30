@@ -198,8 +198,12 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
     JSObject *p;
     int i;
 
+#if QJS_AOT
+    if (unlikely(b->is_lazy))
+        js_aot_closure_body(ctx, b);
+#endif
     /* the variables of a coroutine count it */
-    if (b->func_kind != JS_FUNC_NORMAL || b->is_lazy || sf == NULL || sf->cur_gc_obj != NULL || sh == NULL ||
+    if (b->func_kind != JS_FUNC_NORMAL || sf == NULL || sf->cur_gc_obj != NULL || sh == NULL ||
         sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || js_young_fn_class(ctx, b, sh) == 0)
         return NULL;
     for (i = 0; i < b->closure_var_count; i++) {
