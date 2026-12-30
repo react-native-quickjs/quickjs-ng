@@ -800,6 +800,7 @@ static void gco_in_reconcile(JSRuntime *rt)
 {
     size_t looked = 0, much = max_int64(GCO_MUCH, js_old_size(rt) / 4), behind;
     uint64_t end = js_cycles() + rt->gcp.slice * 3, own = js_cycles() + rt->gcp.slice / 2;
+    const uint64_t from = js_cycles();
     bool whole = rt->gcp.phase != GCP_IDLE;     /* a search of the whole heap takes the time of the pieces: this has some of its own then, or it would fall behind */
     uint64_t seen;
     int age;
@@ -831,6 +832,10 @@ static void gco_in_reconcile(JSRuntime *rt)
         looked += (rt->gco.st_seen[age] - seen + 1) * 64;       /* about so many bytes */
     }
     rt->gco.waited = false;
+#if QJS_EMBED
+    if (looked != 0)
+        js_embed_collected(rt, false, js__hrtime_ns() - (js_cycles() - from) / 3, js_cycles() - from);
+#endif
     /* What was made old of late lives: to look at all of it would be long stops for nothing. It counts as old, where the search of the whole heap finds what dies. */
     if (!rt->gco.die && !rt->gco.fixed)
         while (gco_behind(rt, 0) >= much)

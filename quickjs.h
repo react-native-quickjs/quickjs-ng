@@ -900,6 +900,7 @@ JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
    without a pause when the memory in use comes near it, and PAST IT EACH TAKES
    AT LEAST A MILLISECOND, also if `us` is less: a host that has only so much
    time for a frame has to count with that.
+   A host that defers collections (JS_SetGCDeferred) gets no pieces while it does.
    It can be called at any time and returns at once: what is under way is ended
    by the next pieces. */
 JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);

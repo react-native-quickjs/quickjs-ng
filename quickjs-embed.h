@@ -685,21 +685,35 @@ JS_EXTERN int JS_WeakCellInit(JSContext *ctx, QJSWeakCell *cell,
                               JSValueConst obj);
 JS_EXTERN void JS_WeakCellClear(JSRuntime *rt, QJSWeakCell *cell);
 /* Called inside a collection, with the same limits as QJSHostHooks, once per
-   cell; the engine does not know the cell any more afterwards. */
+   cell; the engine does not know the cell any more afterwards. With
+   JS_SetGCPieces the object may be freed, and its finalizer run, in a later
+   piece. */
 typedef void QJSDeathHook(JSRuntime *rt, QJSWeakCell *cell);
 JS_EXTERN void JS_SetDeathHook(JSRuntime *rt, QJSDeathHook *hook);
 
 /* ---- Memory ---------------------------------------------------------------- */
 
+/* Collections in pieces (JS_SetGCPieces) that have ended since the last call. */
+typedef struct QJSCollected {
+    uint32_t count;            /* how many there were */
+    bool full;                 /* one of them searched the whole heap, the others only what became old of late */
+    uint64_t began;            /* when the first one began: ns of the system's monotonic clock */
+    uint64_t took;             /* how long their pieces took together, in ns */
+} QJSCollected;
+
 typedef struct QJSGCHooks {
-    /* Before and after a collection that looks for cycles, not in it: they may
-       use slots, but not run JS. */
+    /* Before and after a collection that looks for cycles in one stop, not in
+       it: they may use slots, but not run JS. */
     void (*begin)(JSRuntime *rt, void *opaque);
     void (*end)(JSRuntime *rt, void *opaque);
     /* Returns the new limit in bytes; the same or less: out of memory. */
     size_t (*near_limit)(JSRuntime *rt, size_t limit, void *opaque);
     void (*out_of_memory)(JSRuntime *rt, void *opaque);
     void *opaque;
+    /* After collections in pieces, for which begin and end are not called: at the
+       next check of the code that runs, or at the end of JS_RunGCPieces. It may
+       run JS. */
+    void (*collected)(JSRuntime *rt, const QJSCollected *c, void *opaque);
 } QJSGCHooks;
 JS_EXTERN void JS_SetGCHooks(JSRuntime *rt, const QJSGCHooks *hooks);
 /* Returns the new total. Counts towards the next collection. */

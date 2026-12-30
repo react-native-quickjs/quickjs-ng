@@ -54,6 +54,7 @@ struct QJSJobQueue {
 #define JS_ATT_REQUESTS    1 /* functions wait to be called */
 #define JS_ATT_TERMINATE   2 /* a termination was asked for */
 #define JS_ATT_TERMINATING 4 /* it was raised, and has not ended */
+#define JS_ATT_COLLECTED   8 /* the host hears of a collection in pieces */
 
 #define JS_STORE_KEPT_SIZES 16
 
@@ -102,7 +103,8 @@ typedef struct JSEmbedRT {
     struct JSAtomicsWaiter *waiter; /* the runtime sleeps in Atomics.wait; under js_atomics_mutex */
 
     QJSGCHooks gc;
-    bool has_gc_hooks, in_gc_hook, in_limit_hook, has_cells;
+    QJSCollected collected;      /* the host has not heard of it yet: count is not 0 */
+    bool has_gc_hooks, in_gc_hook, in_limit_hook, in_collected_hook, has_cells;
     int64_t external;
     uint32_t hash_seed;
     /* blocks of small stores that wait for the next buffer, by size: js_store_drop */

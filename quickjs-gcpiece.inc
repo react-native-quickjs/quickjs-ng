@@ -11,6 +11,10 @@
    4. SCAN: a member whose table count is not used up is held from outside, one whose own count is not 0 was used: it is live, and what it reaches. It is
       repeated until it finds nothing, the last time in one stop.
    5. RESTORE and FREE: what is left is garbage and gets freed.
+   A host reads its weak cells (quickjs-embed.h) from memory, so nobody notices when it takes an object that the scan has passed, and what it takes from that
+   object may be named by a register or by the nursery alone. So when a cell names anything that the scan has found to be dead, there is a second reconcile
+   (LAST): with the registers pinned and the nursery empty every reference is counted, one more pass in the same stop decides, and before the program goes on
+   the cells of the dead are cleared.
    A count that changes shows. One less is a count of 0 or -1, which goes to a slow function everywhere; that finds the member's mark (JS_GC_ENROLLED) and
    takes the object out of the table, as live (gcp_touch). One more stays to be seen in step 4, and taking it back is one less. An edge between members
    changes only with a count of its old or its new target, so members nobody touched have at T0 the edges they were read with: the pieces prove as much as one
@@ -86,7 +90,7 @@ static size_t gcp_table_shapes(JSRuntime *rt, uintptr_t *all, size_t n)
 
 static no_inline bool gcp_gone_slow(JSRuntime *rt, const void *p)
 {
-    if (rt->gcp.phase == GCP_SCAN && JS_GC_ENROLLED(p))
+    if ((rt->gcp.phase == GCP_SCAN || rt->gcp.phase == GCP_LAST) && JS_GC_ENROLLED(p))
         gcp_touch(rt, (JSGCObjectHeader *)p);       /* the scan may have passed it already */
     return rt->gcp.phase >= GCP_RESTORE && (JS_GC_ENROLLED(p) || JS_GC_MARK(p));
 }
@@ -328,17 +332,12 @@ static void gcp_edge_out(JSRuntime *rt, JSGCObjectHeader *c)
         gcp_edge_now(rt, c);
 }
 
-/* Whether the search for garbage in cycles can run in pieces here: not where the host takes part in a collection, nor once WebAssembly has made a struct or an
-   array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin).
+/* Whether the search for garbage in cycles can run in pieces here: not once WebAssembly has made a struct or an array. Its code may name an object that it read from one of those without counting it, and only a collection in one stop looks for that (js_wasm_gc_pin).
    Nor while the host says when a collection may run (JS_SetGCDeferred): what it calls for is a whole one, and so is the one at its limit. */
 static bool gcp_able(JSRuntime *rt)
 {
     if (rt->gc_deferred)
         return false;
-#if QJS_EMBED
-    if (rt->embed.has_gc_hooks || rt->embed.has_cells)      /* the host reads the value of a weak cell itself: it must not be garbage that waits */
-        return false;
-#endif
 #if JS_WASM_OBJS
     if (js_wasm_has_objs(rt))
         return false;
@@ -398,11 +397,16 @@ static void gcp_began(JSRuntime *rt)
 {
     rt->gcp.made1 = gcp_resting(rt) ? gcp_made(rt) : rt->gcp.made0;
     rt->gcp.began_t = js_cycles();
+    rt->gcp.began_ns = js__hrtime_ns();
+    rt->gcp.spent0 = rt->gcp.spent;
 }
 static void gcp_ended(JSRuntime *rt)
 {
     rt->gcp.made0 = rt->gcp.made1;
     rt->gcp.took = js_cycles() - rt->gcp.began_t;
+#if QJS_EMBED
+    js_embed_collected(rt, true, rt->gcp.began_ns, rt->gcp.spent - rt->gcp.spent0);
+#endif
 }
 
 /* What is in use outside of the nursery's chunks. */
@@ -742,10 +746,47 @@ static inline GCMember *gcp_run(JSRuntime *rt, uint32_t *count, GCMember **last)
 
 /* The search and the freeing go on until the time is over. */
 static bool gcp_leave_now(JSRuntime *rt);
+
+/* Whether the search goes on only in a reconcile. */
+static inline bool gcp_needs_reconcile(JSRuntime *rt) { return rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_LAST; }
+
+/* The scan has the rest of this stop, however long that takes. */
+static void gcp_whole_begin(JSRuntime *rt)
+{
+    rt->gcp.whole = true;
+    rt->gcp.whole_t = js_cycles();
+    rt->gcp.whole_end = rt->gcp.deadline;
+    rt->gcp.deadline = UINT64_MAX;
+}
+
+/* Nobody can find the dead members through a weak reference any more. */
+static void gcp_hide_dead(JSRuntime *rt)
+{
+    uint32_t i;
+
+    for (i = 0; i < rt->gcp.n && rt->gcp.cells != 0; i++) {
+        JSGCObjectHeader *p = gcp_member(rt, i)->p;
+
+        if (p == NULL || !JS_GC_ENROLLED(p) || JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !((JSObject *)p)->has_weak_ref)
+            continue;
+        rt->gcp.cells--;
+        reset_weak_ref(rt, weak_take(rt, (JSObject *)p));
+    }
+}
+
+static inline bool gcp_has_cells(JSRuntime *rt)
+{
+#if QJS_EMBED
+    return rt->embed.has_cells;
+#else
+    return false;
+#endif
+}
+
 static void gcp_step1(JSRuntime *rt)
 {
     uint32_t k = 0;
-    while (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) {
+    while (rt->gcp.phase != GCP_IDLE && !gcp_needs_reconcile(rt)) {
         if (rt->gcp.phase == GCP_FREE && k != 0)
             return;                         /* that is done by gcp_in_reconcile */
         if ((++k & 31) == 0 && gcp_over(rt))       /* a run of members counts as 32 */
@@ -820,6 +861,7 @@ static void gcp_step1(JSRuntime *rt)
         case GCP_SCAN: {
             GCMember *m, *last;
             uint32_t count;
+            const bool cells = gcp_has_cells(rt);
 
             if (rt->gcp.at == rt->gcp.n) {
                 /* A member that was passed as dead can have got two references since and have lost its old one, all from something that was found to be live only after that.
@@ -832,11 +874,16 @@ static void gcp_step1(JSRuntime *rt)
                        three passes the next one is done in one stop, with all that it finds, and is the last: the program does not run meanwhile, so whatever got a
                        reference before still has a count when the pass comes to it. */
                     if (++rt->gcp.passes == 3) {
-                        rt->gcp.whole = true;
-                        rt->gcp.whole_t = js_cycles();
-                        rt->gcp.whole_end = rt->gcp.deadline;
-                        rt->gcp.deadline = UINT64_MAX;
+                        if (rt->gcp.cells != 0)
+                            rt->gcp.phase = GCP_LAST;
+                        else
+                            gcp_whole_begin(rt);
                     }
+                    rt->gcp.cells = 0;
+                    break;
+                }
+                if (rt->gcp.cells != 0 && !rt->gcp.whole) {
+                    rt->gcp.phase = GCP_LAST;
                     break;
                 }
                 if (rt->gcp.whole) {
@@ -852,6 +899,7 @@ static void gcp_step1(JSRuntime *rt)
                     gcp_check(rt);
                 rt->gcp.phase = GCP_RESTORE;
                 rt->gcp.at = 0;
+                gcp_hide_dead(rt);
                 break;
             }
             for (m = gcp_run(rt, &count, &last); count != 0; count--, m++) {
@@ -859,10 +907,14 @@ static void gcp_step1(JSRuntime *rt)
                     __builtin_prefetch(js_rc(m[8].p), 1);
                 rt->gcp.at++;
                 GC_TRACE_LOOKED(1);
-                if (m->p != NULL && JS_GC_ENROLLED(m->p) && (m->ext > 0 || JS_REF_COUNT(m->p) != 0)) {
+                if (m->p == NULL || !JS_GC_ENROLLED(m->p))
+                    continue;
+                if (m->ext > 0 || JS_REF_COUNT(m->p) != 0) {
                     gcp_touch(rt, m->p);
                     break;
                 }
+                if (cells && JS_GC_TYPE(m->p) == JS_GC_OBJ_TYPE_JS_OBJECT && ((JSObject *)m->p)->has_weak_ref)
+                    rt->gcp.cells++;
             }
             k |= 31;
             break;
@@ -1151,10 +1203,18 @@ static void gcp_in_reconcile(JSRuntime *rt)
         rt->gcp.phase = GCP_SCAN;
         rt->gcp.found0 = rt->gcp.found;
         rt->gcp.passes = 0;
+        rt->gcp.cells = 0;
         rt->gcp.at = 0;
     }
     rt->drc_in_reconcile = 0;
     t = js_cycles();
+    if (rt->gcp.phase == GCP_LAST) {
+        rt->gcp.phase = GCP_SCAN;
+        rt->gcp.cells = 0;
+        rt->gcp.at = 0;
+        gcp_whole_begin(rt);
+        gcp_step(rt);
+    }
     js_gc_limit_alive(rt, rt->malloc_state.malloc_size);
     gco_in_reconcile(rt);
     while (rt->gcp.phase >= GCP_FREE && !gcp_freed(rt, 0))
@@ -1211,7 +1271,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
         rt->gcp.last = js_cycles();
         return;
     }
-    if (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE) {
+    if (gcp_needs_reconcile(rt) || rt->gcp.phase == GCP_IDLE) {
         js_drc_reconcile_some(rt, cycles);      /* and gcp_in_reconcile */
     } else if (likely(js_drc_pin(rt))) {
         t = js_cycles();
@@ -1226,7 +1286,7 @@ static no_inline void gcp_piece(JSRuntime *rt, uint64_t cycles)
 /* Whether the next piece is one for the time that the host has for the collector. */
 static inline bool gcp_waits(JSRuntime *rt, uint64_t t)
 {
-    return (rt->gcp.phase == GCP_T0 || rt->gcp.phase == GCP_IDLE) && gcp_hosted(rt, t) && !gcp_has_rest(rt) && !gcp_past_bound(rt) &&
+    return (gcp_needs_reconcile(rt) || rt->gcp.phase == GCP_IDLE) && gcp_hosted(rt, t) && !gcp_has_rest(rt) && !gcp_past_bound(rt) &&
         !gcp_small && gcp_check_on <= 0;
 }
 
@@ -1541,7 +1601,7 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
         empty = gcp_ripe(rt, left) || (gcp_resting(rt) && gcp_waste(rt)) || (gco_wants(rt) && gcp_worth(rt));
 
         if (!empty && !((rt->gcp.more || rt->gcp.fell || gcp_due(rt)) &&
-                        (gcp_has_rest(rt) || rt->gcp.leaving || (rt->gcp.phase != GCP_IDLE && rt->gcp.phase != GCP_T0) || gcp_worth(rt))))
+                        (gcp_has_rest(rt) || rt->gcp.leaving || (rt->gcp.phase != GCP_IDLE && !gcp_needs_reconcile(rt)) || gcp_worth(rt))))
             break;
         if ((over = left == 0))
             break;
@@ -1564,5 +1624,9 @@ int JS_RunGCPieces(JSRuntime *rt, int us)
     }
     gcp_fill_note(rt);
     rt->gcp.still_spent += t - t0;
+#if QJS_EMBED
+    if (rt->embed.collected.count != 0)
+        js_embed_tell_collected(rt);
+#endif
     return over && rt->gcp.still_spent <= 30000000000 ? 0 : gcp_when(rt);
 }

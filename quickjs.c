@@ -985,10 +985,12 @@ struct JSRuntime {
         uint8_t phase;
         uint64_t slice, last, deadline; /* in js_cycles: the longest piece, the end of the last stop, when to end this one */
         uint64_t spent;                 /* and what the searches took, wherever they ran */
+        uint64_t spent0, began_ns;      /* that, and the clock, when this search began */
         struct GCMember **seg;          /* the table, in blocks */
         uint32_t nseg, cseg, n, at, pending;
         uint32_t found, found0;         /* members that turned out to be live, and how many there were when this pass of SCAN began */
         uint8_t passes;                 /* so many passes of SCAN found something */
+        uint32_t cells;                 /* members that this pass took for dead and that a weak cell may name */
         bool whole;                     /* this one is done in one stop */
         uint64_t whole_t, whole_end;    /* when that stop began, and `deadline` before it */
         uint64_t whole_n, whole_most;   /* for gcp_stats: how many there were, and the longest */
@@ -3848,7 +3850,7 @@ static int check_function(JSContext *ctx, JSValueConst obj);
 #endif
 static void js_free_value_rt_slow(JSRuntime *rt, JSValue v);
 /* quickjs-gcpiece.inc: what the collection in pieces is at */
-enum { GCP_IDLE, GCP_ENROL, GCP_EDGES, GCP_T0, GCP_SCAN, GCP_RESTORE, GCP_FREE, GCP_SHAPES, GCP_SHELLS };
+enum { GCP_IDLE, GCP_ENROL, GCP_EDGES, GCP_T0, GCP_SCAN, GCP_LAST, GCP_RESTORE, GCP_FREE, GCP_SHAPES, GCP_SHELLS };
 static void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p);
 static void gcp_leave(JSRuntime *rt, void *obj);
 static no_inline bool gcp_gone_slow(JSRuntime *rt, const void *p);
@@ -6274,6 +6276,8 @@ static void js_embed_context_gone(JSContext *ctx);
 static int js_embed_attention(JSContext *ctx);
 static bool js_embed_gc_begin(JSRuntime *rt);
 static void js_embed_gc_end(JSRuntime *rt);
+static void js_embed_collected(JSRuntime *rt, bool full, uint64_t began, uint64_t cycles);
+static void js_embed_tell_collected(JSRuntime *rt);
 static void js_stores_free(JSRuntime *rt);
 static void js_cell_dies(QJSWeakCell *cell);
 #endif
