@@ -1840,6 +1840,61 @@ static JSValue js_jit_site_call(JSContext *ctx, JSCallbackSite *s, JSValueConst 
     return js_dup(rv);
 }
 
+/* The same for the calls of different functions one after the other while nothing else runs. JS_UNINITIALIZED: it has to be made another way. The result is owned. */
+static void js_jit_alone_open(JSRuntime *rt, uint64_t *act)
+{
+    JSJitAct *a = (JSJitAct *)(void *)act;
+
+    _Static_assert(sizeof(JSJitAct) <= JS_JIT_ACT_WORDS * sizeof(uint64_t), "");
+    assert(rt->jit_act == NULL && rt->current_stack_frame == NULL);
+    a->prev = NULL;
+    a->prev_fp = NULL;
+    a->cur = rt->regvm_cur;
+    a->sf = NULL;
+    a->f = NULL;
+    a->js = 0;
+    a->gen = 0;
+    a->argc = 1;
+}
+
+static JSValue js_jit_alone_call(JSContext *ctx, JSObject *fn, JSValue *argv, uint64_t *act)
+{
+    JSFunctionBytecode *b = fn->u.func.function_bytecode;
+    JSJitAct *a = (JSJitAct *)(void *)act;
+    JSContext *realm = b->realm;
+    JSJitCode *co = b->jit_opt;
+    JSRuntime *rt = ctx->rt;
+    JSValue pad[8], *av = argv, rv;
+
+    if (unlikely(co == NULL || b->jit_first || b->jit->ctor || b->arg_count > (int)countof(pad) || ctx->interrupt_counter <= 1) || js_jit_deep(rt))
+        return JS_UNINITIALIZED;
+#if QJS_EMBED
+    if (unlikely(JS_RELAXED_LOAD(rt->embed.attention) != 0))
+        return JS_UNINITIALIZED;
+#endif
+    ctx->interrupt_counter--;
+    if (unlikely(b->arg_count > 1)) {
+        int i;
+
+        pad[0] = argv[0];
+        for (i = 1; i < b->arg_count; i++)
+            pad[i] = JS_UNDEFINED;
+        av = pad;
+    }
+    a->argv = argv;
+    a->ctx = realm;
+    a->saved = realm->jit_fp;
+    a->how = ACT_RETURN;
+    a->pc = 0;
+    realm->jit_fp = NULL;
+    realm->jit_osr = NULL;
+    rt->jit_act = a;
+    rv = rt->jit->thunk(realm, JIT_OBJVAL(fn), JS_UNDEFINED, av, b->arg_count, co->code);
+    rt->jit_act = NULL;
+    realm->jit_fp = a->saved;
+    return js_dup(rv);
+}
+
 /* The interpreter's own small frame for a function that has code, for when the code cannot be entered. NULL: it needs the other kind. */
 static JSRegRun *jit_open_light(JSContext *ctx, JSRegRun *f, JSObject *co, int d, uint8_t *ret, JSValue *argv, int argc, JSValue this_obj)
 {

@@ -1727,6 +1727,7 @@ static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str
 static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
 static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
 #define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
+#define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
 /* A function with optimized code is called through it, not through a light frame of the interpreter. */
 #define REGVM_LIGHT_OPEN(b, v) ((b)->jit_opt == NULL && !(b)->jit_first && (v))
 static void js_jit_first(JSContext *ctx, struct JSFunctionBytecode *b);
@@ -7087,9 +7088,16 @@ static inline bool js_job_resumes(JSRuntime *rt, const JSJobEntry *e)
                                        JS_VALUE_GET_INT(e->argv[JR_RESOLVE]) == JR_GEN_AWAIT);
 }
 
+static inline bool js_job_is_handler(const JSJobEntry *e);
+static int js_run_handlers(JSRuntime *rt, JSJobEntry *e, JSContext **pctx);
+
 /* Runs a job that was taken off its queue, and frees it. */
 static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 {
+    if (likely(e->kind == JS_JOB_REACTION && rt->job_depth == 0 && rt->current_stack_frame == NULL && !JS_JIT_BUSY(rt)) &&
+        js_job_is_handler(e) && regvm_light_head(rt->regvm_cur) == NULL && !JS_PROMISES_WATCHED(rt) && !JS_QUIET(rt))
+        return js_run_handlers(rt, e, pctx);
+
     JSContext *ctx = e->ctx;
     JSValue res;
     int i, ret;
@@ -119604,7 +119612,7 @@ typedef struct JSCallbackSite {
     int slots;                  /* JS_SITE_RECORD: the arguments that the record has room for */
     JSRegRecordLayout lay;
 #if QJS_JIT
-    uint64_t act[16];           /* JS_SITE_CODE: the JSJitAct of the calls */
+    uint64_t act[JS_JIT_ACT_WORDS];   /* JS_SITE_CODE: the JSJitAct of the calls */
 #endif
     JSValue pad[8];             /* the arguments, when the function has more parameters */
 #endif
@@ -139100,6 +139108,7 @@ static int js_create_resolving_functions(JSContext *ctx, JSValue *args,
 #endif
 
 static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst resolution, bool is_reject);
+static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target, JSValue *resolving_funcs, bool make_funcs);
 
 static JSValue js_promise_all_reaction(JSContext *ctx, JSJobEntry *e);
 
@@ -139295,6 +139304,148 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
 }
 
 static bool js_promise_then_is_plain(JSContext *ctx, JSValueConst v);
+
+/* The job of a then() of the usual kind: a function in bytecode, and an ordinary promise that gets what it returns. */
+static inline bool js_job_is_handler(const JSJobEntry *e)
+{
+    const JSValue f = e->argv[JR_HANDLER];
+
+    return e->kind == JS_JOB_REACTION && JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BYTECODE_FUNCTION &&
+        js_promise_of(e->argv[JR_RESOLVE]) != NULL;
+}
+
+static inline void js_drop_value(JSRuntime *rt, JSValue v)
+{
+    if (JS_VALUE_HAS_REF_COUNT(v))
+        JS_FreeValueRT(rt, v);
+}
+
+/* Fulfils `p`, of which nobody is told, with `v`, which has no `then`. What alone waits for it is given back when it is of the usual kind and nothing
+   else is to run before it; everything else is queued. */
+static inline __attribute__((always_inline)) JSJobEntry *js_promise_fulfil(JSContext *ctx, JSObject *p, JSValueConst v)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJobEntry *last, *e, *next;
+
+    if (unlikely(p->u.promise.state != JS_PROMISE_PENDING))
+        return NULL;
+    if (unlikely(rt->gcp.phase != GCP_IDLE))
+        gcp_leave(rt, p);           /* what waits moves to the queue of jobs with the references it holds */
+    last = p->u.promise.u.reactions;
+    p->u.promise.state = JS_PROMISE_FULFILLED;
+    p->u.promise.u.result = Y_YOUNG(p) ? unsafe_unconst(v) : js_dup(v);     /* a cell of the nursery counts nothing it names */
+    if (last == NULL)
+        return NULL;
+    next = last->next;
+    if (likely(next == last && rt->job_first == NULL && rt->kept_count == 0 && js_job_is_handler(last))
+#if QJS_EMBED
+        && last->ctx->job_queue == NULL
+#endif
+        ) {
+        js_drop_value(rt, last->argv[JR_VALUE]);
+        last->argv[JR_VALUE] = js_dup(v);
+        last->is_reject = 0;
+        return last;
+    }
+    do {
+        e = next;
+        next = e->next;
+        promise_reaction_enqueue(ctx, e, false, v);
+    } while (e != last);
+    return NULL;
+}
+
+#define JS_HANDLERS_AT_ONCE 1024        /* so many before the host hears that a job has ended */
+#if QJS_JIT
+static void js_jit_alone_open(JSRuntime *rt, uint64_t *act);
+static JSValue js_jit_alone_call(JSContext *ctx, JSObject *fn, JSValue *argv, uint64_t *act);
+#endif
+
+/* Runs the job `e`, for which js_job_is_handler holds, when nothing else runs, and what comes next because of it while that is of the same kind: as if each
+   had gone through the queue. */
+static int js_run_handlers(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
+{
+    int left = JS_HANDLERS_AT_ONCE, ret = 1;
+    JSContext *ctx;
+#if QJS_JIT
+    uint64_t act[JS_JIT_ACT_WORDS];
+
+    js_jit_alone_open(rt, act);
+#endif
+#if JS_ENABLE_DEBUGGER
+    struct JSJobEntry *job = rt->debug_job;
+#endif
+#if QJS_EMBED
+    JSValue data = rt->embed.continuation;
+    JSJobEntry *outer = rt->embed.reaction;
+#endif
+
+    rt->job_depth++;
+    for (;;) {
+        const JSValue to = e->argv[JR_RESOLVE], f = e->argv[JR_HANDLER];
+        JSObject *p = JS_VALUE_GET_OBJ(to);
+        JSJobEntry *next = NULL;
+        JSValue res;
+
+        ctx = e->ctx;
+#if QJS_EMBED
+        rt->embed.continuation = js_dup(e->continuation);
+        rt->embed.reaction = e;
+#endif
+#if JS_ENABLE_DEBUGGER
+        rt->debug_job = e;
+#endif
+#if QJS_JIT
+        res = js_jit_alone_call(ctx, JS_VALUE_GET_OBJ(f), &e->argv[JR_VALUE], act);
+        if (unlikely(JS_IsUninitialized(res)))
+#endif
+            res = JS_Call(ctx, f, JS_UNDEFINED, 1, vc(&e->argv[JR_VALUE]));
+        if (unlikely(JS_IsException(res))) {
+            if (JS_IsUncatchableError(rt->current_exception)) {
+                ret = -1;
+            } else {
+                res = JS_GetException(ctx);
+                if (p->u.promise.state == JS_PROMISE_PENDING)
+                    js_promise_settle(ctx, to, res, true);
+            }
+        } else if (unlikely(JS_IsObject(res) || JS_PROMISES_WATCHED(rt))) {
+            if (p->u.promise.state == JS_PROMISE_PENDING)
+                js_promise_settle(ctx, to, res, false);
+        } else {
+            next = js_promise_fulfil(ctx, p, res);
+        }
+        js_drop_value(rt, res);
+        js_drop_value(rt, e->argv[JR_VALUE]);
+        JS_FreeValueRT(rt, f);
+        JS_FreeValueRT(rt, to);
+        js_drop_value(rt, e->argv[JR_REJECT]);
+        JS_JOB_DATA_FREE(rt, e);
+        js_job_free(rt, e);
+#if QJS_EMBED
+        JS_FreeValueRT(rt, rt->embed.continuation);
+        rt->embed.continuation = data;
+#endif
+        if (next == NULL)
+            break;
+        e = next;
+        if (unlikely(--left == 0)) {
+            js_job_queue(rt, e);
+            break;
+        }
+        js_drc_safepoint(rt);
+    }
+#if QJS_EMBED
+    rt->embed.reaction = outer;
+#endif
+#if JS_ENABLE_DEBUGGER
+    rt->debug_job = job;
+#endif
+    rt->job_depth--;
+    js_drc_safepoint(rt);
+    js_end_job(rt);
+    *pctx = ctx;
+    return ret;
+}
 
 /* Runs the job `e` of a promise which was resolved with a thenable. *pkept is set when the entry goes on as the promise's reaction to that. */
 static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept)
@@ -139625,6 +139776,59 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             for (i = 0; i < JR_COUNT; i++)
                 JS_MarkValue(rt, e->argv[i], mark_func);
     } while (e != last);
+}
+
+/* An ordinary promise that somebody waits for from the start: it has two references, the caller's and that of what will settle it. Nobody is told of
+   promises. NULL: without memory. */
+static inline __attribute__((always_inline)) JSObject *js_promise_pair(JSContext *ctx)
+{
+    JSObject *p;
+    JSValue v;
+#if QJS_REGVM && !QJS_PACKED_ARRAYS
+    JSShape *sh = ctx->promise_shape;
+    YNursery *yn = ctx->rt->nursery;
+
+    /* what js_young_other does, for a shape it has seen */
+    if (likely(sizeof(JSValue) == 8 && sh != NULL && yn != NULL && sh->y_site != 0 && sh->prop_size <= 4)) {
+        const uint32_t si = sh->y_site;
+        YCls *yk = &yn->cls[13];
+        uint8_t *c = yk->bump;
+
+        if (likely(!yn->site[si].pre && (uintptr_t)c + yk->stride <= (uintptr_t)yk->end && JS_RELAXED_LOAD(y_interp_on) && !y_formless && !y_gate_want)) {
+            yn->site[si].made++;
+            yk->bump = c + yk->stride;
+            *(uint64_t *)c = yk->hdrw + ((uint64_t)1 << 32);
+            p = (JSObject *)(c + 8);
+            *(uint32_t *)p = si;
+            memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+            p->extensible = true;
+            p->prop_inline_cap = sh->prop_size;
+            p->class_id = JS_CLASS_PROMISE;
+            p->arr_kind = 0x80;
+            *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(yn->ep48 >> 48);
+            p->shape = sh;
+            p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_PROMISE));
+            memset(&p->u.promise, 0, sizeof(p->u.promise));
+            assert(p->u.promise.state == JS_PROMISE_PENDING && (int)JS_REF_COUNT(p) < 0 && Y_RCN(JS_REF_COUNT(p)) == 2);
+            y_note(p);
+            return p;
+        }
+    }
+    /* most of them live long: it is made where it stays, now and then not, to see whether that is still so */
+    if (likely(sh != NULL && sh->prop_size <= JS_OBJ_INLINE_PROPS && (yn == NULL || (yn->site[sh->y_site].pre && ((yn->site[sh->y_site].tick + 1) & 63))) &&
+               (p = js_new_object_of(ctx, sh, JS_CLASS_PROMISE, 0)) != NULL)) {
+        if (yn != NULL)
+            yn->site[sh->y_site].tick++;
+        memset(&p->u.promise, 0, sizeof(p->u.promise));
+        JS_REF_COUNT(p) = 2;
+        return p;
+    }
+#endif
+    v = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (JS_IsException(v))
+        return NULL;
+    js_dup(v);
+    return JS_VALUE_GET_OBJ(v);
 }
 
 /* Create a new promise object with resolving functions. Returns the promise
@@ -140597,13 +140801,48 @@ static __exception int perform_promise_then(JSContext *ctx,
     return 0;
 }
 
+static inline bool js_is_handler(JSContext *ctx, JSValueConst v)
+{
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_BYTECODE_FUNCTION || JS_IsFunction(ctx, v));
+}
+
+/* then() of a promise for which js_promise_then_is_plain holds, with nobody told of promises */
+static JSValue js_promise_then_plain(JSContext *ctx, JSObject *p, JSValueConst on_value, JSValueConst on_reason)
+{
+    JSJobEntry *e = js_job_alloc(ctx->rt, JR_COUNT);
+    JSObject *made;
+
+    if (unlikely(e == NULL))
+        return JS_ThrowOutOfMemory(ctx);
+    made = js_promise_pair(ctx);
+    if (unlikely(made == NULL)) {
+        js_job_free(ctx->rt, e);
+        return JS_EXCEPTION;
+    }
+    e->ctx = ctx;
+    e->argc = JR_COUNT;
+    e->kind = JS_JOB_REACTION;
+    e->is_reject = 0;
+    JS_JOB_KEEPS_DATA(ctx->rt, e);
+    /* the job settles the new promise itself */
+    e->argv[JR_RESOLVE] = JS_MKPTR(JS_TAG_OBJECT, made);
+    e->argv[JR_REJECT] = JS_UNDEFINED;
+    e->argv[JR_HANDLER] = js_is_handler(ctx, on_value) ? js_dup(on_value) : JS_UNDEFINED;
+    e->argv[JR_VALUE] = js_is_handler(ctx, on_reason) ? js_dup(on_reason) : JS_UNDEFINED;
+    promise_reaction_add(ctx, p, e);
+    return JS_MKPTR(JS_TAG_OBJECT, made);
+}
+
 static JSValue js_promise_then(JSContext *ctx, JSValueConst this_val,
                                int argc, JSValueConst *argv)
 {
     JSValue ctor;
 
-    if (js_promise_then_is_plain(ctx, this_val))
+    if (js_promise_then_is_plain(ctx, this_val)) {
+        if (likely(!JS_PROMISES_WATCHED(ctx->rt)))
+            return js_promise_then_plain(ctx, JS_VALUE_GET_OBJ(this_val), argv[0], argv[1]);
         return js_promise_then_ctor(ctx, this_val, JS_UNDEFINED, argv);
+    }
     if (js_promise_of(this_val) == NULL)
         return JS_ThrowTypeErrorInvalidClass(ctx, this_val, JS_CLASS_PROMISE);
 
