@@ -64256,6 +64256,7 @@ typedef struct JSAsyncGeneratorData {
     JSAsyncGeneratorStateEnum state;
     JSAsyncFunctionState func_state;
     struct list_head queue; /* list of JSAsyncGeneratorRequest.link */
+    JSAsyncGeneratorRequest *spare; /* the last one that was answered, for the next; or NULL */
 } JSAsyncGeneratorData;
 
 static void js_async_generator_free(JSRuntime *rt,
@@ -64276,6 +64277,7 @@ static void js_async_generator_free(JSRuntime *rt,
         s->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN) {
         async_func_free(rt, &s->func_state);
     }
+    js_free_rt(rt, s->spare);
     js_free_rt(rt, s);
 }
 
@@ -64367,7 +64369,10 @@ static void js_async_generator_resolve_or_reject(JSContext *ctx,
     JS_FreeValue(ctx, next->promise);
     JS_FreeValue(ctx, next->resolving_funcs[0]);
     JS_FreeValue(ctx, next->resolving_funcs[1]);
-    js_free(ctx, next);
+    if (s->spare == NULL)
+        s->spare = next;
+    else
+        js_free(ctx, next);
 }
 
 static void js_async_generator_resolve(JSContext *ctx,
@@ -64592,8 +64597,9 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
         JS_FreeValue(ctx, resolving_funcs[1]);
         return promise;
     }
-    req = js_mallocz(ctx, sizeof(*req));
-    if (!req)
+    req = s->spare;
+    s->spare = NULL;
+    if (req == NULL && (req = js_mallocz(ctx, sizeof(*req))) == NULL)
         goto fail;
     req->completion_type = magic;
     req->result = js_dup(argv[0]);
