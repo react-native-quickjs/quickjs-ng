@@ -1408,12 +1408,12 @@ static void jit_co_note(JSAsyncFunctionState *s, const uint8_t *ip)
     JSJitCo *r = s->jit_co;
 
     r->ip = NULL;
-    if (*ip != ROP_yield)
+    if (*ip != ROP_yield && *ip != ROP_await)
         return;
-    r->pc = (uint32_t)(ip - r->run.b->regvm_code) + 7;
+    r->pc = (uint32_t)(ip - r->run.b->regvm_code) + (*ip == ROP_yield ? 7 : 5);
     r->k = (uint8_t)(r->pc * 0x9e3779b1u >> 28);
     r->sent_at = regvm_ld_u16(ip + 3);
-    r->magic_at = regvm_ld_u16(ip + 5);
+    r->magic_at = *ip == ROP_yield ? regvm_ld_u16(ip + 5) : r->sent_at;     /* an `await` has none: the value is written behind it */
     r->held = s->frame.rv_live & ~((uint64_t)1 << 63);
     r->ip = ip;
 }
@@ -1461,7 +1461,7 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
     JSJitAct a;
 
     ctx->interrupt_counter--;
-    if (b->func_kind == JS_FUNC_GENERATOR && (s->jit_co != NULL || (s->jit_co = jit_co_take(rt)) != NULL)) {
+    if (b->func_kind != JS_FUNC_NORMAL && (s->jit_co != NULL || (s->jit_co = jit_co_take(rt)) != NULL)) {
         c = s->jit_co;
         c->ip = NULL;
         r = &c->run;
@@ -1551,7 +1551,7 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
     return 0;
 }
 
-/* A step of a generator whose last one parked it in compiled code: what jit_co_run would set up is there from then. 0: something is
+/* A step of a coroutine whose last one parked it in compiled code: what jit_co_run would set up is there from then. 0: something is
    different this time, and nothing was done. Else what js_jit_gen_step gives back. */
 static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JSAsyncFunctionState *s, JSValue sent, JSValue *pv)
 {
@@ -1590,8 +1590,8 @@ static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JS
     sf->rv_owns_regs = 0;
     for (; live != 0; live &= live - 1)
         REG_ADOPT(rt, regs[ctz64(live)]);
-    *(JSValue *)((uint8_t *)regs + r->sent_at) = sent;
     *(JSValue *)((uint8_t *)regs + r->magic_at) = js_int32(0);      /* GEN_MAGIC_NEXT */
+    *(JSValue *)((uint8_t *)regs + r->sent_at) = sent;
     f->cap_ip = NULL;
     f->caller_ctx = ctx;
     f->set_v = JS_UNDEFINED;
@@ -1657,9 +1657,24 @@ ended:
 static int js_jit_async_step(JSContext *ctx, JSAsyncFunctionState *s, JSValue *pv)
 {
     JSStackFrame *sf = &s->frame;
-    JSJitCode *co = jit_co_code(ctx, sf, 0);
     JSValue sent = JS_UNDEFINED;
+    JSJitCode *co;
 
+    if (s->jit_co != NULL && s->jit_co->ip != NULL && s->jit_co->ip == sf->cur_pc) {
+        JSValue *at = &sf->cur_sp[-1];
+        int k;
+
+        sent = *at;
+        *at = JS_UNDEFINED;
+        k = jit_co_again(ctx, s, sent, pv);
+        if (likely(k != 0)) {
+            REG_ADOPT(ctx->rt, sent);
+            return k;
+        }
+        *at = sent;
+        sent = JS_UNDEFINED;
+    }
+    co = jit_co_code(ctx, sf, 0);
     if (co == NULL || (co->pc != 0 && *sf->cur_pc != ROP_await))
         return 0;
     if (co->pc != 0) {
@@ -1681,6 +1696,29 @@ static int js_jit_async_gen_step(JSContext *ctx, JSAsyncFunctionState *s, bool s
 
     if (ip == NULL || (!start && !yields && *ip != ROP_await) || (yields && JS_VALUE_GET_INT(sf->cur_sp[-1]) != GEN_MAGIC_NEXT))
         return 0;
+    if (!start && s->jit_co != NULL && s->jit_co->ip != NULL) {
+        /* where js_await_then_yield went on to the `yield` the record is for the `await` before it, with the same registers */
+        if (yields && ip == s->jit_co->ip + 5 && sf->rv_live != 0)
+            jit_co_note(s, ip);
+        if (s->jit_co->ip == ip) {
+            JSValue *at = &sf->cur_sp[-1 - yields], magic = sf->cur_sp[-1];
+            int k;
+
+            if (yields)
+                sf->cur_sp[-1] = JS_UNDEFINED;
+            sent = *at;
+            *at = JS_UNDEFINED;
+            k = jit_co_again(ctx, s, sent, pv);
+            if (likely(k != 0)) {
+                REG_ADOPT(ctx->rt, sent);
+                return k;
+            }
+            *at = sent;
+            if (yields)
+                sf->cur_sp[-1] = magic;
+            sent = JS_UNDEFINED;
+        }
+    }
     co = jit_co_code(ctx, sf, start);
     if (co == NULL || co->pc == 0)
         return 0;
