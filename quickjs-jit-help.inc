@@ -4781,7 +4781,7 @@ static JSValue JJ_CC jh_stack_overflow(JSContext *ctx, JSValue callee, JSValue t
         return JS_UNDEFINED;
     }
     {
-        int counts = jit_reads_args(b), n = counts ? ctx->rt->jit_act->argc : b->arg_count;
+        int counts = jit_code_reads_args(co), n = counts ? ctx->rt->jit_act->argc : b->arg_count;
         JSValue *v = counts ? ctx->rt->jit_act->argv : JIT_ARGS(fp);
         JIT_ENTER_W(ctx, v, n, 2, callee, this_obj);
 

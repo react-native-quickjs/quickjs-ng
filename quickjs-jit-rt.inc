@@ -104,6 +104,7 @@ typedef struct JSJitCode {
     uint32_t born;                  /* JSJit.ntaught when its compile started */
     uint8_t early;                  /* JIT_EARLY: made while a function it could have built in was still being watched for the first time; what became of it: */
     uint8_t polls;                  /* that came while it ran, if so */
+    uint8_t args;                   /* what jit_reads_args says of `b`: 1 yes, 2 no, 0 when it was not asked yet */
     uint8_t mapped;                 /* the code, its table and most of what follows are in a mapped file */
     uint64_t *table;                /* its link table, if it has one */
     uint32_t ninstr;                /* bytes of code without the table, so the same however it came here */
@@ -2328,6 +2329,14 @@ static void jit_unhold(JSRuntime *rt, JitState *x)
 static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0);
 static int jit_reads_args(const JSFunctionBytecode *b);
 
+/* That looks at the whole program, which is too much for each exit. */
+static inline int jit_code_reads_args(JSJitCode *co)
+{
+    if (unlikely(co->args == 0))
+        co->args = jit_reads_args(co->b) ? 1 : 2;
+    return co->args == 1;
+}
+
 /*
  * Finish the functions of levels lv[0 .. n-1] in the interpreter; the result of the outermost, lv[n-1], is owned. `args` has room for the
  * arguments of all of them; arg0: where those of the outermost are already, or NULL.
@@ -2563,7 +2572,7 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
     uint32_t i, nd = co->b->arg_count, extra = 0;
 
     x->argc = (int)nd;
-    if (!co->framed && jit_reads_args(co->b)) {
+    if (!co->framed && jit_code_reads_args(co)) {
         x->argc = rt->jit_act->argc;
         nargs += extra = 2 * (uint32_t)max_int(x->argc, (int)nd);      /* the whole list, and a copy that a frame may own */
     }
