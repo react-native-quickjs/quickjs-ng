@@ -1680,26 +1680,39 @@ static int js_jit_async_gen_step(JSContext *ctx, JSAsyncFunctionState *s, bool s
     return jit_co_run(ctx, s, co, sent, pv, start) ? 1 : 2;
 }
 
-/* Call a function that has code of its own for any caller; `js`: a JS function makes the call. The result is borrowed. */
-static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js)
+/* Call a function that has code of its own for any caller, with all of its parameters given; `js`: a JS function makes the call. The result is
+   borrowed. */
+static inline __attribute__((always_inline)) JSValue jit_call_full(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, JSValue *given, int argc,
+                                                                   int js)
 {
     JSFunctionBytecode *b = fn->u.func.function_bytecode;
-    JSValue pad[JJ_MAX_CALL_ARGS];
     JSJitAct a;
 
     a.argc = argc;
-    a.argv = argv;
-    if (unlikely(argc < b->arg_count)) {
-        int i;
-
-        for (i = 0; i < argc; i++)
-            pad[i] = argv[i];
-        for (; i < b->arg_count; i++)
-            pad[i] = JS_UNDEFINED;
-        argv = pad;
-    }
+    a.argv = given;
     regvm_light_seal(ctx->rt, ctx->rt->regvm_cur);
-    return jit_enter(b->realm, b->jit_opt, fn, this_obj, argv, NULL, &a, js);
+    return jit_enter_as(b->realm, b->jit_opt, fn, this_obj, argv, NULL, &a, js, 0);
+}
+
+/* The same with fewer arguments than it has parameters. */
+static __attribute__((noinline)) JSValue jit_call_padded(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js)
+{
+    JSFunctionBytecode *b = fn->u.func.function_bytecode;
+    JSValue pad[JJ_MAX_CALL_ARGS];
+    int i;
+
+    for (i = 0; i < argc; i++)
+        pad[i] = argv[i];
+    for (; i < b->arg_count; i++)
+        pad[i] = JS_UNDEFINED;
+    return jit_call_full(ctx, fn, this_obj, pad, argv, argc, js);
+}
+
+static JSValue js_jit_call(JSContext *ctx, JSObject *fn, JSValue this_obj, JSValue *argv, int argc, int js)
+{
+    if (unlikely(argc < fn->u.func.function_bytecode->arg_count))
+        return jit_call_padded(ctx, fn, this_obj, argv, argc, js);
+    return jit_call_full(ctx, fn, this_obj, argv, argv, argc, js);
 }
 
 /* The same for the engine's general call: JS_UNINITIALIZED when it has to be made another way. */
@@ -1713,7 +1726,66 @@ static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj,
         return JS_EXCEPTION;
     if (unlikely(b->jit_opt == NULL) || js_jit_deep(ctx->rt))
         return JS_UNINITIALIZED;
-    return js_jit_call(ctx, co, this_obj, argv, argc, js);
+    if (unlikely(argc < b->arg_count))
+        return jit_call_padded(ctx, co, this_obj, argv, argc, js);
+    return jit_call_full(ctx, co, this_obj, argv, argv, argc, js);
+}
+
+/* The calls of a builtin (JSSite): what an entry notes about where it comes from is the same each time. */
+static bool js_jit_site_open(JSContext *ctx, JSSite *s)
+{
+    JSRuntime *rt = ctx->rt;
+    JSFunctionBytecode *b = s->b;
+    JSJitAct *a = (JSJitAct *)(void *)s->act;
+
+    _Static_assert(sizeof(JSJitAct) <= sizeof(s->act), "");
+    if (b->jit->ctor)
+        return false;
+    regvm_light_seal(rt, rt->regvm_cur);
+    a->prev = rt->jit_act;
+    a->prev_fp = a->prev ? (void **)a->prev->ctx->jit_fp : NULL;
+    a->ctx = b->realm;
+    a->saved = b->realm->jit_fp;
+    a->cur = rt->regvm_cur;
+    a->sf = rt->current_stack_frame;
+    a->f = NULL;
+    a->js = 0;
+    a->gen = 0;
+    a->argc = s->argc;
+    return true;
+}
+
+/* JS_UNINITIALIZED: it has to be made another way. The result is owned. */
+static JSValue js_jit_site_call(JSContext *ctx, JSSite *s, JSValueConst *argv)
+{
+    JSRuntime *rt = ctx->rt;
+    JSJitAct *a = (JSJitAct *)(void *)s->act;
+    JSFunctionBytecode *b = s->b;
+    JSContext *realm = b->realm;
+    JSJitCode *co = b->jit_opt;
+    JSValue *av = (JSValue *)argv, rv;
+
+    if (unlikely(co == NULL) || unlikely(rt->jit_act != a->prev) || unlikely(rt->regvm_cur != a->cur) || unlikely(ctx->interrupt_counter <= 1) ||
+        JS_QUIET(rt) || js_jit_deep(rt))
+        return JS_UNINITIALIZED;
+    ctx->interrupt_counter--;
+    a->argv = av;
+    if (unlikely(s->argc < b->arg_count)) {
+        int i;
+
+        av = s->pad;
+        for (i = 0; i < s->argc; i++)
+            av[i] = unsafe_unconst(argv[i]);
+    }
+    a->how = ACT_RETURN;
+    a->pc = 0;
+    realm->jit_fp = NULL;
+    realm->jit_osr = NULL;
+    rt->jit_act = a;
+    rv = rt->jit->thunk(realm, s->func, s->this_obj, av, b->arg_count, co->code);
+    rt->jit_act = a->prev;
+    realm->jit_fp = a->saved;
+    return js_dup(rv);
 }
 
 /* The interpreter's own small frame for a function that has code, for when the code cannot be entered. NULL: it needs the other kind. */
@@ -2244,29 +2316,6 @@ static int jit_framable(const JSFunctionBytecode *b)
     return 1;
 }
 
-/* Room for `need` bytes of light frames in one chunk: a frame never lies in two, and a chunk opened between them would not be closed. */
-static int jit_light_room(JSRuntime *rt, size_t need)
-{
-    if (likely(rt->regvm_frames != NULL && ((rt->regvm_frames_top + 15) & ~(size_t)15) + need <= rt->regvm_frames_size))
-        return 1;
-    if (regvm_arena_push_slow(rt, need) == NULL)
-        return 0;
-    rt->regvm_frames_top = 0;
-    return 1;
-}
-
-/* Drop a light frame entered from C, and everything above it. */
-static void jit_light_drop(JSRuntime *rt, JSRegRun *f, JSRegRun *prev)
-{
-    size_t top = (size_t)((uint8_t *)f - rt->regvm_frames);
-
-    rt->regvm_cur = prev;
-    regvm_light_free(rt, f);
-    rt->regvm_frames_top = top;
-    if (unlikely(top == 0 && rt->regvm_chunk->prev))
-        regvm_arena_pop_chunk(rt);
-}
-
 /* Every value is in a frame, or named by one of the arrays the collector knows: it may run again. */
 static void jit_unhold(JSRuntime *rt, JitState *x)
 {
@@ -2309,7 +2358,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
             goto oom;
     }
     regvm_light_seal(rt, prev);
-    if (!jit_light_room(rt, need))
+    if (!regvm_light_room(rt, need))
         goto oom;
     if (up == NULL)
         up = &J->none;
@@ -2378,7 +2427,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         if (!JS_IsException(ret))
             js_learn_instance_cap(root->b, ret);
     }
-    jit_light_drop(rt, root, prev);
+    regvm_light_drop(rt, root, prev);
     return ret;
 oom:
     jit_unhold(rt, x);

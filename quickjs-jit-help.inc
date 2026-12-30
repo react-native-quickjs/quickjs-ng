@@ -85,7 +85,7 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
         argv = pad;
     }
     regvm_light_seal(rt, prev);
-    if (unlikely(!jit_light_room(rt, b->regvm_light_need + 64)))
+    if (unlikely(!regvm_light_room(rt, b->regvm_light_need + 64)))
         return JS_ThrowStackOverflow(ctx);
     nf = regvm_light_alloc(rt, &rt->jit->none, b, 0, 0, false);
     if (unlikely(nf == NULL))
@@ -101,7 +101,7 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
     rt->regvm_cur = nf;
     REGVM_ENTER(b->regvm_code, regs, nf, b->realm);
     ret = nf->ret;
-    jit_light_drop(rt, nf, prev);
+    regvm_light_drop(rt, nf, prev);
     return ret;
 }
 
@@ -164,9 +164,7 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
             rv = js_jit_call_entry(ctx, p, this_obj, argv, argc, 1);
             if (!JS_IsUninitialized(rv))
                 return js_dup(rv);
-            rv = jit_call_light(ctx, p, this_obj, argv, argc, 0);
-            if (!JS_IsUninitialized(rv))
-                return rv;
+            goto interpret;
         } else if (b->aot_fn != NULL) {
             JSRegRun *up = regvm_light_head(ctx->rt->regvm_cur);
             int k;
@@ -176,9 +174,13 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
             if (k != 0)
                 return k < 0 ? JS_EXCEPTION : rv;
         } else {
-            rv = jit_call_light(ctx, p, this_obj, argv, argc, 0);
-            if (!JS_IsUninitialized(rv))
-                return rv;
+        interpret:
+            if (likely(b->regvm_call_ready) && !b->is_lazy && !JS_QUIET(ctx->rt)) {
+                int k = regvm_call_from_c(ctx, p, b, this_obj, argc, vc(argv), &rv);
+
+                if (likely(k != 0))
+                    return k < 0 ? JS_EXCEPTION : rv;
+            }
         }
     } else if (p->class_id == JS_CLASS_ASYNC_FUNCTION && p->u.func.function_bytecode->realm == ctx) {
         return js_async_function_call(ctx, callee, this_obj, argc, vc(argv), 0);
@@ -191,7 +193,7 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
             return jit_call_accessor(ctx, p, this_obj, argv, argc);
         if (unlikely(k == 0))
             k = js_lean_kind_interp(p);
-        if (k != JS_LEAN_NONE && k != JS_LEAN_FCALL && js_lean_call(ctx, p, k, this_obj, argc, vc(argv), &rv))
+        if (k != JS_LEAN_NONE && !JS_LEAN_CALLS(k) && js_lean_call(ctx, p, k, this_obj, argc, vc(argv), &rv))
             return rv;
         if (k == JS_LEAN_FCALL && JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT &&
             (JS_VALUE_GET_OBJ(this_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION ||
@@ -414,11 +416,77 @@ static JSValue JJ_CC jh_spread(JSContext *ctx, JSValue it, uint64_t more)
     return jit_out(ctx, sp[0]);
 }
 
+/* A bound function, also one of Function.prototype.call (`call.bind(f)`, which is f with `this` as its first argument), whose target has compiled
+   code or is a C function. JS_UNINITIALIZED: it is called the general way. */
+static __attribute__((noinline)) JSValue jit_call_bound(JSContext *ctx, JSValue callee, JSValue *w, int n)
+{
+    const JSBoundFunction *bf = JS_VALUE_GET_OBJ(callee)->u.bound_function;
+    JSValue func = bf->func_obj, self = bf->this_val, r;
+    int k = bf->argc;
+    JSFunctionBytecode *b;
+    JSObject *p;
+
+    if (k == 0 && n > 0 && js_is_function_call(ctx, func)) {
+        func = self;
+        self = *w++;
+        n--;
+    }
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || js_jit_deep(ctx->rt) || JS_QUIET(ctx->rt))
+        return JS_UNINITIALIZED;
+    p = JS_VALUE_GET_OBJ(func);
+    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        JSValue buf[JJ_MAX_CALL_ARGS];
+        int i;
+
+        b = p->u.func.function_bytecode;
+        if (b->jit_opt == NULL || b->jit_first || b->jit->ctor || k + n > JJ_MAX_CALL_ARGS || ctx->interrupt_counter <= 1)
+            return JS_UNINITIALIZED;
+        ctx->interrupt_counter--;
+        if (k != 0 || n < b->arg_count) {
+            for (i = 0; i < k; i++)
+                buf[i] = bf->argv[i];
+            for (i = 0; i < n; i++)
+                buf[k + i] = w[i];
+            for (i = k + n; i < b->arg_count; i++)
+                buf[i] = JS_UNDEFINED;
+            w = buf;
+            n += k;
+        }
+        {
+            JIT_ENTER_W(ctx, w, n, 2, callee, self);
+
+            r = jit_call_full(ctx, p, self, w, w, n, 1);
+            JIT_LEAVE(ctx);
+        }
+        return r;
+    }
+    if (p->class_id == JS_CLASS_C_FUNCTION && k == 0 && p->u.cfunc.realm == ctx) {
+        uint8_t kind = p->u.cfunc.lean_i;
+        int done;
+        JIT_ENTER_W(ctx, w, n, 2, callee, self);
+
+        if (unlikely(kind == 0))
+            kind = js_lean_kind_interp(p);
+        done = (kind != JS_LEAN_NONE && !JS_LEAN_CALLS(kind) && js_lean_call(ctx, p, kind, self, n, vc(w), &r)) ||
+               regvm_call_native(ctx, func, self, n, vc(w), &r);
+        JIT_LEAVE(ctx);
+        if (done)
+            return jit_out(ctx, r);
+    }
+    return JS_UNINITIALIZED;
+}
+
 static JSValue JJ_CC jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
 {
     JSRuntime *rt = ctx->rt;
     JSFunctionBytecode *b;
     JSValue r;
+
+    if (JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(callee)->class_id == JS_CLASS_BOUND_FUNCTION) {
+        r = jit_call_bound(ctx, callee, w, (int)n);
+        if (likely(!JS_IsUninitialized(r)))
+            return r;
+    }
     JIT_ENTER_W(ctx, w, n, 2, callee, this_obj);
 
     /* a function with code that compiled code does not enter itself, as it counts its arguments (jit_any) */
@@ -629,7 +697,7 @@ static JSValue JJ_CC jh_call_native(JSContext *ctx, JSValue callee, JSValue this
     JSValue r;
     uint8_t k;
 
-    if (unlikely(p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.realm != ctx || (k = p->u.cfunc.lean_i) == 0 || k == JS_LEAN_FCALL))
+    if (unlikely(p->class_id != JS_CLASS_C_FUNCTION || p->u.cfunc.realm != ctx || (k = p->u.cfunc.lean_i) == 0 || JS_LEAN_CALLS(k)))
         return jh_call(ctx, callee, this_obj, w, n);
     {
         JIT_ENTER_W(ctx, w, n, 2, callee, this_obj);
@@ -911,7 +979,7 @@ static inline bool jit_writes_argv(JSValue callee)
     if (co->class_id == JS_CLASS_BYTECODE_FUNCTION)
         return !JS_ARGV_SAFE(co->u.func.function_bytecode);
     /* Function.prototype.call hands the rest of them on; 0: not known yet */
-    return co->class_id != JS_CLASS_C_FUNCTION || co->u.cfunc.lean_i == 0 || co->u.cfunc.lean_i == JS_LEAN_FCALL;
+    return co->class_id != JS_CLASS_C_FUNCTION || co->u.cfunc.lean_i == 0 || JS_LEAN_CALLS(co->u.cfunc.lean_i);
 }
 
 /* What `constructor(...args) { super(...args) }` does, the constructor of a class that has none written. */
