@@ -27302,14 +27302,17 @@ static void js_aot_fact_break_now(JSAotFacts *F, JSAotFact *g)
 static inline void js_jit_same_lost(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
     struct list_head *el;
+    int any = atom == JS_ATOM_NULL;
 
     if (p == rt->re_same)
         rt->re_same = NULL;
     list_for_each(el, &rt->context_list) {
         JSContext *ctx = list_entry(el, JSContext, link);
 
-        if (unlikely(p == ctx->iter_same[0] || p == ctx->iter_same[1] ||
-                     ((p == ctx->iter_same[2] || p == ctx->iter_same[3]) && (atom == JS_ATOM_return || atom == JS_ATOM_NULL))) && p != NULL) {
+        /* The other properties have nothing to do with walking an array; the engine itself makes builtin methods when they are first asked for. */
+        if (unlikely((p == ctx->iter_same[0] && (any || atom == JS_ATOM_Symbol_iterator || __JS_AtomIsTaggedInt(atom))) ||
+                     (p == ctx->iter_same[1] && (any || atom == JS_ATOM_next || atom == JS_ATOM_return)) ||
+                     ((p == ctx->iter_same[2] || p == ctx->iter_same[3]) && (any || atom == JS_ATOM_return))) && p != NULL) {
             memset(ctx->iter_same, 0, sizeof(ctx->iter_same));
             js_jit_invalidate_kind(rt, JIT_USES_ITER);
         }

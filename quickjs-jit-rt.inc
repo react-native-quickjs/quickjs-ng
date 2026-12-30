@@ -3432,7 +3432,7 @@ static void js_jit_invalidate_kind(JSRuntime *rt, int uses)
 {
     struct list_head *el, *el1;
 
-    rt->jit->log_why = uses == JIT_USES_ALL ? "all" : uses == JIT_USES_GLOBALS ? "globals" : "prototypes";
+    rt->jit->log_why = uses == JIT_USES_ALL ? "all" : uses == JIT_USES_GLOBALS ? "globals" : uses == JIT_USES_ITER ? "array iterators" : "prototypes";
     list_for_each_safe(el, el1, &rt->jit->codes) {
         JSJitCode *co = list_entry(el, JSJitCode, link);
 
