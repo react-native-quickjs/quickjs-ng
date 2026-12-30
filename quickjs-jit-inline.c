@@ -1427,8 +1427,26 @@ static uint32_t super_call(JB *jb, uint32_t callee, uint32_t nt, uint32_t *args,
     return ctor_result(jb, obj, r);
 }
 
+/* Is `n` the function made for a `new Promise` that is built in here? */
+static int is_settler(JB *jb, uint32_t n)
+{
+    const JNode *x = jj_at(jb->g, jb_res(jb, n));
+
+    if (x->op == J_CHECK_OBJ)
+        x = jj_at(jb->g, jb_res(jb, x->in[0]));
+    return x->op == J_CALL_P && x->aux == JH_PROMISE_SETTLER;
+}
+
 uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)
 {
+    if (!ctor && jb_virt(jb, callee) == NULL && is_settler(jb, callee)) {
+        uint32_t a[2];
+
+        a[1] = argc == 0 ? jb_undef(jb) : jb_virt(jb, args[0]) != NULL ? jb_materialise(jb, args[0]) : args[0];
+        a[0] = callee;
+        jb_call(jb, J_CALL_H, JH_PROMISE_SETTLE, R_NONE, 0, 2, a);
+        return jb_undef(jb);
+    }
     /* `new C()` names C twice; anything else (super, Reflect) is not a plain construct */
     if (ctor && callee != thisv)
         return super_call(jb, callee, thisv, args, argc, dst);
