@@ -125374,10 +125374,11 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
             if (check_regexp_g_flag(ctx, searchValue) < 0)
                 return JS_EXCEPTION;
         }
-        if (JS_VALUE_GET_TAG(O) == JS_TAG_STRING && JS_VALUE_GET_TAG(replaceValue) == JS_TAG_STRING && !re_st_on &&
+        functionalReplace = JS_IsFunction(ctx, replaceValue);
+        if (JS_VALUE_GET_TAG(O) == JS_TAG_STRING && (functionalReplace || JS_VALUE_GET_TAG(replaceValue) == JS_TAG_STRING) && !re_st_on &&
             js_regexp_fast(ctx, searchValue) && !JS_QUIET(ctx->rt)) {
             /* the builtin it would find, with nothing left to convert */
-            str = js_regexp_replace_fast(ctx, JS_VALUE_GET_OBJ(searchValue), O, replaceValue, false);
+            str = js_regexp_replace_fast(ctx, JS_VALUE_GET_OBJ(searchValue), O, replaceValue, functionalReplace);
             if (!JS_IsUninitialized(str))
                 return str;
         }
@@ -129920,8 +129921,8 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         return JS_MKPTR(JS_TAG_STRING, out);
     }
     js_site_init(&site, rep, JS_UNDEFINED, ncap + 2);
-    /* the pieces that stay are most of the result as a rule */
-    string_buffer_init(ctx, b, functional ? (int)sp->len : 0);
+    /* the pieces that stay are most of the result as a rule, and what is put in is somewhat longer than what it stands for */
+    string_buffer_init(ctx, b, functional ? (int)min_int64((int64_t)sp->len + 6 * (int64_t)min_uint32((uint32_t)m.n, 1024), JS_STRING_LEN_MAX) : 0);
     if (functional && ncap + 2 > (int)countof(args_stack)) {
         args = js_malloc(ctx, sizeof(args[0]) * (ncap + 2));
         if (!args) {
