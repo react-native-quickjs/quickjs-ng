@@ -29,6 +29,7 @@
 #define GCO_UNIT    ((size_t)(gcp_small ? 0 : 256) << 10)     /* a cohort is closed when it is so large */
 #define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
+#define GCO_PASS    3               /* where all that was made old lives, one cohort in four is looked at to see whether that is still so */
 #define GCO_OLDER   4               /* and so many times that for the second time */
 #define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
 #define GCO_MAX_MIN 2000            /* one stop looks at so many objects at least */
@@ -717,6 +718,8 @@ static void gco_look(JSRuntime *rt, int age)
     }
     list_splice_tail_init(&next, &rt->gco.old);
     if (age == 0) {                     /* y_site_eval */
+        rt->gco.pass = dead > n / 64 ? 0 : min_int(rt->gco.pass * 2 + 1, GCO_PASS);
+        rt->gco.passes = rt->gco.pass;
         if (dead > n / 4)
             rt->gco.die = true;
         else if (dead < n / 16)
@@ -793,6 +796,11 @@ static void gco_in_reconcile(JSRuntime *rt)
     for (age = 0; age < GCO_AGES; ) {
         if ((behind = gco_behind(rt, age)) == 0) {
             age++;
+            continue;
+        }
+        if (age == 0 && rt->gco.passes != 0 && !rt->gco.fixed && !gcp_small) {
+            rt->gco.passes--;
+            gco_skip(rt, 0);
             continue;
         }
         if (whole ? js_cycles() >= own : gcp_over(rt)) {

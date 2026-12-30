@@ -1042,6 +1042,7 @@ struct JSRuntime {
         uint32_t zero_n, zero_cap;
         bool failed;
         bool waited;                /* gco_in_reconcile */
+        uint8_t pass, passes;       /* after a look that found nothing so many cohorts are passed over, and are left of these */
         int now;                    /* the age that is looked at */
         uint64_t st_stops[8], st_young, st_rec, st_young_t;       /* reconciles by their length: up to 1, 2, 4 ... ms; the longest; its nursery's part */
         uint32_t st_young_n, st_young_c;
