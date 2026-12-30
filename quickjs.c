@@ -1209,6 +1209,7 @@ struct JSRuntime {
     bool host_ends_jobs; /* JS_SetHostEndsJobs: only JS_EndJob lets them go */
     int job_depth; /* the jobs and evaluations that run: a call that returns to the embedder is a job of its own when there is none */
     int await_on;  /* how often the coroutine that runs may still go on at an `await` without a job of its own (js_await_now) */
+    struct JSAwaitedCall *await_call; /* the innermost of those that run in this job, or NULL */
 
     bool module_normalize_has_attr;
     union {
@@ -3145,6 +3146,8 @@ typedef struct JSAsyncFunctionData {
     JSGCObjectHeader header; /* must come first */
     JSValue resolving_funcs[2];
     bool is_active; /* true if the async function state is valid */
+    bool bare;      /* nobody was given its promise so far: resolving_funcs[0] is undefined until it is made, and resolving_funcs[1] what the function
+                       returned when none was needed */
     uint8_t gc_age; /* gco_age */
 #if QJS_EMBED
     JSValue await_promise; /* with hooks in the context: the promise that stands for the `await` it waits in, or undefined */
@@ -6972,6 +6975,58 @@ static inline void js_jobs_ahead(JSRuntime *rt)
 static JSValue js_host_job(JSContext *ctx, JSJobEntry *e);
 #endif
 
+/*
+ * A call of an async function, or of `next` of an async generator, whose promise goes to the `await` behind it and to nobody else. Whether that
+ * `await` gets a value or a promise that is fulfilled with it takes the same number of turns, so the promise is only made when the function has to
+ * wait or throws. When the caller may go on at an `await` without a job of its own the callee may too: the caller would be waiting by then, and be
+ * the next to run once the callee ends. What a program could tell is as if it did: the frames of the callers are no longer there (js_bt_cut), and
+ * the data of the embedder is what it was when the callee waited first.
+ */
+typedef struct JSAwaitedCall {
+    struct JSAwaitedCall *up;
+    JSGCObjectHeader *coro;     /* the coroutine that is called */
+    JSValue result;             /* what the call gives, of a generator */
+#if QJS_EMBED
+    JSValue data;               /* with went_on: rt->embed.continuation at the first `await` */
+#endif
+    int depth, on;
+    bool went_on;               /* the coroutine has gone on behind an `await` */
+    bool done;                  /* rt->await_on is to be `on` again behind the call */
+} JSAwaitedCall;
+
+/* The frames of the callers are on the stack longer than they would be: not more than so many. */
+#define JS_AWAITED_DEPTH 24
+
+static inline void js_awaited_begin(JSRuntime *rt, JSAwaitedCall *c, JSGCObjectHeader *coro)
+{
+    c->up = rt->await_call;
+    c->coro = coro;
+    c->result = JS_UNINITIALIZED;
+    c->depth = c->up != NULL ? c->up->depth + 1 : 1;
+    c->went_on = c->done = false;
+    rt->await_call = c;
+    if (unlikely(c->depth >= JS_AWAITED_DEPTH)) {
+        c->on = rt->await_on;
+        c->done = true;
+        rt->await_on = 0;
+    }
+}
+
+static inline void js_awaited_end(JSRuntime *rt, JSAwaitedCall *c)
+{
+    rt->await_call = c->up;
+    if (c->done)
+        rt->await_on = c->on;
+#if QJS_EMBED
+    if (c->went_on) {
+        JSValue old = rt->embed.continuation;
+
+        rt->embed.continuation = c->data;
+        JS_FreeValueRT(rt, old);
+    }
+#endif
+}
+
 /* So often a coroutine goes on in one job, before the embedder gets control again. */
 #define JS_AWAIT_BUDGET 1024
 
@@ -6995,6 +7050,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
     JSValue res;
     int i, ret;
     const int await_on = rt->await_on;
+    struct JSAwaitedCall *const await_call = rt->await_call;
     bool kept = false;
 #if QJS_EMBED
     JSValue data = rt->embed.continuation;
@@ -7003,6 +7059,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 #endif
 
     rt->await_on = js_job_resumes(rt, e) ? JS_AWAIT_BUDGET : 0;
+    rt->await_call = NULL;
     rt->job_depth++;
     if (e->kind == JS_JOB_REACTION) {
 #if QJS_EMBED
@@ -7055,6 +7112,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
     }
     rt->job_depth--;
     rt->await_on = await_on;
+    rt->await_call = await_call;
     if (!kept) {
         for (i = 0; i < e->argc; i++)
             JS_FreeValue(ctx, e->argv[i]);
@@ -21871,6 +21929,65 @@ static bool js_is_forwarding_call(JSValueConst func)
         p->u.cfunc.c_function.generic == js_function_call;
 }
 
+/* Is it the frame of a coroutine that a promise or a request leads to, and by which JSAwaitedCall is it run, if by one? */
+static bool js_bt_coroutine(JSRuntime *rt, const JSRegBtFrame *f, struct JSAwaitedCall **pc)
+{
+    JSObject *p = JS_VALUE_GET_TAG(f->func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(f->func) : NULL;
+    struct JSAwaitedCall *c;
+
+    *pc = NULL;
+    if (f->sf == NULL || p == NULL || (p->class_id != JS_CLASS_ASYNC_FUNCTION && p->class_id != JS_CLASS_ASYNC_GENERATOR_FUNCTION))
+        return false;
+    regvm_sf_materialize(rt, f->sf);
+    if (f->sf->cur_gc_obj == NULL)
+        return false;
+    for (c = rt->await_call; c != NULL && c->coro != f->sf->cur_gc_obj; c = c->up)
+        ;
+    *pc = c;
+    return true;
+}
+
+/* A coroutine that has gone on behind an `await` is the first of its job: its callers wait for it, and their frames are only there still (see
+   JSAwaitedCall). *pfirst and *pend are where those are; without any they are both `nb`. */
+static void js_bt_cut(JSRuntime *rt, const JSRegBtFrame *bt, int nb, int *pfirst, int *pend)
+{
+    struct JSAwaitedCall *c;
+    int i, j;
+
+    *pfirst = *pend = nb;
+    if (likely(rt->await_call == NULL))
+        return;
+    for (i = 0; i < nb && !(js_bt_coroutine(rt, &bt[i], &c) && c != NULL && c->went_on); i++)
+        ;
+    if (i == nb)
+        return;
+    for (j = i + 1; j < nb && !(js_bt_coroutine(rt, &bt[j], &c) && c == NULL); j++)
+        ;
+    *pfirst = i + 1;
+    *pend = min_int(j + 1, nb);
+}
+
+static int js_bt_fill(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm);
+
+static __attribute__((noinline)) int js_bt_fill_cut(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
+{
+    JSRegBtFrame all[128];
+    int n = js_bt_fill(rt, all, countof(all), wasm), first, end, i, k = 0;
+
+    js_bt_cut(rt, all, n, &first, &end);
+    for (i = 0; i < n && k < max; i++)
+        if (i < first || i >= end)
+            bt[k++] = all[i];
+    return k;
+}
+
+static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
+{
+    if (unlikely(rt->await_call != NULL))
+        return js_bt_fill_cut(rt, bt, max, wasm);
+    return js_bt_fill(rt, bt, max, wasm);
+}
+
 #if !QJS_REGVM
 /* The stack-only build has no light frames: just the JSStackFrame chain. */
 /* The logical stack for a backtrace, innermost first. The chain at
@@ -21878,7 +21995,7 @@ static bool js_is_forwarding_call(JSValueConst func)
    light chain saved below it in `rv_light`. Only the innermost frame uses its
    captured `cap_ip`; every outer frame is located by its callee's `ret_ip`,
    its call site. */
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
+static int js_bt_fill(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     int nb = 0;
     JSStackFrame *sf;
@@ -42225,7 +42342,7 @@ static const struct JWOut *js_wasm_bt_outs(JSRuntime *rt);
 static int js_wasm_bt_frames(JSRuntime *rt, const struct JWOut **po, const JSStackFrame *sf, JSRegBtFrame *bt, int nb, int max);
 static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
 #endif
-static int regvm_fill_backtrace_frames(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
+static int js_bt_fill(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
 {
     JSRegDebugIter it;
     JSRegDebugFrame fr;
@@ -46085,6 +46202,13 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_native(RE
     __attribute__((musttail)) return regvm_t_call_method_slow(REGVM_PASS);
 }
 
+static bool js_call_awaited(JSContext *ctx, JSValueConst func, JSValueConst this_obj, int argc, JSValueConst *argv, JSValue *pres);
+/* Whether the call at `ip`, of `size` bytes, gives its result to an `await` behind it: that is the last to read the register. */
+static inline bool regvm_call_awaited(const uint8_t *ip, int size)
+{
+    return ip[size] == ROP_await && regvm_ld_u16(ip + size + 1) == regvm_ld_u16(ip + 1);
+}
+
 /* the unthreaded halves: exactly what the monolith's L_ROP_call did */
 static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
 {
@@ -46092,6 +46216,12 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_slow(REGVM_ARGS)
     JSValue *oargv = FRP(ab);
     JSValue rv, func = FR(c), self = JS_UNDEFINED;
 
+    if (regvm_call_awaited(ip, 8) && js_call_awaited(ctx, func, JS_UNDEFINED, na, vc(oargv), &rv)) {
+        if (JS_IsException(rv))
+            T_FAIL();
+        AOT_PROF_CALL_RESULT(f, ip + 8, rv);
+        T_SET_NEXT_P(d, rv, 8);
+    }
     if (JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(func)->class_id == JS_CLASS_BOUND_FUNCTION &&
         JS_VALUE_GET_OBJ(func)->u.bound_function->argc == 0 && !JS_QUIET(ctx->rt)) {
         /* the function it stands for, with the arguments where they are: a wrapper of a program or a builtin without its receiver
@@ -46161,6 +46291,12 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_call_method_slow(REGV
     JSValue *oargv = FRP(ab);
     JSValue rv;
 
+    if (regvm_call_awaited(ip, 10) && js_call_awaited(ctx, FR(c), FR(r), na, vc(oargv), &rv)) {
+        if (JS_IsException(rv))
+            T_FAIL();
+        AOT_PROF_CALL_RESULT(f, ip + 10, rv);
+        T_SET_NEXT_P(d, rv, 10);
+    }
 #ifdef REGVM_DELEGATE_CALL
     if (regvm_may_delegate(FR(c))) {
         int done = regvm_delegate_call(ctx, f, ip + 10, d, NULL, FR(c), FR(r), na, vc(oargv), 0, &rv);
@@ -63994,7 +64130,40 @@ static bool js_await_now(JSContext *ctx, JSValueConst v, JSValueConst *pres)
         }
     }
     rt->await_on--;
+    if (rt->await_call != NULL && !rt->await_call->went_on) {
+        rt->await_call->went_on = true;
+#if QJS_EMBED
+        rt->await_call->data = js_dup(rt->embed.continuation);
+#endif
+    }
     *pres = v;
+    return true;
+}
+
+/* A promise that is settled with `v`. When it went to an `await` that would be there already, the reason of a rejection has somebody who asks. */
+static JSValue js_settled_promise(JSContext *ctx, JSValueConst v, bool is_reject, bool awaited)
+{
+    JSValue promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+
+    if (!JS_IsException(promise)) {
+        JS_VALUE_GET_OBJ(promise)->u.promise.is_handled = awaited;
+        js_promise_settle(ctx, promise, v, is_reject);
+    }
+    return promise;
+}
+
+/* The promise of the function, which is made when somebody has to be given it. False: no memory, an exception. */
+static bool js_async_function_promise(JSContext *ctx, JSAsyncFunctionData *s)
+{
+    JSValue promise;
+
+    if (!s->bare || !JS_IsUndefined(s->resolving_funcs[0]))
+        return true;
+    promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (JS_IsException(promise))
+        return false;
+    JS_VALUE_GET_OBJ(promise)->u.promise.is_handled = ctx->rt->await_call != NULL && ctx->rt->await_call->went_on;
+    s->resolving_funcs[0] = promise;
     return true;
 }
 
@@ -64053,7 +64222,10 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             is_success = false;
         } else {
             JSValue error = JS_GetException(ctx);
-            js_promise_settle(ctx, s->resolving_funcs[0], error, true);
+            if (js_async_function_promise(ctx, s))
+                js_promise_settle(ctx, s->resolving_funcs[0], error, true);
+            else
+                is_success = false;
             JS_FreeValue(ctx, error);
         }
         js_async_function_terminate(ctx->rt, s);
@@ -64063,8 +64235,15 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
         s->func_state.frame.cur_sp[-1] = JS_UNDEFINED;
         if (JS_IsUndefined(func_ret)) {
             /* function returned */
-            js_promise_settle(ctx, s->resolving_funcs[0], value, false);
-            JS_FreeValue(ctx, value);
+            if (s->bare && JS_IsUndefined(s->resolving_funcs[0]) && js_settles_at_once(ctx, value)) {
+                s->resolving_funcs[1] = value;
+            } else {
+                if (js_async_function_promise(ctx, s))
+                    js_promise_settle(ctx, s->resolving_funcs[0], value, false);
+                else
+                    is_success = false;
+                JS_FreeValue(ctx, value);
+            }
             /* a closure that is still used holds the frame while its variables are in there, and with it every other local */
             js_async_function_terminate(ctx->rt, s);
         } else {
@@ -64087,6 +64266,10 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
                 s->func_state.throw_flag = false;
                 JS_FreeValue(ctx, value);
                 goto again;
+            }
+            if (!js_async_function_promise(ctx, s)) {
+                JS_FreeValue(ctx, value);
+                goto fail;
             }
             if (js_settles_at_once(ctx, value)) {
                 /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
@@ -64163,7 +64346,7 @@ static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e)
 /* A call of an async function without an `await`: nothing can see it unfinished, so its body runs like that of an ordinary function and its
    promise is made when the outcome is known. */
 static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj,
-                                                                      int argc, JSValueConst *argv)
+                                                                      int argc, JSValueConst *argv, bool awaited)
 {
     JSObject *p = JS_VALUE_GET_OBJ(func_obj);
     JSFunctionBytecode *b = p->u.func.function_bytecode;
@@ -64208,6 +64391,8 @@ static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext 
         JS_FreeValue(ctx, error);
         return promise;
     }
+    if (awaited && js_settles_at_once(ctx, ret))
+        return ret;
     promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
     if (!JS_IsException(promise))
         js_promise_settle(ctx, promise, ret, false);
@@ -64216,9 +64401,8 @@ static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext 
 }
 #endif
 
-static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
-                                      JSValueConst this_obj,
-                                      int argc, JSValueConst *argv, int flags)
+/* awaited: see JSAwaitedCall. The value that the function returned can stand for its promise then. */
+static JSValue js_async_function_start(JSContext *ctx, JSValueConst func_obj, JSValueConst this_obj, int argc, JSValueConst *argv, bool awaited)
 {
     JSValue promise;
     JSAsyncFunctionData *s;
@@ -64233,7 +64417,7 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 #ifdef REGVM_DELEGATE_CALL
     /* a promise hook is told of the promise before the body runs */
     if (regvm_gen_kind(b) >= 2 && !JS_PROMISES_WATCHED(ctx->rt))
-        return js_async_function_call_plain(ctx, func_obj, this_obj, argc, argv);
+        return js_async_function_call_plain(ctx, func_obj, this_obj, argc, argv, awaited);
 #endif
     room = async_func_size(b, argc);
     if (room > 4096)
@@ -64253,10 +64437,14 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
 #endif
 
     /* the result promise is settled from the body's return or throw; resolving_funcs[0] holds it and no function object stands for either */
-    promise = js_promise_new1(ctx, JS_UNDEFINED, s->resolving_funcs, false);
-    if (JS_IsException(promise))
-        goto fail;
-    s->resolving_funcs[0] = js_dup(promise);
+    promise = JS_UNDEFINED;
+    s->bare = awaited;
+    if (!awaited) {
+        promise = js_promise_new1(ctx, JS_UNDEFINED, s->resolving_funcs, false);
+        if (JS_IsException(promise))
+            goto fail;
+        s->resolving_funcs[0] = js_dup(promise);
+    }
 
     if (async_func_init(ctx, &s->func_state, func_obj, this_obj, argc, argv, room != 0 ? s + 1 : NULL)) {
     fail:
@@ -64280,6 +64468,25 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
        already know its owning coroutine to root captured locals */
     s->func_state.frame.cur_gc_obj = &s->header;
 
+    if (awaited) {
+        JSAwaitedCall c;
+
+        js_awaited_begin(ctx->rt, &c, &s->header);
+        ok = js_async_function_resume(ctx, s);
+        js_awaited_end(ctx->rt, &c);
+        if (!ok)
+            goto fail;
+        s->bare = false;
+        if (JS_IsUndefined(s->resolving_funcs[0])) {
+            promise = s->resolving_funcs[1];
+            s->resolving_funcs[1] = JS_UNDEFINED;
+        } else {
+            promise = js_dup(s->resolving_funcs[0]);
+        }
+        js_async_function_free(ctx->rt, s);
+        return promise;
+    }
+
     /* the caller goes on when the function waits */
     await_on = ctx->rt->await_on;
     ctx->rt->await_on = 0;
@@ -64291,6 +64498,13 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
     js_async_function_free(ctx->rt, s);
 
     return promise;
+}
+
+static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
+                                      JSValueConst this_obj,
+                                      int argc, JSValueConst *argv, int flags)
+{
+    return js_async_function_start(ctx, func_obj, this_obj, argc, argv, false);
 }
 
 /* AsyncGenerator */
@@ -64420,7 +64634,18 @@ static void js_async_generator_resolve_or_reject(JSContext *ctx,
 
     next = list_entry(s->queue.next, JSAsyncGeneratorRequest, link);
     list_del(&next->link);
-    if (JS_IsUndefined(next->resolving_funcs[0])) {
+    if (unlikely(JS_IsUninitialized(next->promise))) {
+        JSRuntime *rt = ctx->rt;
+        JSAwaitedCall *c = rt->await_call;
+
+        c->result = !is_reject && js_settles_at_once(ctx, result) ? js_dup(result) : js_settled_promise(ctx, result, is_reject, c->went_on);
+        if (!c->done) {
+            /* the caller goes on before what the generator does next */
+            c->done = true;
+            c->on = rt->await_on;
+        }
+        rt->await_on = 0;
+    } else if (JS_IsUndefined(next->resolving_funcs[0])) {
         /* the request's promise is an intrinsic promise with no resolving functions: settle it directly */
         js_promise_settle(ctx, next->promise, result, is_reject);
     } else {
@@ -64577,6 +64802,19 @@ static void js_async_generator_resume_next(JSContext *ctx,
                         JS_FreeValue(ctx, value);
                         continue;
                     }
+                    if (unlikely(JS_IsUninitialized(next->promise))) {
+                        JSAwaitedCall *c = ctx->rt->await_call;
+
+                        next->promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+                        if (JS_IsException(next->promise)) {
+                            next->promise = JS_UNDEFINED;
+                            c->result = JS_EXCEPTION;
+                            JS_FreeValue(ctx, value);
+                            goto done;
+                        }
+                        JS_VALUE_GET_OBJ(next->promise)->u.promise.is_handled = c->went_on;
+                        c->result = js_dup(next->promise);
+                    }
                     ret = js_async_generator_await(ctx, s, value);
                     JS_FreeValue(ctx, value);
                     if (ret < 0) {
@@ -64691,6 +64929,95 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, resolving_funcs[1]);
     JS_FreeValue(ctx, promise);
     return JS_EXCEPTION;
+}
+
+/* `next` of an async generator, for a caller as in JSAwaitedCall */
+static JSValue js_async_generator_next_awaited(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSAsyncGeneratorData *s = JS_GetOpaque(this_val, JS_CLASS_ASYNC_GENERATOR);
+    JSAsyncGeneratorRequest *req;
+    JSAwaitedCall c;
+
+    if (s == NULL || s->state == JS_ASYNC_GENERATOR_STATE_EXECUTING || s->state == JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN || !list_empty(&s->queue))
+        return js_async_generator_next(ctx, this_val, argc, argv, GEN_MAGIC_NEXT);
+    req = s->spare;
+    s->spare = NULL;
+    if (req == NULL && (req = js_mallocz(ctx, sizeof(*req))) == NULL)
+        return JS_EXCEPTION;
+    req->completion_type = GEN_MAGIC_NEXT;
+    req->result = js_dup(argv[0]);
+    req->promise = JS_UNINITIALIZED;
+    req->resolving_funcs[0] = req->resolving_funcs[1] = JS_UNDEFINED;
+    list_add_tail(&req->link, &s->queue);
+    js_awaited_begin(ctx->rt, &c, &s->generator->header);
+    js_async_generator_resume_next(ctx, s);
+    js_awaited_end(ctx->rt, &c);
+    assert(!JS_IsUninitialized(c.result));
+    return c.result;
+}
+
+static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
+static JSValue js_async_from_sync_iterator_next_awaited(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
+
+/* Is it `next` of an async generator, or of the iterator that `for await` makes of one that is not async? */
+static inline bool js_is_async_next(const JSObject *p)
+{
+    return p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.cproto == JS_CFUNC_generic_magic && p->u.cfunc.magic == GEN_MAGIC_NEXT &&
+           (p->u.cfunc.c_function.generic_magic == js_async_generator_next || p->u.cfunc.c_function.generic_magic == js_async_from_sync_iterator_next);
+}
+
+/* The call of `func` when the `await` behind it is the only one that gets its result: *pres is that, or the value of the promise it would be. False:
+   it is a call like any other, and nothing was done. */
+static __attribute__((unused)) bool js_call_awaited(JSContext *ctx, JSValueConst func, JSValueConst this_obj, int argc, JSValueConst *argv, JSValue *pres)
+{
+    JSRuntime *rt = ctx->rt;
+    JSObject *p = JS_VALUE_GET_TAG(func) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(func) : NULL;
+
+    if (p == NULL || (p->class_id != JS_CLASS_ASYNC_FUNCTION && p->class_id != JS_CLASS_C_FUNCTION) || JS_PROMISES_WATCHED(rt) || JS_QUIET(rt))
+        return false;
+#if QJS_EMBED
+    if (rt->embed.module_starts != NULL)
+        return false;
+#endif
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(ctx->debug_exception != NULL || ctx->debug_trace != NULL))
+        return false;
+#endif
+    if (p->class_id == JS_CLASS_ASYNC_FUNCTION) {
+        if (p->u.func.function_bytecode->realm != ctx)
+            return false;
+        *pres = js_poll_interrupts(ctx) ? JS_EXCEPTION : js_async_function_start(ctx, func, this_obj, argc, argv, true);
+        return true;
+    }
+    if (p->u.cfunc.realm != ctx || !js_is_async_next(p))
+        return false;
+    {
+        const bool gen = p->u.cfunc.c_function.generic_magic == js_async_generator_next;
+        const JSValueConst none = JS_UNDEFINED;
+        JSStackFrame sf_s, *sf = &sf_s;
+
+        if (js_check_stack_overflow(rt, sizeof(JSValue))) {
+            *pres = JS_ThrowStackOverflow(ctx);
+            return true;
+        }
+        if (unlikely(js_poll_interrupts(ctx))) {
+            *pres = JS_EXCEPTION;
+            return true;
+        }
+        sf->prev_frame = rt->current_stack_frame;
+        REGVM_ENTER_FRAME(rt, sf);
+        REGVM_SET_ROOT(sf, NULL, 0);
+        rt->current_stack_frame = sf;
+        sf->is_strict_mode = false;
+        sf->is_constructor = false;
+        sf->cur_func = unsafe_unconst(func);
+        sf->arg_count = max_int(argc, 1);
+        sf->arg_buf = (JSValue *)(argc != 0 ? argv : &none);
+        *pres = gen ? js_async_generator_next_awaited(ctx, this_obj, argc, vc(sf->arg_buf)) : js_async_from_sync_iterator_next_awaited(ctx, this_obj, argc, vc(sf->arg_buf));
+        REGVM_LEAVE_FRAME(rt, sf);
+        rt->current_stack_frame = sf->prev_frame;
+        return true;
+    }
 }
 
 static JSValue js_async_generator_function_call(JSContext *ctx,
@@ -140409,6 +140736,62 @@ done:
     ctx->rt->debug_job = job;
 #endif
     return ret;
+}
+
+/* `next` for a caller as in JSAwaitedCall */
+static JSValue js_async_from_sync_iterator_next_awaited(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSAsyncFromSyncIteratorData *s = JS_GetOpaque(this_val, JS_CLASS_ASYNC_FROM_SYNC_ITERATOR);
+    JSValue value, method, r;
+    JSValueConst now;
+    int done;
+
+    if (s == NULL)
+        return js_async_from_sync_iterator_next(ctx, this_val, argc, argv, GEN_MAGIC_NEXT);
+    method = js_dup(s->next_method);
+    value = JS_IteratorNext2(ctx, s->sync_iter, method, argc >= 1 ? 1 : 0, argv, &done);
+    JS_FreeValue(ctx, method);
+    if (!JS_IsException(value) && done == 2) {
+        JSValue obj = value;
+
+        value = JS_IteratorGetCompleteValue(ctx, obj, &done);
+        JS_FreeValue(ctx, obj);
+    }
+    if (JS_IsException(value))
+        goto reject;
+    if (js_await_now(ctx, value, &now)) {
+        r = js_create_iterator_result(ctx, js_dup(now), done);
+        JS_FreeValue(ctx, value);
+        if (JS_IsException(r))
+            goto reject;
+        if (!js_settles_at_once(ctx, r)) {
+            value = r;
+            r = js_settled_promise(ctx, value, false, true);
+            JS_FreeValue(ctx, value);
+        }
+        return r;
+    }
+    r = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+    if (JS_IsException(r)) {
+        JS_FreeValue(ctx, value);
+        return r;
+    }
+    if (js_reaction_direct(ctx, value, done ? JR_UNWRAP_LAST : JR_UNWRAP_MORE, r, done ? JS_UNDEFINED : s->sync_iter)) {
+        JS_FreeValue(ctx, value);
+        JS_FreeValue(ctx, r);
+        if (!done)
+            JS_IteratorClose(ctx, s->sync_iter, true);
+        goto reject;
+    }
+    JS_FreeValue(ctx, value);
+    return r;
+reject:
+    if (unlikely(JS_IsUncatchableError(ctx->rt->current_exception)))
+        return JS_EXCEPTION;
+    value = JS_GetException(ctx);
+    r = js_settled_promise(ctx, value, true, false);
+    JS_FreeValue(ctx, value);
+    return r;
 }
 
 static JSValue js_async_from_sync_iterator_next(JSContext *ctx, JSValueConst this_val,

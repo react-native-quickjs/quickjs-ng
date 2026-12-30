@@ -310,11 +310,29 @@ static uint32_t ctor_result(JB *jb, uint32_t obj, uint32_t r)
     }
 }
 
+/* Whether the current instruction is a call that gives its result to an `await` behind it, which is the last to read the register */
+static int call_awaited(JB *jb)
+{
+    const JIns *s = jb->ins;
+    const uint8_t *code = jb->inst->fn->code;
+
+    return s != NULL && (s->op == ROP_call || s->op == ROP_call_method) && s->pc == jb->pc && s->next < jb->inst->fn->len && code[s->next] == ROP_await &&
+           memcmp(code + s->pc + 1, code + s->next + 1, 2) == 0;
+}
+
 /* helper(ctx, callee, this or new.target, window, count) */
 static uint32_t window_call(JB *jb, int helper, uint32_t callee, uint32_t second, const uint32_t *args, int argc)
 {
     uint32_t a[JJ_MAX_CALL_ARGS + 2];
     int k;
+
+    if ((helper == JH_CALL || helper == JH_CALL_NATIVE) && call_awaited(jb)) {
+        a[0] = callee;
+        a[1] = second;
+        for (k = 0; k < argc; k++)
+            a[2 + k] = args[k];
+        return jb_call(jb, helper == JH_CALL ? J_CALL_D : J_CALL_W, JH_CALL_AWAITED, R_TAG, JT_ANY, argc + 2, a);
+    }
 
     a[0] = callee;
     a[1] = second;
@@ -938,11 +956,14 @@ static uint32_t async_call(JB *jb, const JJCallee *t, uint32_t callee, uint32_t 
     jb->extra[jb->nextra++] = &body.thisv;
     u = jb_undef(jb);
     a[0] = callee;
-    a[1] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_NEW, R_TAG, JT_OBJ | JT_NULL, 1, &u));
+    k = call_awaited(jb);
+    a[1] = jb_obj(jb, jb_call(jb, J_CALL_P, k ? JH_PROMISE_BARE : JH_PROMISE_NEW, R_TAG, JT_OBJ | JT_NULL, 1, &u));
     if (jb->dead) {
         jb->nextra -= argc + 1;
         return a[1];
     }
+    if (k)
+        a[1] = jb_const(jb, JJ_NULL);
     jb->body = &body;
     r = inline_call(jb, g->in->asyncfn - 1, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)g->in->asyncobj)), u, a, 2, dst, 0, JN_NONE, NULL);
     if (!body.done)
@@ -1509,8 +1530,14 @@ uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int
         }
         a[0] = args[0];
         a[1] = jb_virt(jb, args[1]) != NULL ? jb_materialise(jb, args[1]) : args[1];
+        if (jj_at(jb->g, jb_res(jb, a[0]))->type == JT_NULL) {
+            /* nothing but an object can be a promise or have a `then` that says when */
+            if (!(jj_at(jb->g, a[1])->type & JT_OBJ))
+                return a[1];
+            return jb_call(jb, J_CALL_H, JH_ASYNC_RESULT, R_TAG, JT_ANY, 1, &a[1]);
+        }
         jb_call(jb, J_CALL_H, JH_PROMISE_DONE, R_NONE, 0, 2, a);
-        return jb_undef(jb);
+        return a[0];
     }
     if (!ctor && jb_virt(jb, callee) == NULL && is_settler(jb, callee)) {
         uint32_t a[2];

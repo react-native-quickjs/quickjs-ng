@@ -339,6 +339,41 @@ static bool js_frame_runs(JSContext *ctx, const JSRegBtFrame *f, JSValueConst fu
     return f->bc && js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode == f->bc;
 }
 
+/* The promise that the coroutine with the frame `sf` settles, or NULL */
+static JSObject *js_frame_promise(const JSStackFrame *sf, const JSFunctionBytecode *b)
+{
+    if (b->func_kind == JS_FUNC_ASYNC && sf->cur_gc_obj && JS_GC_TYPE(sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
+        return js_promise_of(((JSAsyncFunctionData *)sf->cur_gc_obj)->resolving_funcs[0]);
+    if (b->func_kind == JS_FUNC_ASYNC_GENERATOR && sf->cur_gc_obj && JS_GC_TYPE(sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
+        const JSObject *g = container_of(sf->cur_gc_obj, JSObject, header);
+
+        return g->class_id == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
+    }
+    return NULL;
+}
+
+/* A coroutine that waits, at `pc` of `b` */
+static void js_site_waits(JSContext *ctx, JSSite *s, JSValueConst func, JSValueConst self, JSFunctionBytecode *b, int pc)
+{
+    s->func = js_dup(func);
+    s->receiver = js_dup(self);
+    s->name = get_func_name_value(ctx, func);
+    if (b)
+        js_site_code(ctx, s, b, pc);
+}
+
+static JSSite *js_site_async(JSSite *s, int index, const char *method)
+{
+    s->wasm = JS_UNDEFINED;
+    s->func = JS_UNDEFINED;
+    s->receiver = JS_UNINITIALIZED;
+    s->name = JS_NULL;
+    s->async = true;
+    s->promise_index = index;
+    s->promise_method = method;
+    return s;
+}
+
 /* The frames, innermost first. With `skip` the first one is left out; with `filter` all up to that function are. NULL: no memory */
 static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueConst filter, bool skip, bool async)
 {
@@ -346,12 +381,27 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     JSRegBtFrame bt[JS_MAX_SITES + 1];
     JSErrorStackData *esd;
     const bool filtered = JS_IsFunction(ctx, filter);
+    JSRegBtFrame wait[JS_AWAITED_DEPTH + 1];        /* the callers that wait for a coroutine, innermost first (see js_bt_cut) */
+    int nwait = 0;
     int nb, i, start = 0, count = 0, pc;
     JSObject *promise = NULL;
     JSFunctionBytecode *b;
 
     limit = max_int(0, min_int(limit, JS_MAX_SITES));
-    nb = limit == 0 ? 0 : regvm_fill_backtrace_frames(rt, bt, countof(bt), true);
+    nb = limit == 0 ? 0 : js_bt_fill(rt, bt, countof(bt), true);
+    if (unlikely(rt->await_call != NULL)) {
+        int first, end;
+
+        js_bt_cut(rt, bt, nb, &first, &end);
+        for (i = first; i < end && nwait < (int)countof(wait); i++) {
+            struct JSAwaitedCall *c;
+
+            if (js_bt_coroutine(rt, &bt[i], &c))
+                wait[nwait++] = bt[i];
+        }
+        memmove(bt + first, bt + end, (nb - end) * sizeof(bt[0]));
+        nb -= end - first;
+    }
     if (filtered) {
         while (start < nb && !js_frame_runs(ctx, &bt[start], filter))
             start++;
@@ -362,7 +412,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     } else if (skip && nb > 0) {
         start = 1;
     }
-    esd = js_mallocz_rt(rt, sizeof(*esd) + (min_int(limit, nb - start) + (async ? min_int(limit, 64) : 0)) * sizeof(JSSite));
+    esd = js_mallocz_rt(rt, sizeof(*esd) + (min_int(limit, nb - start) + (async ? min_int(limit, 64 + nwait) : 0)) * sizeof(JSSite));
     if (!esd)
         return NULL;
     esd->text = JS_UNINITIALIZED;
@@ -451,13 +501,16 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
     /* a handler given to then(): what waits for the promise that then() made */
     if (async && rt->embed.reaction && !(b && (b->func_kind == JS_FUNC_ASYNC || b->func_kind == JS_FUNC_ASYNC_GENERATOR)))
         promise = js_promise_of(rt->embed.reaction->argv[JR_RESOLVE]);
-    if (b && b->func_kind == JS_FUNC_ASYNC && bt[nb - 1].sf->cur_gc_obj &&
-        JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
-        promise = js_promise_of(((JSAsyncFunctionData *)bt[nb - 1].sf->cur_gc_obj)->resolving_funcs[0]);
-    if (b && b->func_kind == JS_FUNC_ASYNC_GENERATOR && bt[nb - 1].sf->cur_gc_obj && JS_GC_TYPE(bt[nb - 1].sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
-        const JSObject *g = container_of(bt[nb - 1].sf->cur_gc_obj, JSObject, header);
-
-        promise = g->class_id == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
+    if (b && (b->func_kind == JS_FUNC_ASYNC || b->func_kind == JS_FUNC_ASYNC_GENERATOR))
+        promise = js_frame_promise(bt[nb - 1].sf, b);
+    for (i = 0; async && i < nwait; i++) {
+        b = js_frame_code(&wait[i], &pc);
+        /* it stands at the call, and waits at the `await` behind that */
+        if (b && pc >= 0)
+            pc += regvm_rop_wsize(rt->regvm_rop_info, b->regvm_code[pc]);
+        if (count < limit)
+            js_site_waits(ctx, js_site_async(&esd->sites[count++], -1, NULL), wait[i].func, wait[i].receiver, b, pc);
+        promise = b ? js_frame_promise(wait[i].sf, b) : NULL;
     }
     for (i = 0; promise != NULL && count < limit && i < 64; i++) {
         JSWaiter w;
@@ -466,24 +519,13 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         promise = js_awaiting(promise, &w);
         if (!w.state && w.index < 0)
             continue;
-        s = &esd->sites[count++];
-        s->wasm = JS_UNDEFINED;
-        s->func = JS_UNDEFINED;
-        s->receiver = JS_UNINITIALIZED;
-        s->name = JS_NULL;
-        s->async = true;
-        s->promise_index = w.index;
-        s->promise_method = w.method;
+        s = js_site_async(&esd->sites[count++], w.index, w.method);
         if (w.state) {
             const JSStackFrame *sf = &w.state->frame;
 
             b = js_code_of(sf->cur_func);
             pc = b && sf->cur_pc && sf->cur_pc >= b->regvm_code && sf->cur_pc < b->regvm_code + b->regvm_len ? (int)(sf->cur_pc - b->regvm_code) : -1;
-            s->func = js_dup(sf->cur_func);
-            s->receiver = js_dup(w.state->this_val);
-            s->name = get_func_name_value(ctx, sf->cur_func);
-            if (b)
-                js_site_code(ctx, s, b, pc);
+            js_site_waits(ctx, s, sf->cur_func, w.state->this_val, b, pc);
         }
     }
     esd->count = count;

@@ -508,6 +508,40 @@ static JSValue JJ_CC jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, J
     return jit_out(ctx, r);
 }
 
+/* The same where an `await` gets the result (see JSAwaitedCall). */
+static JSValue JJ_CC jh_call_awaited(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *w, uint64_t n)
+{
+    if (JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(callee)->class_id != JS_CLASS_BYTECODE_FUNCTION) {
+        JSValue r;
+        bool done;
+        JIT_ENTER_W(ctx, w, n, 2, callee, this_obj);
+
+        done = js_call_awaited(ctx, callee, this_obj, (int)n, vc(w), &r);
+        JIT_LEAVE(ctx);
+        if (done)
+            return jit_out(ctx, r);
+    }
+    return jh_call(ctx, callee, this_obj, w, n);
+}
+
+/* Something that is no object when somebody is told of every promise: then each has to be made. */
+static JSValue JJ_CC jh_promise_bare(JSContext *ctx, JSValue unused)
+{
+    (void)unused;
+    return JS_PROMISES_WATCHED(ctx->rt) ? JS_NULL : ctx->promise_ctor;
+}
+
+/* The body of an async function that an `await` called returned the object `v`: that, or the promise when it says more. */
+static JSValue JJ_CC jh_async_result(JSContext *ctx, JSValue v)
+{
+    JSValue r;
+    JIT_ENTER_W(ctx, &v, 1, 1, v);
+
+    r = js_settles_at_once(ctx, v) ? js_dup(v) : js_settled_promise(ctx, v, false, false);
+    JIT_LEAVE(ctx);
+    return jit_out(ctx, r);
+}
+
 /* The promise of `new Promise`, and the function that resolves the promise `p`. Null: the builtin has to do it, because somebody is told of every
    promise or there is no memory. */
 static JSValue JJ_CC jh_promise_new(JSContext *ctx, JSValue unused)

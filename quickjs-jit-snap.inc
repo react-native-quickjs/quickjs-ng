@@ -430,7 +430,8 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
 /* The iterating methods of arrays, for being built into their caller together with the function they are given. The index loop, the holes
    and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. After those `new Promise`: `p` is
    the promise, `r` the function that resolves it, both made beforehand, and `x` is js_jit_promise_fail. And the call of an async function `f` that
-   never waits: `f()` stands for its body alone with what the call was given, `p` is the promise, and `y` is js_jit_promise_done. The last one is `new Promise` again, for
+   never waits: `f()` stands for its body alone with what the call was given, `p` is the promise, or null where an `await` gets the result (see
+   JSAwaitedCall), and `y` is js_jit_promise_done. The last one is `new Promise` again, for
    a function that can tell whether it is given one to reject with, `j`. */
 static const char js_jit_self_src[] =
     "(function(x,y){return[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
@@ -451,7 +452,7 @@ static const char js_jit_self_src[] =
     "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
     "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1},"
     "function(f,p,r){try{f(r)}catch(e){x(p,r,e)}return p},"
-    "function(f,p){var v;try{v=f()}catch(e){x(p,null,e);return p}y(p,v);return p},"
+    "function(f,p){var v;try{v=f()}catch(e){return x(p,null,e)}return y(p,v)},"
     "function(f,p,r,j){try{f(r,j)}catch(e){x(p,r,e)}return p}]})";
 enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
        SELF_PROMISE, SELF_ASYNC, SELF_PROMISE2, SELF_COUNT };
@@ -478,8 +479,10 @@ static JSValue js_jit_promise_fail(JSContext *ctx, JSValueConst this_val, int ar
     JSValue f, r;
 
     if (JS_IsNull(argv[1])) {
+        if (JS_IsNull(argv[0]))
+            return js_settled_promise(ctx, argv[2], true, false);
         js_promise_settle(ctx, argv[0], argv[2], true);
-        return JS_UNDEFINED;
+        return js_dup(argv[0]);
     }
     f = js_settle_function(ctx, argv[0], JS_VALUE_GET_OBJ(argv[1]));
     if (JS_IsException(f))
@@ -499,8 +502,10 @@ static JSValue js_jit_promise_fail(JSContext *ctx, JSValueConst this_val, int ar
 
 static JSValue js_jit_promise_done(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
+    if (JS_IsNull(argv[0]))
+        return js_settles_at_once(ctx, argv[1]) ? js_dup(argv[1]) : js_settled_promise(ctx, argv[1], false, false);
     js_promise_settle(ctx, argv[0], argv[1], false);
-    return JS_UNDEFINED;
+    return js_dup(argv[0]);
 }
 
 static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
@@ -1854,6 +1859,8 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
         return c->fn >= 0;
     }
     c->nat = native_of(ctx, t->fobj);
+    if (js_is_async_next(t->fobj))
+        c->nat = NK_NONE;                   /* the call is told when an `await` gets its result (JH_CALL_AWAITED) */
     c->natnew = native_new_of(ctx, t->fobj);
 #if QJS_EMBED
     if (!ctor && t->fobj->class_id == JS_CLASS_HOST_FUNCTION)
