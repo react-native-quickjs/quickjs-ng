@@ -46,6 +46,7 @@
 #define JIT_POLLS           5
 #define JIT_SITE_EXITS      10      /* exits at one place, and in all, after which code is thrown away */
 #define JIT_CODE_EXITS      50
+#define JIT_LOOP_EXITS      10      /* what an exit counts more when a loop goes on without that code */
 #ifndef JIT_EXIT_BYTES
 #define JIT_EXIT_BYTES 100
 #endif
@@ -53,6 +54,7 @@
 #define JIT_BASE_WORK       150000  /* bytes of register code begun by calls, after which a function in baseline code is hot whether or not a poll met it */
 #define JIT_EARLY_POLLS     24      /* polls after which code made too early is made again, */
 #define JIT_MAX_EARLY       3       /* and how often */
+#define JIT_OLD_POLLS       200     /* so long a frame may stay in it when there is better code */
 #define JIT_LITS            64      /* regexp literals whose object is shared */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
@@ -96,7 +98,7 @@ typedef struct JSJitCode {
     uint32_t log_no;                /* its number in the log */
     uint32_t died;                  /* JSJit.ncollect when it was killed */
     uint32_t born;                  /* JSJit.ntaught when its compile started */
-    uint8_t early;                  /* made while a function it could have built in was still being watched for the first time */
+    uint8_t early;                  /* JIT_EARLY: made while a function it could have built in was still being watched for the first time; what became of it: */
     uint8_t polls;                  /* that came while it ran, if so */
     uint8_t mapped;                 /* the code, its table and most of what follows are in a mapped file */
     uint64_t *table;                /* its link table, if it has one */
@@ -148,6 +150,8 @@ enum { ACC_GET, ACC_PUT, ACC_DEFINE, ACC_BRAND, ACC_MARK, ACC_STORE, ACC_INSTOF,
 #define JIT_KEY_AT(pc) ((uint32_t)(pc) | 0xc0000000u)       /* the same: `o[key]` with the key of the JSJitAcc at `pc`, for what `o` inherits or has no value for */
 
 enum { JIT_COLD, JIT_PROF, JIT_READY, JIT_REFUSED };
+/* JSJitCode.early. AGAIN: it runs until the code that is being made for the same place is there. OLD: that is there, and who is still in this one may finish. */
+enum { JIT_EARLY = 1, JIT_AGAIN, JIT_OLD };
 #define JIT_IS_PROF(state) (!QJS_JIT_AHEAD && (state) == JIT_PROF)    /* nothing is watched when nothing will be compiled */
 enum { JIT_LATE = 8, JIT_TEACH = 300, JIT_TEACHERS = 6, JIT_ONLY_EXITS = 2000 };
 
@@ -276,6 +280,7 @@ typedef struct JSJit {
     uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
     struct list_head fns, codes, dead;
     uint32_t ndead;
+    uint32_t nold;                  /* codes that are JIT_OLD */
     JSJitVals *vals;
     JSRegRun none;                  /* stands for the caller of a light frame that has no light caller */
     JSStackFrame none_sf;
@@ -290,8 +295,6 @@ typedef struct JSJit {
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;
-    JSVarRef **cells;               /* homes of captured variables that compiled code made and may still name: a count is held for each */
-    uint32_t ncells, ccells, nseen;
     JSValue mapit_spare[2];         /* the iterator of a for-of over a Map and over a Set that has ended, or undefined: it holds nothing */
     uint16_t objsite[512];          /* nursery records of the places that make an empty object, by a hash of the place */
     JSValue step_out[JJ_STEP_REGS]; /* results of a helper that has more than one; read at once */
@@ -336,6 +339,8 @@ typedef struct JSJit {
     const JSRegRun *watch_f;        /* the frame regvm_t_watch saw last, and where */
     const uint8_t *watch_ip;
     int watch_left;
+    JSJitCode *left;                /* the code for a whole function that was left last, and at which exit; NULL once that was looked at */
+    JSJitExit *left_at;
     uint32_t nrx;
     int rx_busy;
     uint8_t rx_arena_ok;
@@ -557,84 +562,32 @@ static void jit_drop_held(JSRuntime *rt)
 /* The engine is about to free what nobody names. The cells compiled frames still name go to the front of the list. */
 static void js_jit_cells_look(JSRuntime *rt)
 {
-    JSJit *J = rt->jit;
     uint32_t i, n = 0;
 
-    if (J == NULL)
+    if (rt->jit == NULL)
         return;
-    J->ncollect++;
-    J->nseen = 0;
-    if (J->ncells == 0)
+    rt->jit->ncollect++;
+    if (rt->cells.n == 0)
         return;
     js_jit_roots(rt, jit_cell_seen, NULL);
-    for (i = 0; i < J->ncells; i++) {
-        JSVarRef *c = J->cells[i];
+    for (i = 0; i < rt->cells.n; i++) {
+        JSVarRef *c = rt->cells.v[i];
 
         if (c->is_lexical) {
             c->is_lexical = 0;
-            J->cells[i] = J->cells[n];
-            J->cells[n++] = c;
+            rt->cells.v[i] = rt->cells.v[n];
+            rt->cells.v[n++] = c;
         }
     }
-    J->nseen = n;
+    rt->cells.seen = n;
 }
 
-/* A young collection is about to start. A cell only the list has, and nursery function objects, which count nothing, does not keep the
-   nursery object it holds: the collection counts that again when it finds one of those functions alive. */
-static void js_jit_cells_hold(JSRuntime *rt)
-{
-    JSJit *J = rt->jit;
-    uint32_t i;
-
-    if (J == NULL)
-        return;
-    for (i = J->nseen; i < J->ncells; i++) {
-        JSVarRef *c = J->cells[i];
-
-        if (JS_REF_COUNT(c) == 1 && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value))) {
-            JS_REF_COUNT(JS_VALUE_GET_OBJ(c->value))--;
-            c->is_lexical = Y_CELL_HELD;
-        }
-    }
-}
-
-/* Give up the cells no compiled frame names any more. Their closures, which all count them now, keep those they have. */
-static void js_jit_cells_sweep(JSRuntime *rt)
-{
-    JSJit *J = rt->jit;
-    uint32_t i, m;
-
-    if (J == NULL)
-        return;
-    m = J->ncells;
-    J->ncells = J->nseen;
-    for (i = J->nseen; i < m; i++) {
-        JSVarRef *c = J->cells[i];
-
-        if (c->is_lexical == Y_CELL_HELD) {
-            c->is_lexical = 0;
-            c->value = JS_UNDEFINED;        /* it died with the nursery */
-        }
-        free_var_ref(rt, c);
-    }
-}
-
-/* Nothing counts the cell but compiled frames may name it: it goes on the list of cells, which has a reference to each. */
-static void js_jit_cell_listed(JSRuntime *rt, JSVarRef *c)
-{
-    JSJit *J = rt->jit;
-
-    JS_REF_COUNT(c) = 1;
-    if (jit_room(rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1))
-        J->cells[J->ncells++] = c;          /* without room it stays until the runtime goes */
-}
-
-/* ... besides those that count it. */
+/* A cell for the list, besides those that count it. */
 static void js_jit_cell_kept(JSRuntime *rt, JSVarRef *c)
 {
     int n = JS_REF_COUNT(c);
 
-    js_jit_cell_listed(rt, c);
+    js_cell_listed(rt, c);
     JS_REF_COUNT(c) = n + 1;
 }
 
@@ -651,7 +604,6 @@ static inline unsigned long long jit_cell_gcbyte(void)
 /* A new cell, held for the compiled code that asked for it. NULL: an exception. `v` is borrowed. */
 static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
 {
-    JSJit *J = ctx->rt->jit;
     YNursery *yn = ctx->rt->nursery;
     YCls *yk;
     JSVarRef *c;
@@ -674,7 +626,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
             return c;
         }
     }
-    if (!jit_room(ctx->rt, &J->cells, sizeof(J->cells[0]), &J->ccells, J->ncells + 1)) {
+    if (!js_cells_room(ctx->rt)) {
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
@@ -683,7 +635,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
         return NULL;
     c->is_lexical = c->is_live = 0;         /* the first is the sweep's mark */
     c->value = js_dup(v);
-    J->cells[J->ncells++] = c;
+    ctx->rt->cells.v[ctx->rt->cells.n++] = c;
     return c;
 }
 
@@ -709,107 +661,6 @@ static int jit_own_index(const JSFunctionBytecode *c, int i)
     return -1;
 }
 
-/*
- * The size class of the nursery whose cells hold a function object with `room` words of properties and captured variables. Above 12 words these
- * are the cells of plain objects with 16, 24 and 31 fields, which begin inside what a function object is without its properties, and then those
- * of arrays with 32 elements and one property.
- */
-#define JIT_FN_ROOM_MAX 33
-#define JIT_FN_ROOM_LESS ((uint32_t)((sizeof(JSObject) - offsetof(JSObject, u) + 7) / 8))
-#define JIT_FN_CLS_LONG (Y_CLS_LONG + 3)
-static_assert(JS_CLOSURE_INLINE_REFS + 3 <= JIT_FN_ROOM_MAX, "a function with its variables in one block fits");
-static inline __attribute__((always_inline)) uint32_t jit_room_class(uint32_t room)
-{
-    return room <= 4 ? 13 : room <= 8 ? 14 : room <= 12 ? 15 : room <= 16 - JIT_FN_ROOM_LESS ? 21 : room <= 24 - JIT_FN_ROOM_LESS ? 22 :
-           room <= 31 - JIT_FN_ROOM_LESS ? 23 : JIT_FN_CLS_LONG;
-}
-
-/* The nursery's size class for function objects of `c`; 0: they are ordinary ones. */
-static inline uint32_t jit_young_class(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
-{
-    uint32_t room = sh->prop_size + c->closure_var_count;
-    JSAtomStruct *name = ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : __JS_AtomIsTaggedInt(c->func_name) ? JS_ATOM_NULL :
-                                             c->func_name];
-
-    if (c->jit_clos < 2 || c->need_home_object || c->closure_var_count > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
-        name == NULL || name->atom_type != JS_ATOM_TYPE_STRING || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)
-        return 0;
-    return jit_room_class(room);
-}
-
-/* Write the function object of `c` into a cell of the nursery, whose first word is `head`. */
-static inline __attribute__((always_inline)) JSObject *jit_fill_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh, uint8_t *cell, uint64_t head, uint32_t si)
-{
-    JSObject *p = (JSObject *)(cell + 8);
-
-    *(uint64_t *)cell = head;
-    *(uint32_t *)p = si;
-    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
-    p->extensible = true;
-    p->is_constructor = c->has_prototype;
-    p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
-    p->values_inline = c->closure_var_count != 0;
-    p->arr_kind = 0x80;
-    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
-    p->shape = sh;
-    p->prop = (JSProperty *)(p + 1);
-    p->prop[0].u.value = js_int32(c->defined_arg_count);
-    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
-    if (c->has_prototype)
-        p->prop[2].u.init = (uintptr_t)ctx;     /* JS_AUTOINIT_ID_PROTOTYPE */
-    p->u.func.function_bytecode = c;
-    p->u.func.home_object = NULL;
-    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
-    return p;
-}
-
-/* A function object in the nursery, whose variables the caller fills in. It counts nothing it names: its bytecode belongs to the maker's, its cells to
-   the maker or to the list of cells, and what those let go is freed by a collection at the earliest, which begins with the nursery. The first
-   two of a function are ordinary objects, since compiled code may know the only one there is. NULL: make an ordinary one. */
-static inline JSObject *jit_young_function(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
-{
-    static uint8_t bsis[3];
-    uint32_t cls = jit_young_class(ctx, c, sh), si;
-    YNursery *yn = ctx->rt->nursery;
-    YCls *yk;
-    YSite *ys;
-    uint8_t *cell;
-
-    if (cls == 0)
-        return NULL;
-    yk = &yn->cls[cls];
-    si = c->y_site;
-    if (unlikely(si == 0) && yn->site_n < countof(yn->site))
-        si = c->y_site = (uint16_t)yn->site_n++;
-    ys = &yn->site[si];
-    if (unlikely(ys->pre) && (++ys->tick & 63))
-        return NULL;
-    if (unlikely((uintptr_t)yk->bump + yk->stride > (uintptr_t)yk->end)) {
-        uint32_t bsi;
-
-        if (cls <= 15) {
-            if (!bsis[cls - 13])
-                bsis[cls - 13] = (uint8_t)(arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + (4 + 4 * (cls - 13)) * 8) + 1);
-            bsi = bsis[cls - 13] - 1u;
-        } else if (cls == JIT_FN_CLS_LONG) {
-            assert(y_long_room[JIT_FN_CLS_LONG - Y_CLS_LONG] == 32);
-            bsi = (uint32_t)arena_get_size_index(sizeof(JSMallocBlockHeader) + sizeof(JSObject) + JIT_FN_ROOM_MAX * 8);
-        } else {
-            bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cls == 21 ? 16 : cls == 22 ? 24 : 31]);
-        }
-        if (bsi >= JS_ARENA_BLOCK_SIZE_COUNT)
-            return NULL;
-        if (!qjs_y_refill(ctx, cls, bsi, JS_PLAIN_GCBYTE()))
-            return NULL;
-    }
-    ys->made++;
-    cell = yk->bump;
-    yk->bump = cell + yk->stride;
-    assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
-    return jit_fill_function(ctx, c, sh, cell, yk->hdrw, si);
-}
-
 /* The frequent case of jit_make_closure: a function that was made in the nursery before, whose class still has room. `cells` are the `n` variables of
    the maker it captures, one each. Nothing here can fail or start a collection. The object is a register's, which owns nothing. NULL: not such a case. */
 static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSContext *ctx, const JSObject *m, JSFunctionBytecode *c, const JSValue *cells, uint32_t n)
@@ -823,14 +674,14 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
     YCls *yk;
     uint8_t *cell;
 
-    /* it has a number once jit_young_class said yes, for reasons that stay, apart from these */
+    /* it has a number once js_young_fn_class said yes, for reasons that stay, apart from these */
     if (unlikely(si == 0 || yn == NULL || yn->site[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) ||
                  sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
         return NULL;
     room = (uint32_t)sh->prop_size + nref;
-    if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JIT_FN_ROOM_MAX))
+    if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JS_FN_ROOM_MAX))
         return NULL;
-    yk = &yn->cls[jit_room_class(room)];
+    yk = &yn->cls[js_fn_room_class(room)];
     cell = yk->bump;
     if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
         return NULL;
@@ -847,7 +698,7 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
         return NULL;
     yn->site[si].made++;
     yk->bump = cell + yk->stride;
-    return jit_fill_function(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
+    return js_young_fn_fill(realm, c, sh, cell, yk->hdrw - ((uint64_t)1 << 32), si);
 }
 
 /* Make the function `c` of `maker`, whose variables that `c` captures are in `cells`. Owned, or an exception. */
@@ -875,7 +726,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
         JSValue r;
         int j;
 
-        p = jit_young_function(realm, c, sh);
+        p = js_young_fn(realm, c, sh);
         if (p != NULL) {
             to = p->u.func.var_refs;
             for (i = 0; i < (int)nref; i++) {
@@ -1601,6 +1452,7 @@ static inline __attribute__((always_inline)) int jit_co_run(JSContext *ctx, JSAs
     regs = sf->var_buf + b->var_count;
     hs = regs + n;
     s->throw_flag = false;
+    gcp_runs(rt, sf->cur_gc_obj);
     sf->cur_sp = NULL;
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
@@ -1706,6 +1558,7 @@ static inline __attribute__((always_inline)) int jit_co_again(JSContext *ctx, JS
         return 0;
     ctx->interrupt_counter--;
     regs = f->fr;
+    gcp_runs(rt, sf->cur_gc_obj);
     sf->cur_sp = NULL;
     sf->cur_pc = NULL;
     sf->prev_frame = rt->current_stack_frame;
@@ -2224,10 +2077,12 @@ static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarR
         js_jit_cell_kept(rt, c);
     }
     /* It stays on the list of cells, which holds it for the nursery's function objects: whether one has it is not known until a collection. */
+    gcp_leave(rt, c);
     *home = c->value;
     remove_gc_object(&c->header);
     c->is_detached = false;
     c->is_coro = false;
+    c->gc_age = 0;
     c->pvalue = home;
     c->var_ref_idx = (uint16_t)k;
     c->stack_frame = f->sf;
@@ -3227,6 +3082,13 @@ static uint8_t *REGVM_CC regvm_t_watch(REGVM_ARGS)
     if (unlikely(ip < last) && pc != 0 && pc < (uint32_t)b->regvm_len && b->jit != NULL && b->jit->state == JIT_READY) {
         JSJitCode *co = jit_frame_code(f, pc);
 
+        if (J->left != NULL && J->left->b == b) {
+            /* The code for the whole function left this loop, and the rest of its turns run here or in code that keeps the frame: such an exit costs far more
+               than one at the end of a call. */
+            J->left_at->count += JIT_LOOP_EXITS;
+            J->left->nexit += JIT_LOOP_EXITS;
+            J->left = NULL;
+        }
         if (co != NULL) {
             ip = js_jit_run_frame(ctx, f, co);
             if (ip == NULL) {
@@ -3281,7 +3143,7 @@ static int js_jit_on_poll(JSContext *ctx)
     }
 #endif
     ctx->interrupt_counter = tick - tick / 8 + (int)((J->rnd >> 16) % (tick / 4));
-    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead)
+    if (QJS_JIT_AHEAD ? J->ndead : J->ndone || J->ndead || J->nold)
         js_jit_job_poll(J);
 #ifdef QJS_GC_STRESS
     return 0;
@@ -3383,6 +3245,8 @@ static void jit_code_free(JSRuntime *rt, JSJitCode *co)
         if (jf->gen[i] == co)
             jf->gen[i] = NULL;
     jit_undepend(rt, co);
+    if (rt->jit->left == co)
+        rt->jit->left = NULL;
     if (co->dead && co->code != NULL)
         rt->jit->ndead--;
     list_del(&co->link);
@@ -3681,7 +3545,7 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
     if (rt->jit->log != NULL)
         fprintf(rt->jit->log, "exit %u %u %u %u %u\n", co->log_no, (uint32_t)(e - co->exits), e->reason, e->blame >> 16, pc);
 #endif
-    if (e->reason >= JX_NREASONS || e->reason == JX_POLL || e->reason == JX_LEAVE || e->reason == JX_INVALID || co->dead)
+    if (e->reason >= JX_NREASONS || e->reason == JX_POLL || e->reason == JX_LEAVE || e->reason == JX_INVALID || co->dead || co->early == JIT_OLD)
         return;
     if (rt->jit->image != NULL && !co->late && b != NULL)
         im_lesson(rt->jit->image, b, pc, e->reason);
@@ -3808,6 +3672,8 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
     }
     e->count = (uint16_t)(e->count + w);
     co->nexit += w;
+    rt->jit->left = co->framed ? NULL : co;
+    rt->jit->left_at = e;
     /* an exit costs about what compiling a few bytes does: the larger the code, the more of them a new one has to save */
     w = co->ninstr / JIT_EXIT_BYTES;
     if (im_only(rt->jit) && !co->late)
@@ -3832,6 +3698,20 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
             /* the second time its shapes were not all: a place many of them reach, where asking the engine is cheaper than learning each */
             qf->fb[at] |= JF_SHAPE;
         qf->fb2[at] |= bit[q->reason];
+    }
+    if (e->reason == JX_COLD && co->pc == 0 && own->state == JIT_READY && !QJS_JIT_AHEAD && !im_only(rt->jit) && !co->late &&
+        (co->early == JIT_AGAIN || (own->ncold + 1) % JIT_COLDS != 0)) {
+        /* What it came to is known by now, and so is what followed (teach_left). The next poll has it made again, and until that is done this code is better than none. */
+        if (co->early != JIT_AGAIN) {
+            own->ncold++;
+            own->nearly = min_int(own->nearly, JIT_MAX_EARLY - 1);
+            co->early = JIT_EARLY;
+            co->polls = JIT_EARLY_POLLS;
+        }
+        co->nexit = 0;
+        for (uint32_t k = 0; k < co->nexits; k++)
+            co->exits[k].count = 0;
+        return;
     }
     jit_kill(rt, co);
     if (!co->late)                          /* else it is put in place again, with what exists by now */

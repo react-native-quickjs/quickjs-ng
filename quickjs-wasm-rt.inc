@@ -1037,6 +1037,10 @@ static void jw_sweep(JSRuntime *rt)
 }
 
 #if QJS_WASM_GC
+/* Whether a struct or an array was ever made. Until then all that code of wasm names is counted: by the list of kept values, or by a table or a global of
+   the instance that runs. */
+static bool js_wasm_has_objs(const JSRuntime *rt) { return rt->wasm != NULL && rt->wasm->has_objs; }
+
 /* Before the engine frees garbage with cycles: a word on the stack may be the only thing outside of it that names an object, as reading it from
    another one counted nothing. */
 static void js_wasm_gc_pin(JSRuntime *rt)
@@ -1047,6 +1051,7 @@ static void js_wasm_gc_pin(JSRuntime *rt)
 
     if (st == NULL || st->depth == 0 || !st->has_objs || !jw_seen(rt, &w))
         return;
+    gco_whole(rt);
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
 

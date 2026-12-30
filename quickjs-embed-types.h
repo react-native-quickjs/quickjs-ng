@@ -102,7 +102,7 @@ typedef struct JSEmbedRT {
     struct JSAtomicsWaiter *waiter; /* the runtime sleeps in Atomics.wait; under js_atomics_mutex */
 
     QJSGCHooks gc;
-    bool has_gc_hooks, in_gc_hook, in_limit_hook;
+    bool has_gc_hooks, in_gc_hook, in_limit_hook, has_cells;
     int64_t external;
     uint32_t hash_seed;
     /* blocks of small stores that wait for the next buffer, by size: js_store_drop */

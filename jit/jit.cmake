@@ -32,6 +32,10 @@ if(QJS_JIT)
     if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR "QJS_JIT needs Clang")
     endif()
+    if(QJS_ENABLE_UBSAN)
+        # this check reads a mark in front of what is called, and code made at run time has none
+        target_compile_options(qjs PRIVATE -fno-sanitize=function)
+    endif()
 
     # what running compiled code takes
     target_sources(qjs PRIVATE

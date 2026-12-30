@@ -1659,7 +1659,7 @@ static void rx_word_tree(RX *x, RxWords *ws)
 
     rx_word_node(x, ws, 0);
     for (i = 0; i < ws->w.n && !x->failed; i++) {
-        const uint16_t *c = ws->c.v + ws->w.v[i].at;
+        const uint16_t *c = ws->c.v != NULL ? ws->c.v + ws->w.v[i].at : NULL;     /* NULL: all words are empty */
         int at = 0, len = (int)ws->w.v[i].len;
 
         for (k = 0; k < (uint32_t)len && (x->w == 16 || c[k] < 256); k++)

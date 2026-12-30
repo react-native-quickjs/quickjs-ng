@@ -679,6 +679,7 @@ int JS_WeakCellInit(JSContext *ctx, QJSWeakCell *cell, JSValueConst obj)
     wr->kind = JS_WEAK_REF_KIND_CELL;
     wr->u.cell = cell;
     insert_weakref_record(ctx->rt, obj, wr);
+    ctx->rt->embed.has_cells = true;
     cell->value = unsafe_unconst(obj);
     cell->engine[0] = wr;
     return 0;
@@ -786,7 +787,8 @@ void JS_ReleaseSpareMemory(JSRuntime *rt)
 {
     if (rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
         js_drc_reconcile(rt);
-    js_arena_trim(rt);
+    js_arena_rest(rt);
+    y_pool_rest(rt);
 #if defined(__GLIBC__)
     malloc_trim(0);
 #endif

@@ -1014,7 +1014,7 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cnt = x->in[1], room = cnt == 2 ? JJ_ARRAY_EMPTY : cnt - 2, cls = 4 + room, k;
-    int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
+    int64_t ep = (int64_t)((uintptr_t)lay->y_epoch - (uintptr_t)lay->y_cls - cls * lay->y_cls_size);     /* of no use without a nursery */
     int32_t body = 8 + lay->off_arr_body;
     int t[2];
 
@@ -1058,7 +1058,7 @@ static int emit_new_cell(L *l, uint32_t n, uint32_t slow)
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
     uint32_t *in = jj_inputs(l->g, x), cls = JJ_CLS_CELL;
-    int64_t ep = (const char *)lay->y_epoch - ((const char *)lay->y_cls + cls * lay->y_cls_size);
+    int64_t ep = (int64_t)((uintptr_t)lay->y_epoch - (uintptr_t)lay->y_cls - cls * lay->y_cls_size);     /* of no use without a nursery */
     int t[2];
 
     if (lay->y_cls == NULL || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 0, x->in[1], t))
@@ -1080,7 +1080,7 @@ static int emit_new_cell(L *l, uint32_t n, uint32_t slow)
     return 1;
 }
 
-/* A function object: what jit_young_function makes. */
+/* A function object: what js_young_fn makes. */
 static int emit_new_func(L *l, uint32_t n, uint32_t slow)
 {
     JNode *x = jj_at(l->g, n);
@@ -1435,18 +1435,26 @@ static void native_result(L *l, uint32_t end)
 {
     JAsm *A = &l->A;
     int32_t rc = l->lay->off_rc;
+    uint32_t last = ja_label(A);
 
     if_free(l, JR_RET, end);
     untag(l, JR_S0, JR_RET, NULL);
 #if JJ_X64
     ja_stepm32(A, JR_S0, rc, 1);
+    ja_jcc(A, JCC_GT, end);
+    ja_jcc(A, JCC_EQ, last);
+    ja_cmpmi32(A, JR_S0, rc, -1);       /* -1: an object in the table of a collection in pieces; less: one in the nursery */
 #else
     ja_ld(A, JSZ_32, JR_S1, JR_S0, rc);
     ja_opi(A, JA_SUB, 0, JR_S1, JR_S1, 1);
     ja_st(A, JSZ_32, JR_S1, JR_S0, rc);
     ja_cmpi(A, 0, JR_S1, 0);
+    ja_jcc(A, JCC_GT, end);
+    ja_jcc(A, JCC_EQ, last);
+    ja_cmpi(A, 0, JR_S1, -1);
 #endif
     ja_jcc(A, JCC_NE, end);
+    ja_bind(A, last);
     ja_mov(A, arg_regs[1], JR_RET);
     ja_mov(A, arg_regs[0], JR_CTX);
 }

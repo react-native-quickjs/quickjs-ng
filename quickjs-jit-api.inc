@@ -298,10 +298,7 @@ static void js_jit_stop(JSRuntime *rt)
         im_build_file(rt);
         J->mode = JS_JIT_OFF;
     }
-    if (J->ncells != 0)
-        js_drc_reconcile(rt);           /* function objects in the nursery name cells without counting them; after it they do */
-    while (J->ncells != 0)
-        free_var_ref(rt, J->cells[--J->ncells]);
+    js_cells_end(rt);
     for (i = 0; i < JIT_FORIN_SPARES; i++) {
         JS_FreeValueRT(rt, J->forin_spare[i]);
         J->forin_spare[i] = JS_UNDEFINED;
@@ -398,7 +395,6 @@ static void js_jit_free(JSRuntime *rt)
         J->cut->kind = JS_STRING_KIND_NORMAL;       /* it counts no other string */
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, J->cut));
     }
-    js_free_rt(rt, J->cells);
     js_free_rt(rt, J->jobs);
     js_free_rt(rt, J);
     rt->jit = NULL;

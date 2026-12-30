@@ -60,6 +60,7 @@ static void js_kept_sweep(JSRuntime *rt)
     struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
     int n = 0;
 
+    js_gc_settle(rt);       /* a function that the collector has on a list of its own is there, too */
     /* a script can end up behind those that it imports */
     qsort(l->tab, l->count, sizeof(*l->tab), js_kept_order);
     for (int i = 0; i < 2; i++) {
@@ -554,6 +555,7 @@ static JSObject *js_stops_embed_script(JSRuntime *rt, uint32_t script)
 {
     struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
 
+    js_gc_settle(rt);
     for (int i = 0; i < 2; i++) {
         list_for_each(el, lists[i]) {
             const JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);

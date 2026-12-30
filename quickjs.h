@@ -881,9 +881,33 @@ JS_EXTERN int JS_SetNursery(JSRuntime *rt, bool on);
      306 -> 265 MB, 4% more time
    - programs that make few cycles: 0 to 3% more time
 
+   With JS_SetGCPieces the bound is what the collector steers to: the program
+   goes on while garbage is looked for, and can pass the bound for a while when
+   it makes garbage faster than that is found. Measured with a program that does
+   nothing else, live / bound / most in use: 2 / 20 / 32 MB, 8 / 32 / 55 MB,
+   31 / 79 / 124 MB.
    It can be switched at any time, also from a function that JS called. A
    collection that is deferred (JS_SetGCDeferred) is not started by this. */
 JS_EXTERN void JS_SetGCBound(JSRuntime *rt, bool bounded);
+/* Memory work in pieces of about `us` microseconds between pieces of the
+   program, instead of long stops; 0, the default: off. Garbage in cycles is
+   then looked for among the objects that became old together, and in the whole
+   heap when it grows all the same. Register VM only: -1 otherwise.
+   In a runtime with a bound (JS_SetGCBound) the pieces follow each other
+   without a pause when the memory in use comes near it, and PAST IT EACH TAKES
+   AT LEAST A MILLISECOND, also if `us` is less: a host that has only so much
+   time for a frame has to count with that.
+   It can be called at any time and returns at once: what is under way is ended
+   by the next pieces. */
+JS_EXTERN int JS_SetGCPieces(JSRuntime *rt, int us);
+/* The host has time, `us` microseconds of it: do what is open now, and what
+   would otherwise be a stop in the middle of what the program does next. To
+   be called whenever the program waits: after a frame, for one. Returns in how
+   many milliseconds there is more to do, if the program still waits then;
+   0: now; -1: nothing is left. A host whose program waits for the user calls it
+   again after that time. Then the garbage of a program that has stopped is gone
+   within a second, and its spare memory is given back. */
+JS_EXTERN int JS_RunGCPieces(JSRuntime *rt, int us);
 /* A collection of cycles stops the program, the longer the more objects there
    are. An embedder that knows when its program is idle (between two frames,
    after a request, while it waits for events) can have collections run then:
@@ -907,6 +931,10 @@ JS_EXTERN bool JS_HasPendingGC(JSRuntime *rt);
 /* Runs the collection that was noted, if there is one. Must be called with an
    empty JS stack: not from a function that JS called. */
 JS_EXTERN void JS_RunPendingGC(JSRuntime *rt);
+/* For a host that keeps an object without a reference until its finalizer has
+   run. In a finalizer: whether the other object still has its data. Anywhere
+   else: whether the object can be used; one that waits to be freed cannot
+   (JS_SetGCPieces), although its finalizer has not run yet. */
 JS_EXTERN bool JS_IsLiveObject(JSRuntime *rt, JSValueConst obj);
 
 JS_EXTERN JSContext *JS_NewContext(JSRuntime *rt);

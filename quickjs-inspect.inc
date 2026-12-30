@@ -1102,6 +1102,8 @@ static void js_prof_limit(JSRuntime *rt, size_t limit)
     rt->prof->alloc_real_limit = limit;
     rt->malloc_state.malloc_limit = 1;
 }
+/* The limit that the host has set, also while the allocation profile has its own in that place. */
+static size_t js_memory_limit(JSRuntime *rt) { return unlikely(rt->prof_alloc) ? rt->prof->alloc_real_limit : rt->malloc_state.malloc_limit; }
 
 bool JS_StartAllocationProfile(JSContext *ctx, size_t interval, int depth, int flags)
 {
@@ -1167,7 +1169,7 @@ char *JS_GetAllocationProfile(JSContext *ctx, size_t *plen)
         return NULL;
 #if QJS_DRC
     /* what nothing refers to any more and only waits to be freed is not in use */
-    js_drc_reconcile(ctx->rt);
+    js_gc_settle(ctx->rt);
 #endif
     insp_puts(&o, "{\"head\":");
     alloc_write_node(ctx->rt, &o, pr->alloc_root);
@@ -2099,10 +2101,7 @@ int JS_WriteHeapSnapshot(JSRuntime *rt, const JSHeapSnapshotOptions *opt, JSInsp
     h->rt = rt;
     h->opt = opt;
     rt->heap_snap = h;
-#if QJS_DRC
-    /* values that wait to be freed go first: a node of one would be of memory that is gone */
-    js_drc_reconcile(rt);
-#endif
+    js_gc_settle(rt);       /* values that wait to be freed go first, too: a node of one would be of memory that is gone */
     hs_build(h);
     rt->heap_snap = NULL;
     o.write = write;
@@ -2144,6 +2143,7 @@ JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id)
 {
     struct list_head *el;
 
+    js_gc_settle(ctx->rt);
     list_for_each(el, &ctx->rt->gc_obj_list) {
         JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
 
@@ -2166,6 +2166,7 @@ JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
         return JS_ThrowTypeError(ctx, "not an object");
     want = JS_VALUE_GET_OBJ(proto);
     JS_RunGC(rt);
+    js_gc_settle(rt);
     list_for_each(el, &rt->gc_obj_list) {
         JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
         JSObject *p, *o;

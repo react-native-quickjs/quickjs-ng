@@ -1273,6 +1273,7 @@ static JSValue jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj, JSVal
     r = regvm_array_from_regs(ctx, v + a, (int)d);
     if (JS_IsException(r))
         return jit_out(ctx, r);
+    gcp_reorder(ctx->rt, p);
     for (k = a; k < a + d; k++)
         JS_FreeValue(ctx, v[k]);
     memmove(v + a, v + a + d, (n - a - d) * sizeof(*v));
@@ -2531,7 +2532,7 @@ static JSObject *jit_setter(JSObject *p, JSAtom atom)
 static inline void jit_outgrown(JSObject *p, JSShape *nsh)
 {
     if (Y_YOUNG(p) && p->class_id == JS_CLASS_OBJECT && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-        YSite *ys = &Y_NUR_OF(p)->site[*(uint32_t *)p];
+        YSite *ys = &Y_NUR_OF(p)->site[Y_SITE_OF(p) & ~Y_KEPT];
 
         if (nsh->prop_size > ys->pad && nsh->prop_size <= JS_OBJ_LEARNED_INLINE_MAX)
             ys->pad = (uint16_t)nsh->prop_size;
@@ -3229,6 +3230,32 @@ static inline void jit_undef(JSValue *v, uint32_t n)
 /* An object of a known shape from the values of its fields. */
 /* `cap`: the fields to make room for in the object itself */
 static_assert(sizeof(JSProperty) == sizeof(JSValue), "the fields of an object are copied as an array of values");
+/* A new object that only registers name waits on the list of those with a count of zero. Most are put into the next new object at once: the last one on the list
+   leaves it again then, and the reconcile does not come to it. */
+static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
+{
+    JSRuntime *rt = ctx->rt;
+
+    if (unlikely(!js_drc_zarray || rt->zpark_len >= rt->zpark_cap || rt->drc_in_reconcile))
+        return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+    JS_REF_COUNT(p) = 0;
+    JS_GC_IN_ZCT(p) = 1;
+    rt->zpark[rt->zpark_len++] = &p->header;
+    rt->zct_nobj++;
+    return JS_MKPTR(JS_TAG_OBJECT, p);
+}
+static inline void jit_fill_new(JSRuntime *rt, JSValue *restrict dst, const JSValue *restrict w, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) {
+        JSValue v = dst[i] = js_dup(w[i]);
+
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && rt->zpark_len != 0 && rt->zpark[rt->zpark_len - 1] == JS_VALUE_GET_PTR(v) && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) == 1) {
+            JS_GC_IN_ZCT(JS_VALUE_GET_PTR(v)) = 0;
+            rt->zpark_len--;
+            rt->zct_nobj--;
+        }
+    }
+}
 static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue *w, uint64_t n)
 {
     JSRuntime *rt = ctx->rt;
@@ -3245,17 +3272,17 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
         YSite *ys = &yn->site[sh->y_site];
 
         room = y_plain_cap(room);
-        if (ys->pre && (ys->tick + 1) & 63 && (p = js_plain_block_cached(rt, room)) != NULL) {
+        if (ys->pre && (ys->tick + 1) & 63 && (p = js_plain_block_ready(rt, room)) != NULL) {
             ys->tick++;
             js_plain_init(p, sh, room);
             JS_REF_COUNT(sh)++;
 #ifndef QJS_EXP_NOLIST
             list_add_tail(&p->header.link, &rt->gc_obj_list);
 #endif
-            js_dup_values(&p->prop[0].u.value, w, k);
+            jit_fill_new(rt, &p->prop[0].u.value, w, k);
             jit_undef(&p->prop[k].u.value, m - k);
             js_aot_content_filled(rt, p);
-            return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
+            return jit_out_new(ctx, p);
         }
     }
     ctx->rt->jit->vals = &h;
@@ -3563,7 +3590,7 @@ static JSValue js_jit_map_iterator(JSContext *ctx, int set)
         return JS_UNDEFINED;
     spare = &ctx->rt->jit->mapit_spare[set];
     r = *spare;
-    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 ||
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 || JS_GC_ENROLLED(JS_VALUE_GET_OBJ(r)) ||
         JS_VALUE_GET_OBJ(r)->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + set]) || JS_VALUE_GET_OBJ(r)->shape->prop_count != 0)
         return JS_UNDEFINED;
     *spare = JS_UNDEFINED;
@@ -3875,7 +3902,8 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     JSValue old;
     int slot;
 
-    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1)
+    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1 ||
+        JS_GC_ENROLLED(JS_VALUE_GET_OBJ(s)))       /* the count is in the table of a search */
         return false;
     p = JS_VALUE_GET_OBJ(o);
     sh = p->shape;
@@ -4330,8 +4358,19 @@ static int jh_poll(JSContext *ctx)
         ctx->rt->jit->own = NULL;           /* the handler may run code that reads the variable */
         if (unlikely(__js_poll_interrupts(ctx)))
             return 2;
-        if (unlikely(co->early) && ++co->polls == JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
-            co->b->jit->nearly++;
+        if (unlikely(co->early == JIT_EARLY) && ++co->polls >= JIT_EARLY_POLLS && !co->dead && co->b->jit->nearly < JIT_MAX_EARLY) {
+            JSFunctionBytecode *b = co->b;
+
+            if (co->pc == 0) {
+                co->polls = 0;
+                if (ctx->rt->jit->free != NULL) {
+                    b->jit->nearly++;
+                    co->early = JIT_AGAIN;
+                    js_jit_request(b->realm, b, 0, co->framed, NULL);
+                }
+                goto done;
+            }
+            b->jit->nearly++;
 #if QJS_JIT_DEBUG
             ctx->rt->jit->log_why = "early";
 #endif
@@ -4342,7 +4381,10 @@ static int jh_poll(JSContext *ctx)
             js_jit_set_tab(ctx->rt, co->b);
         }
     }
+done:
     js_drc_safepoint(ctx->rt);
+    if (unlikely(ctx->rt->gcp.more))
+        gcp_poll(ctx->rt);
     ctx->jit_fp = fp;
     return co->dead;
 }
@@ -4507,6 +4549,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     h = container_of((void *)q, JSMallocBlockHeader, user_data);
     h->gc_notrace = 0;
     h->in_zct = 0;
+    h->enrolled = 0;
     ms->malloc_count++;
     ms->malloc_size += arena_block_sizes[bsi] - sizeof(JSMallocBlockHeader) + MALLOC_OVERHEAD;
     js_drc_malloc_pressure(rt);

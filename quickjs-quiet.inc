@@ -674,6 +674,9 @@ static bool js_quiet_begin(JSRuntime *rt)
         insp_free(q);
         return false;
     }
+    /* The old objects are known by the lists they are on. A collection in pieces takes them off, and puts one back when somebody uses it: that one would
+       look new. None begins while collections are held off. */
+    js_gc_settle(rt);
     q->ncalls = rt->class_count;
     for (i = 0; i < q->ncalls; i++)
         if ((q->calls[i] = rt->class_array[i].call) != NULL)
