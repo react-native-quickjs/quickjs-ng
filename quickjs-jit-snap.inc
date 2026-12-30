@@ -425,12 +425,13 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
     return watch_dep(g, co);
 }
 
-/* ---- the engine's JS versions of array builtins ---- */
+/* ---- the engine's JS versions of builtins ---- */
 
 /* The iterating methods of arrays, for being built into their caller together with the function they are given. The index loop, the holes
-   and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. */
+   and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. The last one is `new Promise`:
+   `p` is the promise, `r` the function that resolves it, both made beforehand, and `x` is js_jit_promise_fail. */
 static const char js_jit_self_src[] =
-    "[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
+    "(function(x){return[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&f(this[i],i,this))return true;return false},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&!f(this[i],i,this))return false;return true},"
     "function(f){for(var n=this.length,i=0,v;i<n;i++){v=this[i];if(f(v,i,this))return v}},"
@@ -446,9 +447,10 @@ static const char js_jit_self_src[] =
     "for(i=0;i<n;i++)this[i]=t[i];return this},"
     "function(f,a,k){for(var i=this.length-1-k,r=a;i>=0;i--)if(i in this)r=f(r,this[i],i,this);return r},"
     "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
-    "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1}]";
+    "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1},"
+    "function(f,p,r){try{f(r)}catch(e){x(p,r,e)}return p}]})";
 enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
-       SELF_COUNT };
+       SELF_PROMISE, SELF_COUNT };
 
 _Static_assert(SELF_COUNT == countof(((JSJit *)0)->selfs), "JSJit.selfs has a place for each");
 
@@ -461,6 +463,26 @@ static int jit_whole_fn(JSContext *ctx, JSFunctionBytecode *b)
         (b->is_late ? js_lower_late_function(ctx, b, js_has_baseline(b) ? JS_LATE_REPLACE : JS_LATE_OPTIMIZE) : js_materialize_function_body(ctx, b)))
         JS_FreeValue(ctx, JS_GetException(ctx));
     return !b->is_lazy;
+}
+
+/* What was given to `new Promise` threw `argv[2]`: the promise argv[0] is rejected, unless its resolving function argv[1] was called before. */
+static JSValue js_jit_promise_fail(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSValue f = js_settle_function(ctx, argv[0], JS_VALUE_GET_OBJ(argv[1])), r;
+
+    if (JS_IsException(f))
+        return f;
+#if JS_ENABLE_DEBUGGER
+    const bool no_reject = ctx->rt->debug_no_reject;
+
+    ctx->rt->debug_no_reject = true;    /* the throw was told */
+#endif
+    r = JS_Call(ctx, f, JS_UNDEFINED, 1, &argv[2]);
+#if JS_ENABLE_DEBUGGER
+    ctx->rt->debug_no_reject = no_reject;
+#endif
+    JS_FreeValue(ctx, f);
+    return r;
 }
 
 static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
@@ -496,6 +518,13 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         ctx->debug_trace = trace;
 #endif
     }
+    if (!JS_IsException(arr)) {
+        JSValue make = arr, fail = JS_NewCFunction(ctx, js_jit_promise_fail, "", 3);
+
+        arr = JS_IsException(fail) ? fail : JS_Call(ctx, make, JS_UNDEFINED, 1, vc(&fail));
+        JS_FreeValue(ctx, fail);
+        JS_FreeValue(ctx, make);
+    }
     if (JS_IsException(arr)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return;
@@ -505,7 +534,7 @@ static void js_jit_selfs_init(JSJit *J, JSContext *ctx)
         JSFunctionBytecode *b = jit_bc_of(v);
         JSJitFn *jf;
 
-        if (b != NULL && jit_whole_fn(ctx, b) && b->regvm_light && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
+        if (b != NULL && jit_whole_fn(ctx, b) && (b->regvm_light || (k == SELF_PROMISE && jit_framable(b))) && b->regvm_code != NULL && (jf = jit_fn(ctx->rt, b)) != NULL) {
             /* never compiled by itself; `sup` 4 tells a backtrace that there is no line to show */
             jf->state = JIT_REFUSED;
             jf->sup = 4;
@@ -525,6 +554,8 @@ static int self_of(const JSObject *p)
 
     if (p->u.cfunc.cproto == JS_CFUNC_generic && f == (const void *)js_array_sort)
         return SELF_SORT;
+    if (p->u.cfunc.cproto == JS_CFUNC_constructor && p->u.cfunc.c_function.constructor == js_promise_constructor)
+        return SELF_PROMISE;
     if (p->u.cfunc.cproto != JS_CFUNC_generic_magic)
         return -1;
     if (f == (const void *)js_array_every)
@@ -1809,6 +1840,9 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
 
         if (k == SELF_SORT && (t->extra->is_lazy || js_array_cmp_numeric_shape(t->extra)))
             k = -1;                     /* the engine sorts numbers without calling it */
+        /* one that can tell whether it was given a function to reject with gets one from the builtin */
+        if ((k == SELF_PROMISE) != (ctor != 0) || (ctor && (t->extra->arg_count > 1 || js_sees_argc(t->extra))))
+            k = -1;
         if (job->in.nfns != 0 && ((const JSFunctionBytecode *)job->in.fns[0].b)->jit != NULL && (((const JSFunctionBytecode *)job->in.fns[0].b)->jit->selfbits & 8))
             k = -1;
 

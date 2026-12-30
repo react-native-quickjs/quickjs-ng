@@ -442,7 +442,7 @@ static void js_jit_free(JSRuntime *rt)
         }
 #endif
     if (J->stats && J->selfs_made != 0)
-        JIT_SAY("jit: %u array methods in JavaScript\n", J->selfs_made);
+        JIT_SAY("jit: %u builtins in JavaScript\n", J->selfs_made);
     if (J->stats)
         JIT_SAY("jit: %llu baseline, %llu optimized (%llu bytes, %.1f ms), %llu refused, %llu exits, %llu thrown away, %llu regexps, %llu from a profile\n",
                 (unsigned long long)J->st_base, (unsigned long long)J->st_opt, (unsigned long long)J->st_bytes, (double)J->st_ns / 1e6,

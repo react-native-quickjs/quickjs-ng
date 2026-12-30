@@ -1172,6 +1172,41 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), thisv, a, argc, dst, 0, JN_NONE, NULL);
 }
 
+/* `new Promise(f)`: the engine's JS version of it, built in here together with `f`. JN_NONE: not this time. */
+static uint32_t promise_new(JB *jb, const JJCallee *t, uint32_t *args, int argc, int dst)
+{
+    uint32_t a[3], u;
+    JJCallee self;
+
+    if (t->selffn < 0 || t->extra == NULL || argc != 1 || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
+        !(jj_at(jb->g, args[0])->type & JT_OBJ) || (jb_virt(jb, args[0]) != NULL && jb_vfunc_of(jb, args[0]) == NULL))
+        return JN_NONE;
+    memset(&self, 0, sizeof(self));
+    self.kind = JC_JS;
+    self.fn = t->selffn;
+    self.selffn = self.ishape = -1;
+    if (!may_inline(jb, &self, 0))
+        return JN_NONE;
+    a[0] = args[0];
+    if (jb_vfunc_of(jb, a[0]) == NULL) {
+        a[0] = jb_obj(jb, a[0]);
+        if (jb->dead)
+            return a[0];
+        if (known_bc(jb, a[0]) == NULL) {
+            jb_check(jb, J_CHECK_BC, R_NONE, 0, a[0], JN_NONE, jb_const_index(jb, (uint64_t)(uintptr_t)t->extra), JX_TARGET);
+            jb_know_fn(jb, a[0], t->extra);
+        }
+    }
+    u = jb_undef(jb);
+    a[1] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_NEW, R_TAG, JT_OBJ | JT_NULL, 1, &u));
+    if (jb->dead)
+        return a[1];
+    a[2] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_SETTLER, R_TAG, JT_OBJ | JT_NULL, 1, &a[1]));
+    if (jb->dead)
+        return a[2];
+    return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), u, a, 3, dst, 0, JN_NONE, NULL);
+}
+
 static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor);
 
 /* f(...) with `th` as `this`, where f itself is an argument of a call: JN_NONE when nothing is known about it. extra: the bytecode of what it was
@@ -1294,7 +1329,7 @@ static uint32_t native_target(JB *jb, const JJCallee *t, uint32_t callee, uint32
         r = function_apply(jb, t, thisv, args, argc, dst);
         return r != JN_NONE ? r : call_target(jb, t, callee, thisv, args, argc, dst, 0);
     }
-    r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? JN_NONE : self_hosted(jb, t, thisv, args, argc, dst);
+    r = t->intrin == JI_ARRAY && argc <= JJ_MAX_CALL_ARGS ? new_array(jb, callee, args, argc) : ctor ? promise_new(jb, t, args, argc, dst) : self_hosted(jb, t, thisv, args, argc, dst);
     if (r == JN_NONE && !ctor && t->intrin != JI_NONE && !jb->dead)
         r = intrinsic(jb, t->intrin, t->cfn, callee, thisv, args, argc);
     if (r != JN_NONE || jb->g->failed || jb->dead)

@@ -508,6 +508,41 @@ static JSValue JJ_CC jh_call(JSContext *ctx, JSValue callee, JSValue this_obj, J
     return jit_out(ctx, r);
 }
 
+/* The promise of `new Promise`, and the function that resolves the promise `p`. Null: the builtin has to do it, because somebody is told of every
+   promise or there is no memory. */
+static JSValue JJ_CC jh_promise_new(JSContext *ctx, JSValue unused)
+{
+    JSValue r;
+
+    (void)unused;
+    if (JS_PROMISES_WATCHED(ctx->rt))
+        return JS_NULL;
+    {
+        JIT_ENTER_W(ctx, &unused, 0, 1, JS_UNDEFINED);
+        r = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+        JIT_LEAVE(ctx);
+    }
+    if (unlikely(JS_IsException(r))) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_NULL;
+    }
+    return jit_out(ctx, r);
+}
+
+static JSValue JJ_CC jh_promise_settler(JSContext *ctx, JSValue p)
+{
+    JSValue r;
+    JIT_ENTER_W(ctx, &p, 1, 1, p);
+
+    r = js_settle_function(ctx, p, NULL);
+    JIT_LEAVE(ctx);
+    if (unlikely(JS_IsException(r))) {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return JS_NULL;
+    }
+    return jit_out(ctx, r);
+}
+
 /* The elements of a plain array in one of their own, for a sort with a comparator; null when the engine has to do it. */
 static JSValue JJ_CC jh_sort_take(JSContext *ctx, JSValue arr)
 {
@@ -5122,7 +5157,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     S(K_TRUTHY, jit_k_truthy); S(K_TYPEOF, jit_k_typeof); S(K_TYPEOF_IS, jit_k_typeof_is); S(K_FLAT, jit_k_flat); S(K_GROW, jit_k_grow); S(K_ELEM_OR, jit_k_elem_or);
     S(K_SLOT_OR, jit_k_slot_or); S(K_NOTE, jit_k_note); S(K_WHOLE, jit_k_whole); S(K_WIDE, jit_k_wide);
     H(NEW_CELL, jh_new_cell); H(CLOSURE, jh_closure); H(LOOSE, jh_loose);
-    H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(SUBSTR_HERE, jh_substr_here); H(EVAL_NAME, jh_eval_name); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed); H(STR_STEP, jh_str_step); H(BIG_AS, jh_big_as);
+    H(PROMISE_NEW, jh_promise_new); H(PROMISE_SETTLER, jh_promise_settler); H(ITER_CURSOR, jh_iter_cursor); H(LEAVE, jh_leave); H(PARK, jh_park); H(LEAVE_ARG, jh_leave_arg); H(GROW, jh_grow); H(ELEM_OR, jh_elem_or); H(HAS_ELEM, jh_has_elem); H(SLOT_OR, jh_slot_or); H(TYPEOF_IS, jh_typeof_is); H(APPLY, jh_apply); H(APPEND, jh_append); H(SPREAD, jh_spread); H(LIST_ADD, jh_list_add); H(ITER_PLAIN, jh_iter_plain); H(RE_MATCH, jh_re_match); H(RE_LIT, jh_re_lit); H(FLAT, jh_flat); H(SLICE, jh_slice); H(SPLICE, jh_splice); H(CONCAT, jh_concat); H(INDEX_OF, jh_index_of); H(SHIFT, jh_shift); H(SUBSTR, jh_substr); H(SUBSTR_HERE, jh_substr_here); H(EVAL_NAME, jh_eval_name); H(STR_HAS, jh_str_has); H(STR_CURSOR, jh_str_cursor); H(PARSE_INT, jh_parse_int); H(REST_PARAM, jh_rest_param); H(ARGS_FROM, jh_args_from); H(DELEGATE, jh_delegate); H(SORT_TAKE, jh_sort_take); H(RE_RUN, jh_re_run); H(ITER_OPEN, jh_iter_open); H(ITER_STEP, jh_iter_step); H(ITER_CLOSE, jh_iter_close); H(CALL_PASSED, jh_call_passed); H(CONSTRUCT_PASSED, jh_construct_passed); H(STR_STEP, jh_str_step); H(BIG_AS, jh_big_as);
 #if QJS_EMBED
     H(FAST_BOX, jh_fast_box);
 #endif

@@ -298,7 +298,7 @@ typedef struct JSJit {
     JSRegRun *br_f;
     JSJitFn *br_fn;
     uint32_t br_pc, br_next;
-    JSValue selfs[12], selfb[12];   /* ... and the builtins they stand for, which a backtrace names */
+    JSValue selfs[13], selfb[13];   /* ... and the builtins they stand for, which a backtrace names */
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;
