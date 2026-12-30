@@ -29,7 +29,8 @@
 #define GCO_UNIT    ((size_t)(gcp_small ? 0 : 256) << 10)     /* a cohort is closed when it is so large */
 #define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
-#define GCO_PASS    3               /* where all that was made old lives, one cohort in four is looked at to see whether that is still so */
+#define GCO_PASS    3               /* where all that was made old lives, one cohort in four is looked at to see whether that is still so, */
+#define GCO_PASS_MOST 15        /* and one in 16 while neither the second look nor the last search of the whole heap finds garbage */
 #define GCO_OLDER   4               /* and so many times that for the second time */
 #define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
 #define GCO_MAX_MIN 2000            /* one stop looks at so many objects at least */
@@ -720,7 +721,7 @@ static void gco_look(JSRuntime *rt, int age)
     if (age == 1)
         rt->gco.late = dead > n / 8;
     if (age == 0) {                     /* y_site_eval */
-        rt->gco.pass = dead > n / 64 ? 0 : min_int(rt->gco.pass * 2 + 1, GCO_PASS);
+        rt->gco.pass = dead > n / 64 ? 0 : min_int(rt->gco.pass * 2 + 1, rt->gco.late || rt->gco.hidden ? GCO_PASS : GCO_PASS_MOST);
         rt->gco.passes = rt->gco.pass;
         if (dead > n / 4)
             rt->gco.die = true;
