@@ -64209,6 +64209,10 @@ static bool js_promise_is_itself(JSContext *ctx, JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || (p = JS_VALUE_GET_OBJ(v))->class_id != JS_CLASS_PROMISE || p->shape->prop_count != 0 ||
         p->shape->proto != proto)
         return false;
+#if QJS_REGVM
+    if (likely(ctx->iter_facts[3].state == 2 && ctx->iter_facts[3].epoch == ctx->rt->aot_pic_epoch))
+        return true;            /* js_promise_then_is_plain asks for more */
+#endif
     prs = find_own_property(&pr, proto, JS_ATOM_constructor);
     return prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
            JS_VALUE_GET_OBJ(pr->u.value) == JS_VALUE_GET_OBJ(ctx->promise_ctor);
@@ -64558,9 +64562,18 @@ static __attribute__((noinline)) JSValue js_async_function_call_plain(JSContext 
     if (awaited && js_settles_at_once(ctx, ret))
         return ret;
     promise = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
-    if (!JS_IsException(promise))
+    if (JS_IsException(promise)) {
+        JS_FreeValue(ctx, ret);
+    } else if (likely(!JS_IsObject(ret) && !JS_PROMISES_WATCHED(rt))) {
+        p = JS_VALUE_GET_OBJ(promise);
+        p->u.promise.state = JS_PROMISE_FULFILLED;
+        p->u.promise.u.result = ret;
+        if (Y_YOUNG(p))
+            JS_FreeValue(ctx, ret);     /* it counts nothing it names */
+    } else {
         js_promise_settle(ctx, promise, ret, false);
-    JS_FreeValue(ctx, ret);
+        JS_FreeValue(ctx, ret);
+    }
     return promise;
 }
 #endif
@@ -119623,6 +119636,7 @@ enum {
     JS_SITE_LIGHT, JS_SITE_RECORD,
     JS_SITE_CODE,               /* compiled code */
     JS_SITE_LEAN,               /* a C function that needs no frame */
+    JS_SITE_ASYNC,              /* an async function */
 };
 
 static inline void js_site_init(JSCallbackSite *s, JSValueConst func, JSValueConst this_obj, int argc)
@@ -119678,6 +119692,8 @@ static no_inline void js_site_open(JSContext *ctx, JSCallbackSite *s)
         }
         return;
     }
+    if (p->class_id == JS_CLASS_ASYNC_FUNCTION)
+        s->kind = JS_SITE_ASYNC;
     if (p->class_id != JS_CLASS_BYTECODE_FUNCTION)
         return;
     b = p->u.func.function_bytecode;
@@ -119756,6 +119772,12 @@ static no_inline JSValue js_site_call_other(JSContext *ctx, JSCallbackSite *s, J
         }
         break;
     }
+    case JS_SITE_ASYNC:
+        if (likely(ctx->interrupt_counter > 1 && !JS_QUIET(rt)) && !js_check_stack_overflow(rt, 4096)) {
+            ctx->interrupt_counter--;
+            return js_async_function_start(ctx, s->func, s->this_obj, s->argc, argv, false);
+        }
+        break;
 #if QJS_JIT
     case JS_SITE_CODE:
         r = js_jit_site_call(ctx, s, argv);
@@ -139778,15 +139800,13 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
     } while (e != last);
 }
 
-/* An ordinary promise that somebody waits for from the start: it has two references, the caller's and that of what will settle it. Nobody is told of
-   promises. NULL: without memory. */
-static inline __attribute__((always_inline)) JSObject *js_promise_pair(JSContext *ctx)
+/* An ordinary promise with `refs` references, when nobody is told of promises. NULL: it has to be made another way. */
+static inline __attribute__((always_inline)) JSObject *js_promise_quick(JSContext *ctx, int refs)
 {
-    JSObject *p;
-    JSValue v;
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
     JSShape *sh = ctx->promise_shape;
     YNursery *yn = ctx->rt->nursery;
+    JSObject *p;
 
     /* what js_young_other does, for a shape it has seen */
     if (likely(sizeof(JSValue) == 8 && sh != NULL && yn != NULL && sh->y_site != 0 && sh->prop_size <= 4)) {
@@ -139797,7 +139817,7 @@ static inline __attribute__((always_inline)) JSObject *js_promise_pair(JSContext
         if (likely(!yn->site[si].pre && (uintptr_t)c + yk->stride <= (uintptr_t)yk->end && JS_RELAXED_LOAD(y_interp_on) && !y_formless && !y_gate_want)) {
             yn->site[si].made++;
             yk->bump = c + yk->stride;
-            *(uint64_t *)c = yk->hdrw + ((uint64_t)1 << 32);
+            *(uint64_t *)c = yk->hdrw + ((uint64_t)(refs - 1) << 32);
             p = (JSObject *)(c + 8);
             *(uint32_t *)p = si;
             memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
@@ -139809,7 +139829,7 @@ static inline __attribute__((always_inline)) JSObject *js_promise_pair(JSContext
             p->shape = sh;
             p->prop = (JSProperty *)((uint8_t *)p + js_object_body_size(JS_CLASS_PROMISE));
             memset(&p->u.promise, 0, sizeof(p->u.promise));
-            assert(p->u.promise.state == JS_PROMISE_PENDING && (int)JS_REF_COUNT(p) < 0 && Y_RCN(JS_REF_COUNT(p)) == 2);
+            assert(p->u.promise.state == JS_PROMISE_PENDING && (int)JS_REF_COUNT(p) < 0 && Y_RCN(JS_REF_COUNT(p)) == refs);
             y_note(p);
             return p;
         }
@@ -139820,15 +139840,11 @@ static inline __attribute__((always_inline)) JSObject *js_promise_pair(JSContext
         if (yn != NULL)
             yn->site[sh->y_site].tick++;
         memset(&p->u.promise, 0, sizeof(p->u.promise));
-        JS_REF_COUNT(p) = 2;
+        JS_REF_COUNT(p) = refs;
         return p;
     }
 #endif
-    v = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
-    if (JS_IsException(v))
-        return NULL;
-    js_dup(v);
-    return JS_VALUE_GET_OBJ(v);
+    return NULL;
 }
 
 /* Create a new promise object with resolving functions. Returns the promise
@@ -139840,6 +139856,8 @@ static JSValue js_promise_new1(JSContext *ctx, JSValueConst new_target,
     JSObject *p;
     JSRuntime *rt;
 
+    if (likely(JS_IsUndefined(new_target) && !make_funcs && !JS_PROMISES_WATCHED(ctx->rt)) && likely((p = js_promise_quick(ctx, 1)) != NULL))
+        return JS_MKPTR(JS_TAG_OBJECT, p);
     /* the constructor's own `prototype` cannot be changed */
     if (likely(ctx->promise_shape != NULL &&
                (JS_IsUndefined(new_target) || (JS_VALUE_GET_TAG(new_target) == JS_TAG_OBJECT &&
@@ -140273,9 +140291,15 @@ static JSValue js_promise_all_element(JSContext *ctx, int magic, int32_t index, 
     } else {
         obj = js_dup(value);
     }
-    if (JS_DefinePropertyValueUint32(ctx, values, index,
-                                     obj, JS_PROP_C_W_E) < 0)
-        goto fail;
+    {
+        JSObject *p = JS_VALUE_GET_OBJ(values);
+
+        /* the program does not have the array yet */
+        if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array && (uint32_t)index < p->u.array.count && JS_ARR_GENERIC(p)))
+            set_value(ctx, &JS_ARR_VALS(p)[index], obj);
+        else if (JS_DefinePropertyValueUint32(ctx, values, index, obj, JS_PROP_C_W_E) < 0)
+            goto fail;
+    }
 
     is_zero = remainingElementsCount_add(ctx, resolve_element_env, -1);
     if (is_zero < 0)
@@ -140394,6 +140418,7 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
     JSShapeProperty *prs;
     JSProperty *pr;
     JSJobEntry *e;
+    JSValue room[32], *tab = room;
     uint32_t n, i, waits = 0;
 
     if (JS_PROMISES_WATCHED(ctx->rt) || JS_VALUE_GET_TAG(list) != JS_TAG_OBJECT)
@@ -140410,23 +140435,34 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
         JS_VALUE_GET_OBJ(pr->u.value)->u.cfunc.realm != ctx)
         return JS_UNINITIALIZED;
     n = p->u.array.count;
+    if (n > countof(room) && (tab = js_malloc(ctx, n * sizeof(*tab))) == NULL)
+        return JS_EXCEPTION;
     for (i = 0; i < n; i++) {
-        JSValueConst x = JS_ARR_VALS(p)[i];
+        JSValueConst x = JS_ARR_VALS_RD(p)[i];
 
+        tab[i] = unsafe_unconst(x);
         if (js_settles_at_once(ctx, x))
             continue;
-        if (!js_promise_is_itself(ctx, x))
-            return JS_UNINITIALIZED;
-        waits += JS_VALUE_GET_OBJ(x)->u.promise.state != JS_PROMISE_FULFILLED;
+        if (!js_promise_is_itself(ctx, x)) {
+            result = JS_UNINITIALIZED;
+            goto out;
+        }
+        if (JS_VALUE_GET_OBJ(x)->u.promise.state == JS_PROMISE_FULFILLED) {
+            tab[i] = JS_VALUE_GET_OBJ(x)->u.promise.u.result;
+        } else {
+            tab[i] = JS_UNDEFINED;
+            waits++;
+        }
     }
     result = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
     if (JS_IsException(result))
-        return result;
+        goto out;
     if (!js_promise_then_is_plain(ctx, result)) {
         JS_FreeValue(ctx, result);
-        return JS_UNINITIALIZED;
+        result = JS_UNINITIALIZED;
+        goto out;
     }
-    values = n == 0 ? JS_NewArray(ctx) : js_create_array(ctx, (int)n, vc(JS_ARR_VALS(p)));
+    values = n == 0 ? JS_NewArray(ctx) : js_create_array(ctx, (int)n, vc(tab));
     if (JS_IsException(values))
         goto fail;
     if (waits != 0) {
@@ -140445,15 +140481,9 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
             goto fail;
     }
     for (i = 0; i < n; i++) {
-        JSValueConst x = JS_ARR_VALS(p)[i];
-        bool there;
-
-        if ((q = js_promise_of(x)) == NULL)
+        if ((q = js_promise_of(JS_ARR_VALS_RD(p)[i])) == NULL)
             continue;
-        there = q->u.promise.state == JS_PROMISE_FULFILLED;
-        if (JS_DefinePropertyValueUint32(ctx, values, i, there ? js_dup(q->u.promise.u.result) : JS_UNDEFINED, JS_PROP_C_W_E) < 0)
-            goto fail;
-        if (there) {
+        if (q->u.promise.state == JS_PROMISE_FULFILLED) {
             q->u.promise.is_handled = true;
             continue;
         }
@@ -140480,6 +140510,9 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
     JS_FreeValue(ctx, shared);
     JS_FreeValue(ctx, env);
     JS_FreeValue(ctx, values);
+ out:
+    if (tab != room)
+        js_free(ctx, tab);
     return result;
  no_memory:
     JS_ThrowOutOfMemory(ctx);
@@ -140814,10 +140847,15 @@ static JSValue js_promise_then_plain(JSContext *ctx, JSObject *p, JSValueConst o
 
     if (unlikely(e == NULL))
         return JS_ThrowOutOfMemory(ctx);
-    made = js_promise_pair(ctx);
+    made = js_promise_quick(ctx, 2);
     if (unlikely(made == NULL)) {
-        js_job_free(ctx->rt, e);
-        return JS_EXCEPTION;
+        JSValue v = js_promise_new1(ctx, JS_UNDEFINED, NULL, false);
+
+        if (JS_IsException(v)) {
+            js_job_free(ctx->rt, e);
+            return JS_EXCEPTION;
+        }
+        made = JS_VALUE_GET_OBJ(js_dup(v));
     }
     e->ctx = ctx;
     e->argc = JR_COUNT;
