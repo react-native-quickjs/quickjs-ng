@@ -7475,6 +7475,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
 #ifdef QJS_GC_STRESS
             y_occ_check(c);
 #endif
+            yn->cnt[13]++;          /* the program makes something, though it takes no memory for it (gcp_made) */
             y_nurs_add(yn, c); k->cur = c; continue;
         }
         break;
