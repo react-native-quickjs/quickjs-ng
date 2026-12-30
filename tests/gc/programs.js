@@ -224,7 +224,8 @@ function drop(n, make) {
     return step;
 }
 
-const waits = [], work = [];
+const work = [];
+let late = 0;
 let gcs = [];
 if (node) new (require("perf_hooks").PerformanceObserver)(l => { for (const e of l.getEntries()) gcs.push([e.startTime, e.duration, e.detail.kind]); }).observe({ entryTypes: ["gc"] });
 
@@ -235,6 +236,7 @@ let f = 0, due = 0, first = 0;
 function frame() {
     if (f === 0) { mark(0); first = now(); }
     const a = now();
+    if (due !== 0 && !fast) late = Math.max(late, a - due);     // what was done between the frames took too long, or a timer was late
     mark(2);
     step(f);
     // the jobs of the frame run before the next timer: the end of the frame is behind them
@@ -245,7 +247,7 @@ function frame() {
         if (++f >= frames) return finish();
         due = Math.max(b, a + 16.667);
         if (!fast && D.idle) D.idle(due - b - 1);     // the rest of the frame, but for a margin
-        later(frame, fast ? 0 : Math.max(0, Math.floor(due - b)));
+        later(frame, fast ? 0 : Math.max(0, Math.floor(due - now())));
     });
 }
 function finish() {
@@ -253,7 +255,7 @@ function finish() {
     later(() => {
         const s = work.slice().sort((x, y) => x - y), q = p => s[Math.min(s.length - 1, Math.floor(s.length * p))].toFixed(2);
         const g = gcs.filter(e => e[0] >= first).map(e => e[1]).sort((x, y) => y - x);
-        console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > 16.667).length,
+        console.log(JSON.stringify({ program: name, mb: MB, frames, built: Math.round(built), median: +q(0.5), p99: +q(0.99), max: +q(1), missed: work.filter(t => t > 16.667).length, late: fast ? undefined : +late.toFixed(2),
                                      peakMB: Math.round(D.peakKB() / 1024), heapMB: Math.round(D.heap() / 1048576), gcs: g.length, gcmax: g.length ? +g[0].toFixed(2) : undefined,
                                      gctotal: g.length ? +g.reduce((x, y) => x + y).toFixed(1) : undefined }));
         if (D.split && args[4] !== "bare") {
