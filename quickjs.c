@@ -87438,6 +87438,10 @@ typedef struct JSRegIR {
     int aw_n;          /* number of values the index covers (0 = disabled) */
     int aw_scanned;    /* instructions already folded into the index */
     int aw_last_win;   /* last instruction naming the call window, or -1 */
+    /* Set when a value's number is its stack depth, so that one number stands for many values, each written before it is read: the index
+       is that of the value a register holds now, and only of values written from `aw_from` on, the start of the block. */
+    bool aw_depths;
+    int aw_from;
     uint8_t scratch_known; /* 0, or 1 more than what regvm_uses_scratch says */
     const JSRegRopInfo *ri; /* the runtime's per-opcode operand facts */
     /* Each value's register-operand use count plus its phi uses, saturated at
@@ -90562,10 +90566,20 @@ static int regvm_reserved_regs(const JSRegIR *ir, int win_size)
     return (regvm_uses_scratch(ir) ? 1 : 0) + (win_size > 0 ? win_size : 0);
 }
 
+static void regvm_arg_index_sync(JSRegIR *ir);
+
 static int regvm_ir_add(JSContext *ctx, JSRegIR *ir, int rop, int src_pc,
                         const int32_t *ops, int n_ops)
 {
     JSRegInsn *in;
+
+    if (rop == ROP_move && ir->aw_depths && ops[0] == ops[1]) {
+        /* The value is where it should be. It stays in use, so what made it must not write the call window instead. */
+        regvm_arg_index_sync(ir);
+        if ((unsigned)ops[0] < (unsigned)ir->aw_n)
+            ir->aw_reads[ops[0]]++;
+        return 0;
+    }
     if (ir->n_insns >= ir->cap) {
         int ncap = ir->cap ? ir->cap * 2 : 128;
         JSRegInsn *ni = ir->insns
@@ -90747,9 +90761,14 @@ static void regvm_arg_index_sync(JSRegIR *ir)
         /* A placeholder (a `move` with no operands) has no destination. */
         if (oi->dst >= 0 && oi->dst < nk) {
             int d = in->ops[oi->dst];
-            if (d >= 0 && d < ir->aw_n)
+            if (d >= 0 && d < ir->aw_n) {
                 ir->aw_def[d] = i;
+                if (ir->aw_depths)
+                    ir->aw_reads[d] = 0;
+            }
         }
+        if (ir->aw_depths && oi->dst2 >= 0 && oi->dst2 < nk && (unsigned)in->ops[oi->dst2] < (unsigned)ir->aw_n)
+            ir->aw_def[in->ops[oi->dst2]] = -1;
     }
     ir->aw_scanned = ir->n_insns;
 }
@@ -90803,8 +90822,14 @@ static int regvm_arg_retarget(JSRegIR *ir, int v,
         int def;
         regvm_arg_index_sync(ir);
         def = ir->aw_def[v];
-        if (def < 0 || ir->aw_reads[v] != 0 || ir->insns[def].n_ops == 0) {
+        if (def < ir->aw_from || ir->aw_reads[v] != 0 || ir->insns[def].n_ops == 0) {
             result = -1;
+        } else if (ir->aw_depths) {
+            int rop = ir->insns[def].rop;
+
+            /* a call reads its window before it writes its result there */
+            result = ir->aw_last_win < def || (ir->aw_last_win == def && (rop == ROP_call || rop == ROP_call_method || rop == ROP_construct))
+                ? def : -1;
         } else {
             uint8_t o = ir->insns[def].origin;
             if (o == REGVM_ORIG_PHI || o == REGVM_ORIG_CYCLE ||
@@ -101426,6 +101451,7 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     pc_to_insn = lower_malloc(ctx, (size_t)B->bc_len * sizeof(*pc_to_insn)); /* set where a block starts, for only those are jumped to */
     if (!ir.insns || !ident || !ir.aw_def || !ir.aw_reads || !pc_to_insn)
         goto done;
+    ir.aw_depths = true;
     ir.aw_n = n_ids;
     for (i = 0; i < n_ids; i++) {
         ident[i] = i;
@@ -101440,6 +101466,7 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
         pc_to_insn[B->bstart[b]] = d < 0 ? -1 : ir.n_insns;
         if (d < 0)
             continue;
+        ir.aw_from = ir.n_insns;
         if (fd->loop_marks && fd->loop_count <= 255 - JS_LOOP_HEAD_KIND && regvm_is_loop_head(b, B->pred_off, B->pred)) {
             int32_t kind = JS_LOOP_HEAD_KIND + fd->loop_count;
 
