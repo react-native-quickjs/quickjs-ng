@@ -40835,7 +40835,7 @@ _Static_assert(JS_TAG_FIRST < JS_TAG_INT && JS_TAG_OBJECT < JS_TAG_INT && JS_TAG
 #else
 #define REGVM_CC
 #if QJS_JIT
-#error "QJS_JIT needs a compiler with preserve_none: Clang 19, NDK r28 or later"
+#error "QJS_JIT needs a compiler with preserve_none for this processor: Clang 19.1, NDK r29 or later"
 #endif
 #endif
 #if defined(__has_feature) && !QJS_JIT
