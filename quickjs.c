@@ -116469,6 +116469,29 @@ static JSValue js_object___defineGetter__(JSContext *ctx, JSValueConst this_val,
     }
 }
 
+#if QJS_REGVM
+/* A plain object of a shape with n fields that are data, from their values, which stay the caller's; for a builtin to return. */
+static JSValue js_object_of(JSContext *ctx, JSShape *sh, const JSValue *v, int n)
+{
+    JSValue r = js_new_plain_object_ex(ctx, js_dup_shape(sh), 0, 1);
+    JSObject *p;
+    int i;
+
+    if (unlikely(JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT))
+        return r;
+    p = JS_VALUE_GET_OBJ(r);
+    if (Y_YOUNG(p)) {
+        /* it counts nothing it holds */
+        for (i = 0; i < n; i++)
+            p->prop[i].u.value = v[i];
+    } else {
+        for (i = 0; i < n; i++)
+            p->prop[i].u.value = js_dup(v[i]);
+    }
+    return js_young_result(r);
+}
+#endif
+
 static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst this_val,
                                                   int argc, JSValueConst *argv, int magic)
 {
@@ -116478,6 +116501,22 @@ static JSValue js_object_getOwnPropertyDescriptor(JSContext *ctx, JSValueConst t
     JSPropertyDescriptor desc;
     int res, flags;
 
+#if QJS_REGVM
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT && !JS_VALUE_GET_OBJ(argv[0])->is_exotic && ctx->desc_shape != NULL &&
+        JS_VALUE_GET_TAG(argv[1]) == JS_TAG_STRING && JS_VALUE_GET_STRING(argv[1])->atom_type == JS_ATOM_TYPE_STRING) {
+        JSProperty *pr;
+        JSShapeProperty *prs = find_own_property(&pr, JS_VALUE_GET_OBJ(argv[0]), js_get_atom_index(ctx->rt, JS_VALUE_GET_STRING(argv[1])));
+
+        if (prs == NULL)
+            return JS_UNDEFINED;
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL) {
+            JSValue v[4] = { pr->u.value, js_bool(prs->flags & JS_PROP_WRITABLE), js_bool(prs->flags & JS_PROP_ENUMERABLE),
+                             js_bool(prs->flags & JS_PROP_CONFIGURABLE) };
+
+            return js_object_of(ctx, ctx->desc_shape, v, 4);
+        }
+    }
+#endif
     if (magic) {
         /* Reflect.getOwnPropertyDescriptor case */
         if (JS_VALUE_GET_TAG(argv[0]) != JS_TAG_OBJECT)
@@ -116858,6 +116897,16 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
         return JS_UNINITIALIZED;
     /* the shape was found to have no names that are array indexes */
     named = sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1;
+    if (!named && kind == JS_ITERATOR_KIND_KEY_AND_VALUE && sh->is_hashed && sh->prop_count != 0) {
+        /* Object.keys leaves them there */
+        JSValueConst o = JS_MKPTR(JS_TAG_OBJECT, p);
+
+        r = js_object_keys(ctx, JS_UNDEFINED, 1, &o, JS_ITERATOR_KIND_KEY);
+        if (JS_IsException(r))
+            return r;
+        JS_FreeValue(ctx, r);
+        named = sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1;
+    }
     for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
             continue;
