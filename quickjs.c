@@ -125377,35 +125377,77 @@ static JSRegExp *js_regexp_fast(JSContext *ctx, JSValueConst v);
 static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo, JSValueConst S, JSValueConst rep, bool functional);
 
 /* `replace` and `replaceAll` of 8-bit text by an 8-bit text that has no `$`: the places are looked for first, and the result is made once, as long as it
-   gets. JS_UNINITIALIZED: it is another case, or there are too many places. */
+   gets. One character for another is a copy in which it is exchanged. JS_UNINITIALIZED: it is another case, or the list of places would take too much
+   memory. */
 static JSValue js_string_replace_plain(JSContext *ctx, JSString *sp, JSString *what, JSString *by, bool all)
 {
-    int at[64], n = 0, i, pos, from = 0;
+    int few[64], *at = few, room = countof(few), n = 0, i, pos, from = 0;
     int64_t len;
     JSString *q;
+    JSValue ret;
     uint8_t *d;
 
     if (sp->is_wide_char || by->is_wide_char || what->len == 0 || (by->len != 0 && memchr(str8(by), '$', by->len) != NULL))
         return JS_UNINITIALIZED;
+    if (all && what->len == 1 && by->len == 1 && !what->is_wide_char) {
+        const uint8_t *s = str8(sp);
+        uint8_t a = str8(what)[0], b = str8(by)[0];
+
+        pos = string_indexof_char(sp, a, 0);
+        if (pos < 0)
+            return js_dup(JS_MKPTR(JS_TAG_STRING, sp));
+        len = sp->len;
+        q = js_alloc_string(ctx, (int)len, 0);
+        if (q == NULL)
+            return JS_EXCEPTION;
+        d = str8(q);
+        memcpy(d, s, (size_t)pos);
+        i = pos;
+#ifdef JS_SIMD
+        for (; len - i >= 16; i += 16) {
+            js_u8x16 v = js_u8x16_load(s + i), m = (js_u8x16)(v == (js_u8x16){ 0 } + a);
+
+            v ^= m & ((js_u8x16){ 0 } + (uint8_t)(a ^ b));
+            memcpy(d + i, &v, 16);
+        }
+#endif
+        for (; i < len; i++)
+            d[i] = s[i] == a ? b : s[i];
+        d[len] = '\0';
+        return JS_MKPTR(JS_TAG_STRING, q);
+    }
     do {
         pos = string_indexof(sp, what, from);
         if (pos < 0)
             break;
-        if (n == countof(at))
-            return JS_UNINITIALIZED;
+        if (n == room) {
+            int *more = n < 1 << 20 ? js_malloc(ctx, sizeof(at[0]) * (size_t)n * 4) : NULL;
+
+            if (more == NULL) {
+                ret = n < 1 << 20 ? JS_EXCEPTION : JS_UNINITIALIZED;
+                goto done;
+            }
+            memcpy(more, at, sizeof(at[0]) * (size_t)n);
+            if (at != few)
+                js_free(ctx, at);
+            at = more;
+            room = n * 4;
+        }
         at[n++] = pos;
         from = pos + (int)what->len;
     } while (all);
     if (n == 0)
         return js_dup(JS_MKPTR(JS_TAG_STRING, sp));
     len = (int64_t)sp->len + n * ((int64_t)by->len - (int64_t)what->len);
-    if (len == 0)
-        return js_empty_string(ctx->rt);
-    if (len > JS_STRING_LEN_MAX)
-        return JS_UNINITIALIZED;
+    if (len == 0 || len > JS_STRING_LEN_MAX) {
+        ret = len == 0 ? js_empty_string(ctx->rt) : JS_UNINITIALIZED;
+        goto done;
+    }
     q = js_alloc_string(ctx, (int)len, 0);
-    if (q == NULL)
-        return JS_EXCEPTION;
+    if (q == NULL) {
+        ret = JS_EXCEPTION;
+        goto done;
+    }
     d = str8(q);
     for (i = 0, from = 0; i < n; i++) {
         js_copy_short(d, str8(sp) + from, (size_t)(at[i] - from));
@@ -125416,7 +125458,11 @@ static JSValue js_string_replace_plain(JSContext *ctx, JSString *sp, JSString *w
     }
     js_copy_short(d, str8(sp) + from, (size_t)((int)sp->len - from));
     str8(q)[len] = '\0';
-    return JS_MKPTR(JS_TAG_STRING, q);
+    ret = JS_MKPTR(JS_TAG_STRING, q);
+ done:
+    if (at != few)
+        js_free(ctx, at);
+    return ret;
 }
 
 static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
