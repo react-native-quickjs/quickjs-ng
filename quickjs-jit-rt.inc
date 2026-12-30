@@ -60,7 +60,7 @@
 #define JIT_MAX_EARLY       3       /* and how often */
 #define JIT_OLD_POLLS       200     /* so long a frame may stay in it when there is better code */
 #define JIT_LITS            64      /* regexp literals whose object is shared */
-#define JIT_SELF_ASYNC      13      /* SELF_ASYNC, the last of JSJit.selfs */
+#define JIT_SELF_ASYNC      13      /* SELF_ASYNC in JSJit.selfs */
 #define JIT_SELF_EXITS      40      /* exits in them before a function calls the builtins instead */
 #define JIT_MAX_SELFS       8       /* times the JS versions of array builtins are made, each time for another realm */
 #define JIT_WARY            7       /* after so many times nothing is left out because it never ran */
@@ -299,7 +299,7 @@ typedef struct JSJit {
     JSRegRun *br_f;
     JSJitFn *br_fn;
     uint32_t br_pc, br_next;
-    JSValue selfs[14], selfb[14];   /* ... and the builtins they stand for, which a backtrace names */
+    JSValue selfs[15], selfb[15];   /* ... and the builtins they stand for, which a backtrace names */
     /* one object for each regexp literal whose own objects nobody sees; it keeps its bytecode, so `bc` names it. `lits_busy`: one is in use */
     struct { const void *bc; JSContext *ctx; JSValue re; } lits[JIT_LITS];
     uint8_t lits_busy;

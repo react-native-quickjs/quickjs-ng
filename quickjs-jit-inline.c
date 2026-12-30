@@ -1227,7 +1227,7 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
 /* `new Promise(f)`: the engine's JS version of it, built in here together with `f`. JN_NONE: not this time. */
 static uint32_t promise_new(JB *jb, const JJCallee *t, uint32_t *args, int argc, int dst)
 {
-    uint32_t a[3], u;
+    uint32_t a[4], u;
     JJCallee self;
 
     if (t->selffn < 0 || t->extra == NULL || argc != 1 || jb->effect || (jb->inst->fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) ||
@@ -1256,7 +1256,12 @@ static uint32_t promise_new(JB *jb, const JJCallee *t, uint32_t *args, int argc,
     a[2] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_SETTLER, R_TAG, JT_OBJ | JT_NULL, 1, &a[1]));
     if (jb->dead)
         return a[2];
-    return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), u, a, 3, dst, 0, JN_NONE, NULL);
+    if (t->selfargs == 2) {
+        a[3] = jb_obj(jb, jb_call(jb, J_CALL_P, JH_PROMISE_REJECTER, R_TAG, JT_OBJ | JT_NULL, 1, &a[2]));
+        if (jb->dead)
+            return a[3];
+    }
+    return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), u, a, 2 + t->selfargs, dst, 0, JN_NONE, NULL);
 }
 
 static uint32_t call_seen(JB *jb, const JJCall *cf, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor);
@@ -1481,14 +1486,14 @@ static uint32_t super_call(JB *jb, uint32_t callee, uint32_t nt, uint32_t *args,
     return ctor_result(jb, obj, r);
 }
 
-/* Is `n` the function made for a `new Promise` that is built in here? */
+/* Is `n` one of the functions made for a `new Promise` that is built in here? */
 static int is_settler(JB *jb, uint32_t n)
 {
     const JNode *x = jj_at(jb->g, jb_res(jb, n));
 
     if (x->op == J_CHECK_OBJ)
         x = jj_at(jb->g, jb_res(jb, x->in[0]));
-    return x->op == J_CALL_P && x->aux == JH_PROMISE_SETTLER;
+    return x->op == J_CALL_P && (x->aux == JH_PROMISE_SETTLER || x->aux == JH_PROMISE_REJECTER);
 }
 
 uint32_t jb_do_call(JB *jb, uint32_t callee, uint32_t thisv, uint32_t *args, int argc, int dst, int ctor)

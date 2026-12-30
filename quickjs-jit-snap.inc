@@ -430,7 +430,8 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
 /* The iterating methods of arrays, for being built into their caller together with the function they are given. The index loop, the holes
    and the moment the length is read are those of the builtins. `r` is an array made beforehand, as long as `this`. After those `new Promise`: `p` is
    the promise, `r` the function that resolves it, both made beforehand, and `x` is js_jit_promise_fail. And the call of an async function `f` that
-   never waits: `f()` stands for its body alone with what the call was given, `p` is the promise, and `y` is js_jit_promise_done. */
+   never waits: `f()` stands for its body alone with what the call was given, `p` is the promise, and `y` is js_jit_promise_done. The last one is `new Promise` again, for
+   a function that can tell whether it is given one to reject with, `j`. */
 static const char js_jit_self_src[] =
     "(function(x,y){return[function(f){for(var n=this.length,i=0;i<n;i++)if(i in this)f(this[i],i,this)},"
     "function(f){for(var n=this.length,i=0;i<n;i++)if((i in this)&&f(this[i],i,this))return true;return false},"
@@ -450,9 +451,10 @@ static const char js_jit_self_src[] =
     "function(f){for(var i=this.length-1,v;i>=0;i--){v=this[i];if(f(v,i,this))return v}},"
     "function(f){for(var i=this.length-1;i>=0;i--)if(f(this[i],i,this))return i;return -1},"
     "function(f,p,r){try{f(r)}catch(e){x(p,r,e)}return p},"
-    "function(f,p){var v;try{v=f()}catch(e){x(p,null,e);return p}y(p,v);return p}]})";
+    "function(f,p){var v;try{v=f()}catch(e){x(p,null,e);return p}y(p,v);return p},"
+    "function(f,p,r,j){try{f(r,j)}catch(e){x(p,r,e)}return p}]})";
 enum { SELF_FOREACH, SELF_SOME, SELF_EVERY, SELF_FIND, SELF_FINDINDEX, SELF_REDUCE, SELF_MAP, SELF_FILTER, SELF_SORT, SELF_REDUCERIGHT, SELF_FINDLAST, SELF_FINDLASTINDEX,
-       SELF_PROMISE, SELF_ASYNC, SELF_COUNT };
+       SELF_PROMISE, SELF_ASYNC, SELF_PROMISE2, SELF_COUNT };
 
 _Static_assert(SELF_ASYNC == JIT_SELF_ASYNC, "backtraces leave it out");
 
@@ -605,6 +607,8 @@ static void jit_self_name(JSContext *ctx, JSObject *p)
 
     if (k >= 0 && (J->ctx == ctx || J->ctx == NULL) && JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
         J->selfb[k] = jit_keep(ctx->rt, JIT_OBJVAL(p));
+    if (k == SELF_PROMISE && (J->ctx == ctx || J->ctx == NULL) && JS_VALUE_GET_TAG(J->selfb[SELF_PROMISE2]) != JS_TAG_OBJECT)
+        J->selfb[SELF_PROMISE2] = jit_keep(ctx->rt, JIT_OBJVAL(p));
 }
 
 /* Is there something in the function that reads what the call passed? Compiled code never calls such a function directly: every entry into its
@@ -1870,9 +1874,10 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
 
         if (k == SELF_SORT && (t->extra->is_lazy || js_array_cmp_numeric_shape(t->extra)))
             k = -1;                     /* the engine sorts numbers without calling it */
-        /* one that can tell whether it was given a function to reject with gets one from the builtin */
-        if ((k == SELF_PROMISE) != (ctor != 0) || (ctor && (t->extra->arg_count > 1 || js_sees_argc(t->extra))))
+        if ((k == SELF_PROMISE) != (ctor != 0))
             k = -1;
+        else if (k == SELF_PROMISE && (t->extra->arg_count > 1 || js_sees_argc(t->extra)))
+            k = SELF_PROMISE2;          /* it can tell whether it was given a function to reject with */
         if (job->in.nfns != 0 && ((const JSFunctionBytecode *)job->in.fns[0].b)->jit != NULL && (((const JSFunctionBytecode *)job->in.fns[0].b)->jit->selfbits & 8))
             k = -1;
 
@@ -1884,7 +1889,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->selffn = take_fn(ctx, job, s->u.func.function_bytecode, 1);
             c->selfobj = s;
             jit_self_name(ctx, t->fobj);
-            c->selfargs = k == SELF_REDUCE ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
+            c->selfargs = k == SELF_REDUCE || k == SELF_PROMISE2 ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
             c->selfplain = c->selfargs == 1 && k != SELF_SORT && !t->extra->is_lazy && !jit_looks_at_this(t->extra);
             c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
