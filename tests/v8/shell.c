@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <pthread.h>
+#include <unistd.h>
 #include "quickjs.h"
 
 #ifndef countof
@@ -708,6 +709,25 @@ static JSRuntime *new_runtime(void)
     return rt;
 }
 
+/* Settles the promises of Atomics.waitAsync that are due, or if `wait` the next ones that have a timeout. False: there is none of these. */
+static int settle_waits(JSContext *ctx, int wait)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    int64_t left;
+
+    for (;;) {
+        if (JS_SettleAsyncWaits(rt) > 0) {
+            turn(ctx);
+            return 1;
+        }
+        left = JS_NextAsyncWait(rt);
+        if (!wait || left < 0 || left == INT64_MAX || (self != NULL && self->quit))
+            return 0;
+        /* another thread may notify it before */
+        usleep(left < 5000000 ? left / 1000 + 1 : 5000);
+    }
+}
+
 /* Calls $sh[name] until it says that there is no more to do. */
 static void run_timers(JSContext *ctx, const char *name)
 {
@@ -726,6 +746,7 @@ static void run_timers(JSContext *ctx, const char *name)
         }
         JS_FreeValue(ctx, v);
         turn(ctx);
+        more |= settle_waits(ctx, !more);
     } while (more && (self == NULL || !self->quit));
     JS_FreeValue(ctx, sh);
     JS_FreeValue(ctx, g);
