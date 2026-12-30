@@ -966,11 +966,59 @@ static void run_file(const char *file)
     JS_RunJobs(rt, NULL, NULL, NULL);
 }
 
+/* ---- what waits ---- */
+
+static void cb_set_kept(const QJSHostCall *info) { JS_SetContinuationData(rt, JS_DupValue(ctx, info->argv[0])); }
+static void cb_get_kept(const QJSHostCall *info) { info->implicit[0] = JS_GetContinuationData(rt); }
+
+/* `await f()` makes a promise only where somebody can see it, and goes on without a job where none waits. Neither shows in what the host keeps with
+   a continuation, nor in the callers that a trace names: both are as in the same function with the promise in a variable. */
+static void awaited(void)
+{
+    static QJSHostFn set = { .cb = cb_set_kept }, get = { .cb = cb_get_kept };
+
+    global("setKept", make_fn(&set, "setKept", 1));
+    global("getKept", make_fn(&get, "getKept", 0));
+    RUN("var out = [], callees = {"
+        "  returns: async () => 1,"
+        "  sets: async () => { setKept('callee'); },"
+        "  waits: async () => { await null; out.push(getKept()); },"
+        "  setsAndWaits: async () => { setKept('before'); await null; out.push(getKept()); setKept('after'); await 1; out.push(getKept()); },"
+        "  waitsLong: async () => { setKept('long'); await new Promise((f) => Promise.resolve().then(f)); out.push(getKept()); setKept('end'); },"
+        "  throwsAtOnce: async () => { setKept('thrown'); throw new Error('at once'); },"
+        "  throwsLater: async () => { await null; throw new Error('later'); },"
+        "  nested: async () => { setKept('outer'); await callees.setsAndWaits(); out.push(getKept()); await callees.throwsLater(); },"
+        "  plain: () => { setKept('plain'); return 5; },"
+        "  promise: () => { setKept('promise'); return Promise.resolve(5); } };"
+        "async function direct(f) { setKept('caller'); try { await f(); } catch (e) { out.push(e.stack); } out.push(getKept()); await 0; out.push(getKept()); }"
+        "async function apart(f) { setKept('caller'); try { const p = f(); await p; } catch (e) { out.push(e.stack); } out.push(getKept()); await 0; out.push(getKept()); }"
+        "var ways = [direct, apart], results = [[], []]; 0", "0");
+    RUN("var names = Object.keys(callees); 0", "0");
+    /* one after the other, where each may go on at once, and all at the same time */
+    for (int turn = 0; turn < 400; turn++) {
+        for (int way = 0; way < 2; way++) {
+            char text[200];
+
+            if (turn & 1)
+                snprintf(text, sizeof(text), "out = results[%d]; for (const name of names) ways[%d](callees[name]); 0", way, way);
+            else
+                snprintf(text, sizeof(text), "out = results[%d]; ways[%d](callees[names[%d %% names.length]]); 0", way, way, turn / 2);
+            RUN(text, "0");
+            JS_SetContinuationData(rt, JS_UNDEFINED);
+            CHECK(JS_RunJobs(rt, NULL, on_job_error, NULL) >= 0);
+            CHECK(JS_IsUndefined(JS_GetContinuationData(rt)));
+        }
+    }
+    RUN("var one = results[0].map((x) => String(x).replaceAll('direct', 'way').replace(/:\\d+:\\d+/g, '')), two = results[1].map((x) => String(x).replaceAll('apart', 'way').replace(/:\\d+:\\d+/g, ''));"
+        "var at = one.findIndex((x, i) => x !== two[i]); one.length > 1000 && one.length === two.length && at < 0 ? 'same' : at + ': ' + one[at] + ' / ' + two[at]", "same");
+    RUN("one.find((x) => x.includes('later') && x.includes('nested'))", "Error: later\n    at Object.throwsLater (<anonymous>)\n    at async nested (<anonymous>)\n    at async Array.way (<anonymous>)");
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "objects", objects }, { "functions", functions }, { "interceptors", interceptors }, { "jobs", jobs }, { "contexts", contexts },
-        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data },
+        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
     };
     const char *only = getenv("QJS_EMBED_TEST");
     int i;
