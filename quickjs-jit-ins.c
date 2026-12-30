@@ -5,6 +5,9 @@
  * a function, and to decide which functions can run without a frame of the interpreter.
  */
 #include "quickjs-jit.h"
+#if QJS_JIT_DEBUG
+#include <stdlib.h>
+#endif
 
 #if QJS_JIT
 #include "quickjs-jit-build.h"
@@ -299,8 +302,13 @@ int jj_bare(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_t nar
         if (jj_decode(lay, code, len, pc, &s) < 0)
             return 0;
         jj_args_kind(&s, nargs);
-        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)) || (s.op == ROP_special_object && s.v[1] == JJ_NEW_TARGET && !ctor))
+        if (!jj_rw(&s, &q) || (q.step == 1 && !jf_bare(s.op)) || (s.op == ROP_special_object && s.v[1] == JJ_NEW_TARGET && !ctor)) {
+#if QJS_JIT_DEBUG
+            if (getenv("QJS_JIT_BARE") != NULL)
+                fprintf(stderr, "jit: a frame for op %d at %u, step %d, v1 %d\n", s.op, pc, q.step, s.v[1]);
+#endif
             return 0;
+        }
         set |= s.op == ROP_put_arg || s.op == ROP_put_arg_xfer;
         el |= s.op == ROP_get_arg_el || s.op == ROP_apply_arguments || s.op == ROP_init_ctor;
     }
@@ -387,7 +395,7 @@ int jf_rw(const JIns *s, RW *q)
     q->step = s->op == ROP_rest || s->op == ROP_apply_arguments || s->op == ROP_init_ctor || s->op == ROP_get_arg_el ? 2 : 1;
     if (s->op == ROP_special_object && (v[1] == JJ_ARGUMENTS || v[1] == JJ_OWN_ARGUMENTS || v[1] == JJ_ARG_COUNT))
         q->step = 2;
-    if (s->op == ROP_special_object && v[1] == JJ_THIS_FUNC)
+    if (s->op == ROP_special_object && (v[1] == JJ_THIS_FUNC || v[1] == JJ_NULL_PROTO))
         q->step = 0;
     if (s->op == ROP_special_object && (v[1] == JJ_HOME_OBJECT || v[1] == JJ_NEW_TARGET))
         q->step = 3;

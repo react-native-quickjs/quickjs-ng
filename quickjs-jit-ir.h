@@ -517,6 +517,7 @@ typedef struct JJInput {
     int32_t ta_shape[16];           /* that of a typed array with nothing of its own, by class from cls_ta_first, whose length is what the engine
                                        says: the code is thrown away when that ends. -1: unknown */
     int32_t object_shape;           /* that of `{}`; -1: unknown */
+    int32_t null_shape;             /* that of `{ __proto__: null }`, in the same way */
     int32_t asyncfn;                /* one more than the number in fns of the JS version of a call of an async function that never waits; 0: none */
     const void *asyncobj;           /* its function object */
     int32_t result_shape;           /* that of the { value, done } the engine makes; -1: unknown */
@@ -1117,6 +1118,8 @@ typedef struct JJOutput {
 #define JJ_MAPPED_ARGUMENTS 1       /* of one whose elements are the parameters, in sloppy code */
 #define JJ_THIS_FUNC 2              /* the operand of special_object for the function itself, */
 #define JJ_NEW_TARGET 3             /* what `new.target` is, */
+#define JJ_NULL_PROTO 7             /* an empty object without a prototype */
+#define JJ_NEW_NULL 0x10000         /* JH_NEW_OBJECT, in the number of the place: such a one */
 #define JJ_ARG_COUNT 8              /* `arguments.length` where the object itself is not made */
 #define JJ_OWN_ARGUMENTS 9          /* jj_args_kind: JJ_MAPPED_ARGUMENTS where there is no parameter, so its elements are its own; it has `callee` */
 #define JJ_HOME_OBJECT 4            /* and the object its `super` starts from */

@@ -867,7 +867,8 @@ static JSFunctionBytecode *js_jit_innermost(JSRuntime *rt, JSValue *pfunc)
     return co->fns[s->fn];
 }
 
-_Static_assert(OP_SPECIAL_OBJECT_THIS_FUNC == JJ_THIS_FUNC && OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS == JJ_MAPPED_ARGUMENTS, "operand of special_object");
+_Static_assert(OP_SPECIAL_OBJECT_THIS_FUNC == JJ_THIS_FUNC && OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS == JJ_MAPPED_ARGUMENTS &&
+               OP_SPECIAL_OBJECT_NULL_PROTO == JJ_NULL_PROTO, "operand of special_object");
 
 static inline int js_same_value_bits(JSValue a, JSValue b) { return memcmp(&a, &b, sizeof(a)) == 0; }
 
@@ -2948,6 +2949,8 @@ static bool js_jit_new_enters(const JSFunctionBytecode *b)
     return b->regvm_light || (b->jit != NULL && b->jit->bare && !b->jit->wants_nt);
 }
 
+static int jit_unframed(const JSFunctionBytecode *b);
+
 /* Which kind of code can the function have? */
 static void jit_ask(JSRuntime *rt, JSJitFn *jf)
 {
@@ -2962,6 +2965,14 @@ static void jit_ask(JSRuntime *rt, JSJitFn *jf)
     jf->wants_nt = (uint8_t)jit_wants_new_target(rt->regvm_rop_info, b->regvm_code, b->regvm_code + b->regvm_len);
     jf->bare = jf->sup == 2 && jit_framable(b) && 
                jj_bare(&rt->jit->lay, b->regvm_code, (uint32_t)b->regvm_len, b->arg_count, argset, jf->ctor);
+#if QJS_JIT_DEBUG
+    if (js_env("QJS_JIT_BARE") != NULL && !jit_unframed(b)) {
+        char name[64];
+
+        JIT_SAY("jit: %s runs on a frame: sup %d, bare %d, framable %d, light %d, threaded %d\n", JS_AtomGetStrRT(rt, name, sizeof(name), b->func_name),
+                jf->sup, jf->bare, jit_framable(b), b->regvm_light, b->regvm_all_threaded);
+    }
+#endif
 }
 
 /* Only `new` may enter a class constructor. The check for that comes behind the loads of the arguments and of `this`. */

@@ -1065,6 +1065,12 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
             jf_store_reg(jb, in, (uint32_t)v[0], in->xargs != NULL ? jb_i32(jb, (int32_t)in->argc) : jb_node(jb, J_RUN_ARGC, R_I32, JT_INT, jb->run, JN_NONE, JN_NONE, 0));
             return;
         }
+        if (v[1] == JJ_NULL_PROTO) {
+            r = jb_new_object(jb, in, s, 1);
+            if (!jb->g->failed)
+                jf_store_reg(jb, in, (uint32_t)v[0], r);
+            return;
+        }
         if (v[1] == JJ_THIS_FUNC) {
             jf_store_reg(jb, in, (uint32_t)v[0], in->callee);
             return;

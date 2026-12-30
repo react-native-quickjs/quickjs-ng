@@ -800,6 +800,7 @@ static int im_prune(JSImSave *K)
         in->array_shape = -1;
     if (im_shape_no(K, in->object_shape) == 0)
         in->object_shape = -1;
+    in->null_shape = -1;
     if ((e = im_shape_no(K, in->regexp_shape)) == 0 || !im_fact(K, IF_RESH, e, 0, 0))
         in->regexp_shape = -1;
     for (k = 0; k < countof(in->ta_shape); k++)

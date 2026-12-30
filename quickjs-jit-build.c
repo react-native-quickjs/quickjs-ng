@@ -5701,7 +5701,7 @@ int jb_define_known(JB *jb, uint32_t o, uint32_t key, uint32_t v)
 }
 
 /* Is the `{}` made here filled soon, by definitions or a spread whose shapes are known? */
-static int filled_soon(JB *jb, Inst *in, const JIns *s)
+static int filled_soon(Inst *in, const JIns *s, int32_t shape)
 {
     const JJFn *fn = in->fn;
     uint32_t i;
@@ -5713,11 +5713,24 @@ static int filled_soon(JB *jb, Inst *in, const JIns *s)
         if (a->pc <= s->pc || a->pc > s->pc + 100 || a->s.n == 0)
             continue;
         n = &fn->scan->ins[fn->scan->idx[a->pc]];
-        if (((n->op == ROP_define_field || n->op == ROP_define_element) && a->s.w[0].shape == jb->g->in->object_shape && n->v[0] == s->v[0]) ||
-            (a->map != NULL && a->s.w[0].shape == jb->g->in->object_shape && (n->op != ROP_copy_props || n->v[0] == s->v[0])))
+        if (((n->op == ROP_define_field || n->op == ROP_define_element) && a->s.w[0].shape == shape && n->v[0] == s->v[0]) ||
+            (a->map != NULL && a->s.w[0].shape == shape && (n->op != ROP_copy_props || n->v[0] == s->v[0])))
             return 1;
     }
     return 0;
+}
+
+/* The `{}` of the instruction, or with `bare` a `{ __proto__: null }`. */
+uint32_t jb_new_object(JB *jb, Inst *in, const JIns *s, int bare)
+{
+    const int32_t shape = bare ? jb->g->in->null_shape : jb->g->in->object_shape;
+    uint32_t a;
+
+    if (shape >= 0 && filled_soon(in, s, shape) && (a = jb_vobj(jb, (uint32_t)shape, 0)) != JN_NONE)
+        return a;
+    /* the argument tells the places apart that make one */
+    a = jb_num(jb, (((uint64_t)s->pc * 0x9e3779b1u ^ (uint32_t)in->fn->len * 0x85ebca6bu) >> 16 & 511) | (bare ? JJ_NEW_NULL : 0));
+    return jb_call(jb, J_CALL_A, JH_NEW_OBJECT, R_OBJ, JT_OBJ, 1, &a);
 }
 
 /* Private methods: the object has to come from the class of `func`, which its shape says once it was seen. */
@@ -6428,13 +6441,7 @@ static void translate(JB *jb, Inst *in, const JIns *s)
     case ROP_put_element: case ROP_put_element_xfer: put_element(jb, REG(v[0]), REG(v[1]), REG(v[2])); break;
 
     case ROP_new_object:
-        if (jb->g->in->object_shape >= 0 && filled_soon(jb, in, s) && (a = jb_vobj(jb, (uint32_t)jb->g->in->object_shape, 0)) != JN_NONE) {
-            SETR(v[0], a);
-            break;
-        }
-        /* the argument tells the places apart that make one */
-        args[0] = jb_num(jb, ((uint64_t)s->pc * 0x9e3779b1u ^ (uint32_t)in->fn->len * 0x85ebca6bu) >> 16 & 511);
-        SETR(v[0], jb_call(jb, J_CALL_A, JH_NEW_OBJECT, R_OBJ, JT_OBJ, 1, args));
+        SETR(v[0], jb_new_object(jb, in, s, 0));
         break;
     case ROP_object_template: {
         int32_t sh = (uint32_t)v[1] < in->fn->ntmpl ? in->fn->tmpl[v[1]] : -1;

@@ -895,12 +895,14 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
     if (lay->y_cls == NULL)
         return 0;
     if (empty) {
-        if (input->link || l->some || lay->objsite == NULL || input->object_shape < 0)
+        const int32_t from = sh & JJ_NEW_NULL ? input->null_shape : input->object_shape;
+
+        if (input->link || l->some || lay->objsite == NULL || from < 0)
             return 0;
         no = lay->objsite[sh % lay->nobjsite];      /* the argument is the number of the place */
         if (no == 0)
             return 0;
-        s = &input->shapes[input->object_shape];
+        s = &input->shapes[from];
         sh = (uint64_t)(uintptr_t)s->sh;
         cap = *(const uint16_t *)((const char *)lay->y_site + (size_t)no * lay->y_site_size + lay->off_y_pad);
         cap = cap > s->psize ? cap : s->psize;

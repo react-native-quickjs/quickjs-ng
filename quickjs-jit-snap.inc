@@ -634,11 +634,12 @@ static int jit_reads_args(const JSFunctionBytecode *b)
 static int jit_counts_args(const JSFunctionBytecode *b)
 {
     const JSRegRopInfo *info = b->realm->rt->regvm_rop_info;
+    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len;
 
-    return regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_special_object) || regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_rest) ||
-           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_get_arg_el) ||
-           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_apply_arguments) ||
-           regvm_code_has_op(info, b->regvm_code, b->regvm_len, ROP_init_ctor);
+    for (; p < end; p += 1 + regvm_rop_wsize(info, *p))
+        if (*p == ROP_rest || *p == ROP_get_arg_el || *p == ROP_apply_arguments || *p == ROP_init_ctor || (*p == ROP_special_object && p[3] != JJ_NULL_PROTO))
+            return 1;
+    return 0;
 }
 
 /* `match` and `replace` with /g start at 0 and leave 0. */
@@ -921,7 +922,7 @@ static int jit_makes(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
             return 0;
         if (*p == ROP_return || *p == ROP_tail_call || *p == ROP_tail_call_method)
             r = (r & 4) | 1;
-        else if (*p == ROP_special_object && !cls)
+        else if (*p == ROP_special_object && !cls && p[3] != JJ_NULL_PROTO)
             return 0;               /* it may ask whether it was called by `new` */
         else if (*p == ROP_special_object && p[3] == JJ_NEW_TARGET)
             r |= 4;
@@ -2473,6 +2474,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     in->global_obj = JS_VALUE_GET_OBJ(ctx->global_obj);
     in->array_shape = take_shape(ctx, job, ctx->array_shape);
     in->object_shape = take_shape(ctx, job, ctx->object_shape);
+    in->null_shape = take_shape(ctx, job, ctx->null_shape);
     in->regexp_shape = take_shape(ctx, job, ctx->regexp_shape);
     memset(in->ta_shape, 0xff, sizeof(in->ta_shape));
     in->result_shape = -1;

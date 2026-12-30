@@ -2111,6 +2111,7 @@ struct JSContext {
        moves on (a spread that adopts its source's shape does at once) and
        every new object rebuilds and rehashes it. */
     JSShape *object_shape;
+    JSShape *null_shape;    /* that of an empty object without a prototype */
     JSShape *closure_shape[8];
 #if QJS_JIT
     /* Array.prototype and the prototype of its iterators while both are as the engine made them, and the two objects behind the latter while no
@@ -10341,6 +10342,8 @@ static void js_context_mark(JSRuntime *rt, JSContext *ctx,
     if (ctx->settle_shape)
         mark_func(rt, &ctx->settle_shape->header);
 
+    if (ctx->null_shape)
+        mark_func(rt, &ctx->null_shape->header);
     if (ctx->object_shape)
         mark_func(rt, &ctx->object_shape->header);
 
@@ -10483,6 +10486,7 @@ static void js_release_context(JSContext *ctx)
 
     js_free_shape_null(ctx->rt, ctx->array_shape);
     js_free_shape_null(ctx->rt, ctx->promise_shape);
+    js_free_shape_null(ctx->rt, ctx->null_shape);
     js_free_shape_null(ctx->rt, ctx->object_shape);
     js_free_shape_null(ctx->rt, ctx->arguments_shape);
     js_free_shape_null(ctx->rt, ctx->mapped_arguments_shape);
@@ -143452,6 +143456,10 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
         JSShape *osh = find_hashed_shape_proto(ctx->rt, oproto);
         ctx->object_shape = osh ? js_dup_shape(osh) : js_new_shape(ctx, oproto);
         if (!ctx->object_shape)
+            return -1;
+        osh = find_hashed_shape_proto(ctx->rt, NULL);
+        ctx->null_shape = osh ? js_dup_shape(osh) : js_new_shape(ctx, NULL);
+        if (!ctx->null_shape)
             return -1;
     }
     if (js_new_shape_with(ctx, &ctx->arguments_shape,

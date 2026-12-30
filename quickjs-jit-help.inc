@@ -3385,18 +3385,19 @@ static JSValue JJ_CC jh_new_object(JSContext *ctx, uint64_t place)
 {
     uint16_t *slot = &ctx->rt->jit->objsite[place % countof(ctx->rt->jit->objsite)];
     YNursery *yn = ctx->rt->nursery;
+    JSShape *sh = place & JJ_NEW_NULL ? ctx->null_shape : ctx->object_shape;
     YSite *ys;
     JSValue r;
     int young = 1;
 
     if (unlikely(yn == NULL))
-        return js_new_plain_object_ex(ctx, js_dup_shape(ctx->object_shape), 0, 0);
+        return js_new_plain_object_ex(ctx, js_dup_shape(sh), 0, 0);
     if (unlikely(*slot == 0) && yn->site_n < countof(yn->site))
         *slot = (uint16_t)yn->site_n++;
     ys = &yn->site[*slot];
     if (unlikely(ys->pre) && *slot != 0 && (++ys->tick & 63))
         young = 0;
-    r = js_new_plain_object_ex(ctx, js_dup_shape(ctx->object_shape), *slot != 0 ? ys->pad : 0, young);
+    r = js_new_plain_object_ex(ctx, js_dup_shape(sh), *slot != 0 ? ys->pad : 0, young);
     if (likely(JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) && Y_YOUNG(JS_VALUE_GET_OBJ(r)) && *slot != 0) {
         uint32_t *si = (uint32_t *)JS_VALUE_GET_OBJ(r);
 

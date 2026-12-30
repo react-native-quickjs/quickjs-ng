@@ -301,6 +301,7 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v);
 uint32_t jb_get_private(JB *jb, uint32_t o, uint32_t key);
 void jb_put_private(JB *jb, uint32_t o, uint32_t key, uint32_t v, int define);
 void jb_check_brand(JB *jb, uint32_t o, uint32_t func);
+uint32_t jb_new_object(JB *jb, Inst *in, const JIns *s, int bare);
 void jb_init_fields(JB *jb, uint32_t func, uint32_t o);
 int jb_body(JB *jb, Inst *in, uint32_t start_pc);
 uint32_t jb_split(JB *jb, uint32_t cond, uint32_t *taken);
