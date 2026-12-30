@@ -24084,7 +24084,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                     uint32_t idx = __JS_AtomToUInt32(prop);
                     if (idx < p->u.array.count &&
                         !(p->holey &&
-                          js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                          js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
                         /* we avoid duplicating the code */
                         return JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), idx);
                     } else if (is_typed_array(p->class_id)) {
@@ -24101,7 +24101,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                 }
             } else if (js_array_is_frozen(p)) {
                 if (__JS_AtomIsTaggedInt(prop) && __JS_AtomToUInt32(prop) < js_array_held(p))
-                    return js_dup(JS_ARR_VALS(p)[__JS_AtomToUInt32(prop)]);
+                    return js_dup(JS_ARR_VALS_RD(p)[__JS_AtomToUInt32(prop)]);
             } else {
                 const JSClassExoticMethods *em = ctx->rt->class_array[p->class_id].exotic;
                 if (em) {
@@ -24565,7 +24565,7 @@ static int __exception JS_GetOwnPropertyNamesInternal(JSContext *ctx,
                 len = p->u.array.count;
                 if (unlikely(p->holey)) {
                     for(i = 0; i < len; i++) {
-                        if (js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+                        if (js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
                             continue;
                         tab_atom[num_index].atom = __JS_AtomFromUInt32(i);
                         if (tab_atom[num_index].atom == JS_ATOM_NULL) {
@@ -24732,7 +24732,7 @@ retry:
                 idx = __JS_AtomToUInt32(prop);
                 if (idx < p->u.array.count &&
                     !(p->holey &&
-                      js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                      js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
                     if (desc) {
                         desc->flags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE |
                             JS_PROP_CONFIGURABLE;
@@ -24752,7 +24752,7 @@ retry:
                     desc->flags = JS_PROP_ENUMERABLE;
                     desc->getter = JS_UNDEFINED;
                     desc->setter = JS_UNDEFINED;
-                    desc->value = js_dup(JS_ARR_VALS(p)[__JS_AtomToUInt32(prop)]);
+                    desc->value = js_dup(JS_ARR_VALS_RD(p)[__JS_AtomToUInt32(prop)]);
                 } else if (flags_only) {
                     *pflags = JS_PROP_ENUMERABLE;
                 }
@@ -25046,7 +25046,7 @@ static bool js_get_fast_array_element(JSContext *ctx, JSObject *p,
         }
     case JS_CLASS_ARGUMENTS:
         if (unlikely(idx >= p->u.array.count)) return false;
-        *pval = js_dup(JS_ARR_VALS(p)[idx]);
+        *pval = js_dup(JS_ARR_VALS_RD(p)[idx]);
         return true;
     case JS_CLASS_MAPPED_ARGUMENTS:
         if (unlikely(idx >= p->u.array.count)) return false;
@@ -25618,7 +25618,7 @@ static int set_array_length(JSContext *ctx, JSObject *p, JSValue val,
         } else if (len < old_len) {
             for(i = len; i < old_len; i++) {
                 if (unlikely(p->holey) &&
-                    js_array_slot_is_hole(JS_ARR_VALS(p)[i])) {
+                    js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i])) {
                     if (--p->u.array.hole_count == 0)
                         p->holey = 0;
                 }
@@ -26420,7 +26420,7 @@ static int js_array_store_hole_gap(JSContext *ctx, JSObject *p, uint32_t idx,
 
 static void js_array_fill_hole(JSObject *p, uint32_t idx, JSValue val)
 {
-    assert(p->holey && js_array_slot_is_hole(JS_ARR_VALS(p)[idx]));
+    assert(p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]));
     JS_ARR_VALS(p)[idx] = val;
     if (--p->u.array.hole_count == 0)
         p->holey = 0;
@@ -26436,7 +26436,7 @@ static bool js_array_try_repack(JSObject *p)
     }
     count = p->u.array.count;
     for (i = 0; i < count; i++)
-        if (js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+        if (js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
             return false;
     p->u.array.hole_count = 0;
     p->holey = 0;
@@ -26628,7 +26628,7 @@ retry:
                     uint32_t idx = __JS_AtomToUInt32(prop);
                     if (idx < p1->u.array.count &&
                         !(p1->holey &&
-                          js_array_slot_is_hole(JS_ARR_VALS(p1)[idx]))) {
+                          js_array_slot_is_hole(JS_ARR_VALS_RD(p1)[idx]))) {
                         if (unlikely(p == p1))
                             return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val, flags);
                         else
@@ -26890,7 +26890,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 return add_fast_array_element(ctx, p, val, flags);
             }
             if (unlikely(p->holey) &&
-                js_array_slot_is_hole(JS_ARR_VALS(p)[idx])) {
+                js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx])) {
                 if (unlikely(!js_array_can_fill_hole_fast(ctx, p)))
                     goto slow_path;
                 js_array_fill_hole(p, idx, val);
@@ -27166,7 +27166,7 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
                             goto convert_to_array;
                         if (idx < p->u.array.count) {
                             assert(p->holey &&
-                                   js_array_slot_is_hole(JS_ARR_VALS(p)[idx]));
+                                   js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]));
                             js_array_fill_hole(p, idx, js_dup(val));
                             return true;
                         }
@@ -28599,7 +28599,7 @@ int JS_DefineProperty(JSContext *ctx, JSValueConst this_obj,
                 idx = __JS_AtomToUInt32(prop);
                 if (idx < p->u.array.count &&
                     !(p->holey &&
-                      js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                      js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
                     prop_flags = get_prop_flags(flags, JS_PROP_C_W_E);
                     if (prop_flags != JS_PROP_C_W_E)
                         goto convert_to_slow_array;
@@ -35885,7 +35885,7 @@ static __exception int js_for_in_next(JSContext *ctx, JSValue *sp)
                 JSObject *ao = JS_VALUE_GET_OBJ(it->obj);
                 if (ao->class_id == JS_CLASS_ARRAY && ao->fast_array &&
                     it->idx <= (uint32_t)ao->u.array.count && JS_ARR_GENERIC(ao) &&
-                    !js_array_slot_is_hole(JS_ARR_VALS(ao)[it->idx - 1]))
+                    !js_array_slot_is_hole(JS_ARR_VALS_RD(ao)[it->idx - 1]))
                     break;
                 /* no prototype has an enumerable key (build_for_in_iterator), so a hole is no key, also where a prototype has a
                    property of that index */
@@ -36194,10 +36194,10 @@ static __exception int js_for_of_next(JSContext *ctx, JSValue *sp, int offset, b
 #if QJS_PACKED_ARRAYS
 static inline JSValue js_arr_elem_dup(JSObject *p, uint32_t i)
 {
-    return JS_ARR_GENERIC(p) ? js_dup(JS_ARR_VALS(p)[i]) : js_arr_packed_get(p, i);
+    return JS_ARR_GENERIC(p) ? js_dup(JS_ARR_VALS_RD(p)[i]) : js_arr_packed_get(p, i);
 }
 #else
-#define js_arr_elem_dup(p, i) js_dup(JS_ARR_VALS(p)[i])
+#define js_arr_elem_dup(p, i) js_dup(JS_ARR_VALS_RD(p)[i])
 #endif
 /* A for-of or an array destructuring over a pristine Array keeps no iterator object: the iterator slot holds the array, the `next` slot a
    JS_TAG_CATCH_OFFSET marker, and the loop's control entry (its pc field) the next index. Whether `return` could run at a close: any object on the
@@ -36498,11 +36498,11 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
             }
             ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
 
-            if (likely(ap->fast_array && idx < ap->u.array.count && (!ap->holey || !js_array_slot_is_hole(JS_ARR_VALS(ap)[idx])))) {
+            if (likely(ap->fast_array && idx < ap->u.array.count && (!ap->holey || !js_array_slot_is_hole(JS_ARR_VALS_RD(ap)[idx])))) {
 #if QJS_PACKED_ARRAYS
-                value = JS_ARR_GENERIC(ap) ? js_dup(JS_ARR_VALS(ap)[idx]) : js_arr_packed_get(ap, idx);
+                value = JS_ARR_GENERIC(ap) ? js_dup(JS_ARR_VALS_RD(ap)[idx]) : js_arr_packed_get(ap, idx);
 #else
-                value = js_dup(JS_ARR_VALS(ap)[idx]);
+                value = js_dup(JS_ARR_VALS_RD(ap)[idx]);
 #endif
                 e->pc = idx + 1;
                 done = 0;
@@ -37003,7 +37003,7 @@ static __exception int js_append_enumerate(JSContext *ctx, JSValue *sp)
                 }
                 if (src->holey)
                     for (k = 0; k < src_count; k++)
-                        if (js_array_slot_is_hole(JS_ARR_VALS(dst)[pos + k]))
+                        if (js_array_slot_is_hole(JS_ARR_VALS_RD(dst)[pos + k]))
                             JS_ARR_VALS(dst)[pos + k] = JS_UNDEFINED;
                 for (k = src_count; k < count32; k++)
                     JS_ARR_VALS(dst)[pos + k] = JS_UNDEFINED;
@@ -38635,8 +38635,8 @@ static JSValue js_u3_el_recv(JSContext *ctx, JSStackFrame *sf,
 
         if (likely(p->class_id == JS_CLASS_ARRAY &&
                    idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                   !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
-            val = js_dup(JS_ARR_VALS(p)[idx]);
+                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+            val = js_dup(JS_ARR_VALS_RD(p)[idx]);
             JS_FreeValue(ctx, key);
             return val;
         }
@@ -46400,7 +46400,7 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
             return 0;
         o = JS_VALUE_GET_OBJ(this_obj);
         if (!js_array_end_in_place(ctx, o) || o->u.array.count == 0 ||
-            (o->holey && js_array_slot_is_hole(JS_ARR_VALS(o)[o->u.array.count - 1])))
+            (o->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(o)[o->u.array.count - 1])))
             return 0;
         *pret = JS_ARR_VALS(o)[--o->u.array.count];
         o->prop[0].u.value = js_int32(o->u.array.count);
@@ -61504,8 +61504,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
                     if (likely(p->class_id == JS_CLASS_ARRAY &&
                                idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
-                        val = js_dup(JS_ARR_VALS(p)[idx]);
+                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                        val = js_dup(JS_ARR_VALS_RD(p)[idx]);
                         JS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
                         sp--;
@@ -61565,7 +61565,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                            !js_array_slot_is_hole(
                                JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
                                    JS_VALUE_GET_INT(var_buf[idx])]))) {
-                    val = js_dup(JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
+                    val = js_dup(JS_ARR_VALS_RD(JS_VALUE_GET_OBJ(sp[-1]))[
                                          JS_VALUE_GET_INT(var_buf[idx])]);
                 } else {
                     sf->cur_pc = pc;
@@ -61600,7 +61600,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                            !js_array_slot_is_hole(
                                JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
                                    JS_VALUE_GET_INT(arg_buf[idx])]))) {
-                    val = js_dup(JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
+                    val = js_dup(JS_ARR_VALS_RD(JS_VALUE_GET_OBJ(sp[-1]))[
                                          JS_VALUE_GET_INT(arg_buf[idx])]);
                 } else {
                     sf->cur_pc = pc;
@@ -61624,8 +61624,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
                     if (likely(p->class_id == JS_CLASS_ARRAY &&
                                idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
-                        sp[-1] = js_dup(JS_ARR_VALS(p)[idx]);
+                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                        sp[-1] = js_dup(JS_ARR_VALS_RD(p)[idx]);
                         BREAK;
                     }
                     if (js_get_fast_array_element(ctx, p, idx, &val)) {
@@ -61684,7 +61684,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         p = JS_VALUE_GET_OBJ(sp[-3]);
                         if (likely(p->class_id == JS_CLASS_ARRAY &&
                                    idx < (uint32_t)p->u.array.count && JS_ARR_GENERIC(p) &&
-                                   !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
                             set_value(ctx, &JS_ARR_VALS(p)[idx], val);
                             JS_FreeValue(ctx, sp[-3]);
                             sp -= 3;
@@ -61746,7 +61746,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         p = JS_VALUE_GET_OBJ(obj);
                         if (likely(p->class_id == JS_CLASS_ARRAY &&
                                    idx < (uint32_t)p->u.array.count && JS_ARR_GENERIC(p) &&
-                                   !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
                             set_value(ctx, &JS_ARR_VALS(p)[idx], val);
                             sp -= 2;
                             BREAK;
@@ -118185,9 +118185,9 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
         p->fast_array &&
         !p->holey && JS_ARR_GENERIC(p) &&
         len == p->u.array.count) {
-        js_dup_values(tab, JS_ARR_VALS(p), len);
+        js_dup_values(tab, JS_ARR_VALS_RD(p), len);
     } else if (js_array_is_frozen(p) && len == js_array_held(p)) {
-        js_dup_values(tab, JS_ARR_VALS(p), len);
+        js_dup_values(tab, JS_ARR_VALS_RD(p), len);
     } else if (p->class_id == JS_CLASS_MAPPED_ARGUMENTS &&
                p->fast_array &&
                len == p->u.array.count) {
@@ -118306,7 +118306,7 @@ static JSValue js_function_apply(JSContext *ctx, JSValueConst this_val,
             uint32_t i;
             len = ap->u.array.count;
             for (i = 0; i < len; i++)
-                buf[i] = js_dup(JS_ARR_VALS(ap)[i]);
+                buf[i] = js_dup(JS_ARR_VALS_RD(ap)[i]);
             if (magic & 1)
                 ret = JS_CallConstructor2(ctx, this_val, this_arg, len, vc(buf));
             else
@@ -119217,7 +119217,7 @@ static int JS_CopySubArray(JSContext *ctx,
                 }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to - j],
-                              js_dup(JS_ARR_VALS(p)[from - j]));
+                              js_dup(JS_ARR_VALS_RD(p)[from - j]));
                 }
             } else {
                 l = min_int64(l, len - from);
@@ -119228,7 +119228,7 @@ static int JS_CopySubArray(JSContext *ctx,
                 }
                 for(j = 0; j < l; j++) {
                     set_value(ctx, &JS_ARR_VALS(p)[to + j],
-                              js_dup(JS_ARR_VALS(p)[from + j]));
+                              js_dup(JS_ARR_VALS_RD(p)[from + j]));
                 }
             }
             i += l;
@@ -119834,7 +119834,7 @@ static int js_concat_direct_spread(JSContext *ctx, JSObject *p, int64_t n,
         /* what it lacks its prototypes lack too */
         if (q->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) || !ctx->std_array_prototype || n + len > INT32_MAX)
             return 0;
-        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS(q)[have - 1]); have--)
+        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS_RD(q)[have - 1]); have--)
             ;
         if (have == 0)
             return 1;                   /* the length comes last */
@@ -121360,7 +121360,7 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
         }
         /* holes elsewhere are no hindrance: they stay in place, or move along with the others */
         if (p->class_id == JS_CLASS_ARRAY && p->holey && js_array_end_in_place(ctx, p) && p->u.array.count > 0 &&
-            !js_array_slot_is_hole(JS_ARR_VALS(p)[shift ? 0 : p->u.array.count - 1])) {
+            !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[shift ? 0 : p->u.array.count - 1])) {
             count32 = p->u.array.count - 1;
             arrp = JS_ARR_VALS(p);
             res = arrp[shift ? 0 : count32];
@@ -121706,7 +121706,7 @@ static int js_slice_with_holes(JSContext *ctx, JSObject *p, JSObject *ap, int64_
     case JS_CLASS_ARRAY:
         if (!JS_ARR_GENERIC(p) || p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) || !ctx->std_array_prototype)
             return 0;
-        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS(p)[start + have - 1]); have--)
+        for (; have > 0 && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[start + have - 1]); have--)
             ;
         break;
     case JS_CLASS_ARGUMENTS: case JS_CLASS_MAPPED_ARGUMENTS:
@@ -123141,7 +123141,7 @@ static JSValue js_array_iterator_next(JSContext *ctx, JSValueConst this_val,
                 val = js_arr_packed_get(ap, i2);
             else
 #endif
-            val = js_dup(JS_ARR_VALS(ap)[i2]);
+            val = js_dup(JS_ARR_VALS_RD(ap)[i2]);
             if (it->kind == JS_ITERATOR_KIND_VALUE)
                 return val;
             {

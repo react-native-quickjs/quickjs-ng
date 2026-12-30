@@ -4150,7 +4150,7 @@ static int jit_for_in_next(JSContext *ctx, JSValue ev, JSValue *name, JSValue *d
             *done = JS_TRUE;
             return 1;
         }
-        if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || i >= p->u.array.count || !JS_ARR_GENERIC(p) || js_array_slot_is_hole(JS_ARR_VALS(p)[i]))
+        if (p->class_id != JS_CLASS_ARRAY || !p->fast_array || i >= p->u.array.count || !JS_ARR_GENERIC(p) || js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
             return 0;
         v = js_index_to_string(ctx, i);
         if (JS_IsException(v)) {

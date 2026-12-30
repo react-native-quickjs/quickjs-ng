@@ -2077,7 +2077,7 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
         return JS_UNINITIALIZED;
     ctx->interrupt_counter--;
     for (i = 0; i < n; i++)
-        v[i] = js_dup(JS_ARR_VALS(p)[i]);
+        v[i] = js_dup(JS_ARR_VALS_RD(p)[i]);
     r = js_jit_construct(ctx, co, (JSValue)new_target, v, (int)n);
     while (n != 0)
         JS_FreeValue(ctx, v[--n]);

@@ -2462,11 +2462,11 @@ static uint8_t *REGVM_CC regvm_s_ROP_get_element(uint8_t *ip, JSValue *fr, JSReg
 
                     if (likely(p->class_id == JS_CLASS_ARRAY &&
                                idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS(p)[idx]))) {
+                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
 #ifdef QJS_REGVM_COUNT
                         js_regvm_elem[0]++;
 #endif
-                        val = js_dup(JS_ARR_VALS(p)[idx]);
+                        val = js_dup(JS_ARR_VALS_RD(p)[idx]);
                     } else if (js_get_fast_array_element(ctx, p, idx, &val)) {
                         /* the remaining fast classes: arguments, mapped
                            arguments and the typed arrays */
