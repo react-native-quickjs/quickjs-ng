@@ -679,6 +679,42 @@ void jf_hand_over(JB *jb)
     jb->dead = 1;
 }
 
+/* An `await`: the function stays in this code when it may go on at once, and is parked when not. */
+static void go_on(JB *jb, Inst *in, const JIns *s)
+{
+    enum { MOST = 6 };                  /* the code behind each is there once more in what is made for going on after an earlier one */
+    uint32_t r, wait, total = in->fn->nenv, *env;
+
+    if (jb->run == JN_NONE || in->parent != NULL || in->ctl != NULL || in->fin != NULL || jb->awaits == MOST || jb->effect) {
+        jf_hand_over(jb);
+        return;
+    }
+    jb->awaits++;
+    r = jb_tag(jb, in->env[s->v[0]]);
+    r = jb_call(jb, J_CALL_P, JH_AWAIT, R_TAG, JT_ALL, 1, &r);
+    env = jj_alloc_raw(jb->g->a, total * sizeof(uint32_t) + 4);
+    if (env == NULL) {
+        jb_fail(jb, "memory");
+        return;
+    }
+    memcpy(env, in->env, total * sizeof(uint32_t));
+    {
+        uint32_t on = jb_split(jb, jb_node(jb, J_TAGCMP, R_BOOL, JT_BOOL, r, JN_NONE, JN_NONE, JJ_TAG_UNINIT), &wait);
+
+        if (jb->g->failed)
+            return;
+        jb_enter(jb, wait);
+        jb->g->b.v[wait].cold = 1;
+        jf_hand_over(jb);
+        if (jb->g->failed)
+            return;
+        jb->dead = 0;
+        memcpy(in->env, env, total * sizeof(uint32_t));
+        jb_enter(jb, on);
+    }
+    jf_store_reg(jb, in, (uint32_t)s->v[1], jb_node(jb, J_UNHOLE, R_TAG, JT_ANY, r, JN_NONE, JN_NONE, 0));
+}
+
 /*
  * Entering a finally block. The block ends by going back to where it was entered, so it is translated once for each of those places, as if
  * it stood there; the handlers' way into it is taken in the interpreter only.
@@ -1155,7 +1191,10 @@ void jf_translate(JB *jb, Inst *in, const JIns *s)
         jb_raw(jb, J_RETURN, R_NONE, 0, r, JN_NONE, JN_NONE, 0);        /* not reached: the instruction always throws */
         jb->cur = JN_NONE;
         return;
-    case ROP_return_async: case ROP_yield: case ROP_yield_star: case ROP_await: case ROP_initial_yield:
+    case ROP_await:
+        go_on(jb, in, s);
+        return;
+    case ROP_return_async: case ROP_yield: case ROP_yield_star: case ROP_initial_yield:
         jf_hand_over(jb);
         return;
     case ROP_finally_enter: enter_finally(jb, in, s); return;

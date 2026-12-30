@@ -1208,6 +1208,7 @@ struct JSRuntime {
     int kept_count, kept_size;
     bool host_ends_jobs; /* JS_SetHostEndsJobs: only JS_EndJob lets them go */
     int job_depth; /* the jobs and evaluations that run: a call that returns to the embedder is a job of its own when there is none */
+    int await_on;  /* how often the coroutine that runs may still go on at an `await` without a job of its own (js_await_now) */
 
     bool module_normalize_has_attr;
     union {
@@ -6971,12 +6972,29 @@ static inline void js_jobs_ahead(JSRuntime *rt)
 static JSValue js_host_job(JSContext *ctx, JSJobEntry *e);
 #endif
 
+/* So often a coroutine goes on in one job, before the embedder gets control again. */
+#define JS_AWAIT_BUDGET 1024
+
+/* Is this the job of a coroutine that goes on, with nothing below it but the embedder? */
+static inline bool js_job_resumes(JSRuntime *rt, const JSJobEntry *e)
+{
+    if (rt->job_depth != 0 || JS_QUIET(rt))
+        return false;
+#if JS_ENABLE_DEBUGGER
+    if (unlikely(e->ctx->debug_exception != NULL || e->ctx->debug_trace != NULL))
+        return false;
+#endif
+    return e->kind == JS_JOB_AWAIT || (e->kind == JS_JOB_REACTION && JS_VALUE_GET_TAG(e->argv[JR_RESOLVE]) == JS_TAG_INT &&
+                                       JS_VALUE_GET_INT(e->argv[JR_RESOLVE]) == JR_GEN_AWAIT);
+}
+
 /* Runs a job that was taken off its queue, and frees it. */
 static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
 {
     JSContext *ctx = e->ctx;
     JSValue res;
     int i, ret;
+    const int await_on = rt->await_on;
     bool kept = false;
 #if QJS_EMBED
     JSValue data = rt->embed.continuation;
@@ -6984,6 +7002,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
     rt->embed.continuation = js_dup(e->continuation);
 #endif
 
+    rt->await_on = js_job_resumes(rt, e) ? JS_AWAIT_BUDGET : 0;
     rt->job_depth++;
     if (e->kind == JS_JOB_REACTION) {
 #if QJS_EMBED
@@ -7035,6 +7054,7 @@ static int js_run_job(JSRuntime *rt, JSJobEntry *e, JSContext **pctx)
         res = f(ctx, e->argc, vc(e->argv));
     }
     rt->job_depth--;
+    rt->await_on = await_on;
     if (!kept) {
         for (i = 0; i < e->argc; i++)
             JS_FreeValue(ctx, e->argv[i]);
@@ -63949,6 +63969,35 @@ static JSValue js_await_resolve(JSContext *ctx, JSValueConst outer, JSValueConst
     return js_promise_resolve(ctx, ctx->promise_ctor, 1, &value, 0);
 }
 
+/* An `await` of `v` in the coroutine that runs. When no job waits and the outcome is there, the one that this `await` would queue is the very
+   next to run, and there is nothing below the coroutine but the end of its own job: it goes on at once with *pres, which is borrowed. */
+static bool js_await_now(JSContext *ctx, JSValueConst v, JSValueConst *pres)
+{
+    JSRuntime *rt = ctx->rt;
+
+    if (rt->await_on == 0 || rt->job_first != NULL || rt->kept_count != 0 || JS_PROMISES_WATCHED(rt))
+        return false;
+#if QJS_EMBED
+    if (ctx->job_queue != NULL)
+        return false;
+#endif
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
+        JSObject *p = JS_VALUE_GET_OBJ(v);
+
+        if (p->class_id == JS_CLASS_PROMISE) {
+            if (p->u.promise.state != JS_PROMISE_FULFILLED || !js_promise_is_itself(ctx, v))
+                return false;
+            p->u.promise.is_handled = true;
+            v = p->u.promise.u.result;
+        } else if (!js_settles_at_once(ctx, v)) {
+            return false;
+        }
+    }
+    rt->await_on--;
+    *pres = v;
+    return true;
+}
+
 /* The entry with which the function waits, with nothing in it but the function. */
 static JSJobEntry *js_async_function_wait(JSContext *ctx, JSAsyncFunctionData *s)
 {
@@ -64019,6 +64068,7 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             /* a closure that is still used holds the frame while its variables are in there, and with it every other local */
             js_async_function_terminate(ctx->rt, s);
         } else {
+            JSValueConst now;
             JSValue promise;
             JSJobEntry *e;
 
@@ -64032,6 +64082,12 @@ static bool js_async_function_resume(JSContext *ctx, JSAsyncFunctionData *s)
             }
 #endif
             JS_FreeValue(ctx, func_ret); /* not used */
+            if (js_await_now(ctx, value, &now)) {
+                s->func_state.frame.cur_sp[-1] = js_dup(now);
+                s->func_state.throw_flag = false;
+                JS_FreeValue(ctx, value);
+                goto again;
+            }
             if (js_settles_at_once(ctx, value)) {
                 /* nobody sees the settled promise this would make: the function goes on in a job as if there were one */
                 e = js_async_function_wait(ctx, s);
@@ -64168,6 +64224,8 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
     JSAsyncFunctionData *s;
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(func_obj)->u.func.function_bytecode;
     size_t room;
+    int await_on;
+    bool ok;
 
     ctx = b->realm; /* the promise is one of the function's realm, not of the caller's */
     if (unlikely(b->is_lazy) && async_func_body(ctx, b))
@@ -64222,7 +64280,12 @@ static JSValue js_async_function_call(JSContext *ctx, JSValueConst func_obj,
        already know its owning coroutine to root captured locals */
     s->func_state.frame.cur_gc_obj = &s->header;
 
-    if (!js_async_function_resume(ctx, s))
+    /* the caller goes on when the function waits */
+    await_on = ctx->rt->await_on;
+    ctx->rt->await_on = 0;
+    ok = js_async_function_resume(ctx, s);
+    ctx->rt->await_on = await_on;
+    if (!ok)
         goto fail;
 
     js_async_function_free(ctx->rt, s);
@@ -64412,6 +64475,7 @@ static void js_async_generator_resume_next(JSContext *ctx,
 {
     JSAsyncGeneratorRequest *next;
     JSValue func_ret, value;
+    JSValueConst now;
 
     for(;;) {
         bool start = s->state == JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
@@ -64507,6 +64571,12 @@ static void js_async_generator_resume_next(JSContext *ctx,
                     JS_FreeValue(ctx, value);
                     break;
                 case FUNC_RET_AWAIT:
+                    if (js_await_now(ctx, value, &now)) {
+                        s->func_state.frame.cur_sp[-1] = js_dup(now);
+                        s->func_state.throw_flag = false;
+                        JS_FreeValue(ctx, value);
+                        continue;
+                    }
                     ret = js_async_generator_await(ctx, s, value);
                     JS_FreeValue(ctx, value);
                     if (ret < 0) {
@@ -64608,7 +64678,12 @@ static JSValue js_async_generator_next(JSContext *ctx, JSValueConst this_val,
     req->resolving_funcs[1] = resolving_funcs[1];
     list_add_tail(&req->link, &s->queue);
     if (s->state != JS_ASYNC_GENERATOR_STATE_EXECUTING) {
+        /* the caller goes on when the generator waits */
+        const int await_on = ctx->rt->await_on;
+
+        ctx->rt->await_on = 0;
         js_async_generator_resume_next(ctx, s);
+        ctx->rt->await_on = await_on;
     }
     return promise;
  fail:

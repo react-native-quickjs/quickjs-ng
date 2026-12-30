@@ -156,6 +156,7 @@ typedef struct JB {
     uint8_t small;                  /* the instruction being built seldom runs */
     uint32_t snap_pre, snap_pos;    /* of the current instruction, once made */
     int effect;                     /* the current instruction did something that shows */
+    int awaits;                     /* those behind which the code goes on */
     int dirty;                      /* an assumption may have broken since the last PATCH */
     int dead;                       /* the current block ended in an exit */
     int loop, depth;
