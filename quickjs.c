@@ -116796,6 +116796,23 @@ static JSValue js_object_getOwnPropertyNames(JSContext *ctx, JSValueConst this_v
 static JSValue js_object_getOwnPropertySymbols(JSContext *ctx, JSValueConst this_val,
                                              int argc, JSValueConst *argv)
 {
+#if QJS_REGVM
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_OBJECT) {
+        const JSObject *p = JS_VALUE_GET_OBJ(argv[0]);
+
+        if ((!p->is_exotic || p->class_id == JS_CLASS_ARRAY) && p->shape->prop_count <= 32) {
+            /* most objects have none */
+            const JSShapeProperty *prs = get_shape_prop(p->shape);
+            uint32_t i;
+
+            for (i = 0; i < p->shape->prop_count; i++)
+                if (prs[i].atom != JS_ATOM_NULL && !__JS_AtomIsTaggedInt(prs[i].atom) && ctx->rt->atom_array[prs[i].atom]->atom_type == JS_ATOM_TYPE_SYMBOL)
+                    break;
+            if (i == p->shape->prop_count)
+                return js_empty_result(ctx);
+        }
+    }
+#endif
     return JS_GetOwnPropertyNames2(ctx, argv[0],
                                    JS_GPN_SYMBOL_MASK, JS_ITERATOR_KIND_KEY);
 }
