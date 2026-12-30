@@ -332,8 +332,8 @@ int main(int argc, char **argv)
     r = eval(ctx, imports, sizeof(imports) - 1, "<imports>", JS_EVAL_TYPE_MODULE) ||
         (getenv("SAVED") ? run_saved(ctx, (char *)src, len, argv[1]) : eval(ctx, (char *)src, len, argv[1], JS_EVAL_TYPE_GLOBAL));
     js_free(ctx, src);
-    if (!r)
-        r = js_std_loop(ctx);
+    if (!r && (r = js_std_loop(ctx)) != 0)
+        js_std_dump_error(ctx);     // of a timer or a job
     // the process ends: taking the heap apart is no stop that anybody waits for
     fflush(stdout);
     if (getenv("QJS_GC_STATS")) {      // they are printed when the runtime ends

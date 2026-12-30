@@ -61,6 +61,7 @@ function round() {
 function end() {
     const alive = live.filter(x => x).length;
     std.gc();
+    std.gc();       // a word left on the native stack may be the address of a young object, which is old after the first one and goes with this
     if (nodes() - before !== alive * 6 + 50) throw Error(`${nodes() - before} nodes are left, and ${alive * 6 + 50} are in use`);
     live.fill(null);
     std.gc();
