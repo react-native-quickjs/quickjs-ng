@@ -31,17 +31,19 @@ PRELUDE = r"""
         }
         if (v === null)
             return "null";
-        let s = isArray(v) ? "[" : "{", n = 0, k = keys(v);
+        let s = isArray(v) ? "[" : "{", n = 0, k = keys(v), own = k.length;
         for (let i = 0; i < k.length && n < 24; i++) {
-            if (k[i] === "stack")
+            if (k[i] === "stack") {     /* a property of the error itself in node */
+                own--;
                 continue;
+            }
             const d = desc(v, k[i]);
             if (d === undefined)
                 continue;
             n++;
-            s += (typeof k[i] === "symbol" ? "@" : k[i]) + ":" + ("value" in d ? depth > 0 ? show(d.value, depth - 1) : typeof d.value : "accessor") + " ";
+            s += (typeof k[i] === "symbol" ? "@" : k[i]) + ":" + ("value" in d ? depth > 0 && k[i] !== "message" ? show(d.value, depth - 1) : typeof d.value : "accessor") + " ";
         }
-        return s + k.length + (isArray(v) ? "]" : "}");
+        return s + own + (isArray(v) ? "]" : "}");
     };
     const out = (tag, v) => {
         if (busy || lines > 3000)

@@ -39,13 +39,14 @@ def full(a, t):
 def matches(name, patterns):
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
+TIMES = re.compile(rb"Elapsed time: \d+ seconds")       # some tests print how long they took
 LIMIT = []      # what a test is started with, so that one that grows without end is stopped alone
 
 def run(cmd, env, limit):
     env = {"PATH": "/usr/bin:/bin", "ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:exitcode=99", "UBSAN_OPTIONS": "print_stacktrace=0", **env}
     try:
         r = subprocess.run([*LIMIT, "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), *cmd], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
-        return r.returncode, r.stdout, r.stderr
+        return r.returncode, TIMES.sub(b"Elapsed time", r.stdout), r.stderr
     except subprocess.TimeoutExpired as e:
         return "time", e.stdout or b"", b""
 

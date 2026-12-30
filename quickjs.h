@@ -2165,6 +2165,20 @@ typedef struct JSSABTab {
 /* Write register bytecode in its packed form, about a third of the plain one's size. Has an effect only for a register-VM build, together with
    JS_WRITE_OBJ_BYTECODE and JS_WRITE_OBJ_STRIP_SOURCE and without references and SharedArrayBuffers. JS_ReadObject reads both forms. */
 #define JS_WRITE_OBJ_PACK          (1 << 6)
+/* Register VM: a function that was not called yet is written as a place in the source text, which the file has once, and is compiled at its first
+   call by whoever reads the file. Takes JS_WRITE_OBJ_BYTECODE, the source and the debug information, no references, SharedArrayBuffers or
+   JS_WRITE_OBJ_PACK; it is ignored otherwise. For code compiled with JS_EVAL_FLAG_COMPILE_ONLY and without JS_EVAL_FLAG_FOR_WRITE.
+
+   This or JS_EVAL_FLAG_FOR_WRITE: with this one the file is ready three to seven times sooner and is smaller, which is right for a script that is
+   compiled on another thread because it is wanted soon. With FOR_WRITE no function is left to compile where the script runs, which is right for a
+   file that is kept and started often. Milliseconds to compile and write, size of the file, and milliseconds to read it (lazily, borrowed) and
+   run the top level, on one x86-64 PC:
+                   FOR_WRITE                  JS_WRITE_OBJ_WAITING       compiled and run in place
+     react-dom      23 ms,  1.0 MB,  0.7 ms    6 ms, 0.7 MB,  0.8 ms       6 ms
+     typescript    369 ms, 29.1 MB, 19 ms     99 ms, 11.2 MB, 20 ms       94 ms
+     jsdom and d3  325 ms, 19.7 MB, 25 ms     44 ms,  4.8 MB, 69 ms      106 ms
+   The last one calls 850 functions as it starts, and each is compiled then. */
+#define JS_WRITE_OBJ_WAITING       (1 << 7)
 JS_EXTERN uint8_t *JS_WriteObject(JSContext *ctx, size_t *psize, JSValueConst obj, int flags);
 JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
                                    int flags, JSSABTab *psab_tab);
@@ -2188,7 +2202,9 @@ JS_EXTERN uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst o
 #define JS_READ_OBJ_LAZY      (1 << 4)
 /* With JS_READ_OBJ_LAZY, point at the caller's buffer instead of copying it.
    The caller owns the bytes and must keep them alive and unmodified until every
-   value and runtime created from the payload has been freed. Requires
+   value and runtime created from the payload has been freed. That holds for a
+   file of JS_WRITE_OBJ_WAITING as well: its functions are compiled from the text
+   in the buffer, and have their text there afterwards too. Requires
    JS_READ_OBJ_LAZY; invalid combinations are rejected. */
 #define JS_READ_OBJ_BORROW    (1 << 5)
 JS_EXTERN JSValue JS_ReadObject(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags);
@@ -2196,6 +2212,8 @@ JS_EXTERN JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_
                                  int flags, JSSABTab *psab_tab);
 /* As JS_ReadObject, but nothing is copied: `buf` has to stay as it is until `free_func` is called with it, also when reading fails. With
    JS_READ_OBJ_LAZY that is when no function is left that was not read yet, at the latest in JS_FreeRuntime(), otherwise before this returns.
+   With JS_WRITE_OBJ_WAITING the source text is in `buf` too: it then also has to stay while a function has its text there, whether it was compiled
+   or not. That can end sooner, as a few functions that are left of a large text get copies of theirs in a collection.
    A mapped file is read only where the program goes. */
 JS_EXTERN JSValue JS_ReadObjectOwned(JSContext *ctx, const uint8_t *buf, size_t buf_len, int flags,
                                      JSFreeBytecodeFunc *free_func, void *opaque);
