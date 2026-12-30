@@ -38,6 +38,9 @@ for (const op of ops) {
         forms.push([k, new Function("a", `if ((${e} || ${e}) && (${e} || ${n})) return true; return false;`), 0]);
         forms.push([k, new Function("a", `if (!(${e} || ${e}) || ${n}) return true; return false;`), 1]);
         forms.push([k, new Function("a", `let r = ${e} || ${e}; return r;`), 0]);
+        forms.push([k, new Function("a", `return ${e} || ${e} || ${e};`), 0]);
+        forms.push([k, new Function("a", `return ${n} && ${n};`), 1]);
+        forms.push([k, new Function("a", `return [(${e} || ${e}) && ${e}, 2][0];`), 0]);
         forms.push([k, new Function("a", `let i = 0; while (${e}) { if (i++) return true; } return false;`), 0]);
         forms.push([k, new Function("a", `let i = 0; do { if (i++) return true; } while (${e} && ${e}); return false;`), 0]);
     }
@@ -114,6 +117,29 @@ function sw(x) {
 }
 check([0, -0, 1, 300, "one", "on" + "e", null, undefined, NaN, 1.5, true, false, "1", 1n].map(sw).join(),
     "01,01,1,300,one,one,null,undefined,done,1.5,true,done,done,done", "switch");
+
+/* runs of numbers in a switch, near and far apart, met by every kind of value, and variables that are read before they are set */
+{
+    const near = new Function("x", "switch (x) {" + Array.from({ length: 60 }, (_, i) => `case ${i * 2}: return ${i};`).join("") + "} return -1;");
+    const far = new Function("x", "switch (x) {" + Array.from({ length: 60 }, (_, i) => `case ${i * 999}: return ${i};`).join("") + "default: return -1; }");
+    for (let i = -3; i < 125; i++) {
+        check(near(i), i >= 0 && i < 120 && i % 2 === 0 ? i / 2 : -1, "near " + i);
+        check(far(i * 999), i >= 0 && i < 60 ? i : -1, "far " + i);
+        check(far(i * 999 + 1), -1, "far + 1 " + i);
+    }
+    for (const x of ["2", null, undefined, 2n, {}, NaN, 2.5])
+        check(near(x), -1, "near " + typeof x);
+    check(near(4.0) + near(-0), 2, "near, numbers");
+    const early = [() => v1, () => { v1 = 2; }, () => v1 === 1 || v1 === 2];
+    for (const f of early)
+        check(outcome(f), "ReferenceError", "early");
+    let v1 = 1;
+    check(early[2]() && early[0]() === 1, true, "set");
+    early[1]();
+    check(v1, 2, "written");
+    check(outcome(() => { { late; let late = 1; } }), "ReferenceError", "early in a block");
+    check(outcome(() => { { late = 2; let late = 1; } }), "ReferenceError", "written early in a block");
+}
 
 /* the value of a condition that is kept, and values in mixed conditions */
 function mixed(a, b, c) {

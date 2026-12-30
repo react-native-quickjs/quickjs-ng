@@ -101682,11 +101682,46 @@ static bool regvm_plain_push(int op)
            (op >= OP_get_arg0 && op <= OP_get_arg3);
 }
 
+/* Where a branch on a comparison goes when the answer itself is used there: to a place behind the function's code that makes the value,
+   which is the truth the branch is on. The other way needs no value at all. */
+typedef struct JSRegTruths {
+    struct {
+        int target;
+        int16_t reg;
+        bool truth;
+    } *at;
+    int n, size, base; /* the first of them has the number `base` as a position in the bytecode */
+} JSRegTruths;
+
+static int regvm_truth_at(JSContext *ctx, JSRegTruths *tr, int target, int reg, bool truth)
+{
+    int i;
+
+    for (i = tr->n - 1; i >= 0 && i >= tr->n - 4; i--)
+        if (tr->at[i].target == target && tr->at[i].reg == reg && tr->at[i].truth == truth)
+            return tr->base + i;
+    if (reg > INT16_MAX)
+        return -1;
+    if (tr->n == tr->size) {
+        int size = tr->size ? tr->size * 2 : 8;
+        void *p = tr->at ? lower_realloc(ctx, tr->at, size * sizeof(*tr->at)) : lower_malloc(ctx, size * sizeof(*tr->at));
+
+        if (!p)
+            return -1;
+        tr->at = p;
+        tr->size = size;
+    }
+    tr->at[tr->n].target = target;
+    tr->at[tr->n].reg = (int16_t)reg;
+    tr->at[tr->n].truth = truth;
+    return tr->base + tr->n++;
+}
+
 /* Several stack instructions that one register instruction does: a comparison and the branch on it, with the constant it compares to and
    the copy of its operand, or arithmetic with a constant. All of them are within one block, so nothing jumps between them. Returns where
    the next instruction is and sets the depth there, 0 if there is nothing to join, or -1 with an exception. */
 static int regvm_baseline_join(JSContext *ctx, JSRegIR *ir, const JSFunctionDef *fd, const uint8_t *bc, int pos, int end, const int *ident,
-                               int *pd)
+                               JSRegTruths *tr, int *pd)
 {
     int d = *pd, p = pos, at, sub, size, target, a = d - 1, b = -1, q, dup;
     enum { WITH_REG, WITH_IMM, WITH_NULL, WITH_UNDEFINED } kind = WITH_REG;
@@ -101742,7 +101777,9 @@ static int regvm_baseline_join(JSContext *ctx, JSRegIR *ir, const JSFunctionDef 
             size = regvm_cond_at(bc, q + copy, &target, &truth);
         if (size && copy) {
             target = regvm_follow_truth(bc, target, truth, &dead);
-            if (!dead || bc[q + 1 + size] != OP_drop)
+            if (bc[q + 1 + size] != OP_drop)
+                size = 0;
+            else if (!dead && (sub == REG_BIN_AND || (target = regvm_truth_at(ctx, tr, target, d, truth)) < 0))
                 size = 0;
         }
         size += size ? copy : 0;
@@ -101810,8 +101847,11 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     JSRegBaselineLayout L;
     uint16_t *ctl_ops = NULL;
     int *ident, *pc_to_insn;
+    JSRegTruths tr;
     JSRegIR ir;
 
+    memset(&tr, 0, sizeof(tr));
+    tr.base = B->bc_len;
     memset(&ir, 0, sizeof(ir));
     ir.ri = ctx->rt->regvm_rop_info;
     ir.aw_last_win = -1;
@@ -101856,7 +101896,7 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
         for (pos = B->bstart[b]; pos < B->bstart[b + 1]; pos = next) {
             int op = bc[pos], np, ns, base, drops = 0;
 
-            j = regvm_baseline_join(ctx, &ir, fd, bc, pos, B->bstart[b + 1], ident, &d);
+            j = regvm_baseline_join(ctx, &ir, fd, bc, pos, B->bstart[b + 1], ident, &tr, &d);
             if (j < 0)
                 goto done;
             if (j > 0) {
@@ -101914,6 +101954,22 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     fd->regvm_ctl_count = 0;
     if (B->has_ctl && regvm_ctl_bound(ctx, &ir, bc, B->bc_len, B->n_blocks, B->bstart, B->succ, ctl_ops, &fd->regvm_ctl_count))
         goto done;
+    if (tr.n != 0) {
+        int *to = lower_realloc(ctx, pc_to_insn, (size_t)(B->bc_len + tr.n) * sizeof(*pc_to_insn));
+
+        if (!to)
+            goto done;
+        pc_to_insn = to;
+        for (i = 0; i < tr.n; i++) {
+            int32_t reg = tr.at[i].reg, target = tr.at[i].target;
+
+            pc_to_insn[B->bc_len + i] = ir.n_insns;
+            if (regvm_ir_add(ctx, &ir, tr.at[i].truth ? ROP_load_true : ROP_load_false, target, &reg, 1) ||
+                (bc[target] == OP_return ? regvm_ir_add(ctx, &ir, ROP_return, target, &reg, 1)
+                                         : regvm_ir_add(ctx, &ir, ROP_branch, target, &target, 1)))
+                goto done;
+        }
+    }
     /* the passes that look at each instruction alone go together over a part that the cache holds */
     fd->regvm_pic_count = 0;
     win_size = 0;
@@ -101939,13 +101995,14 @@ static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBas
     fd->regvm_fill_count = 0;
     fd->regvm_src_pc = NULL;
     if (regvm_encode_and_verify(ctx, fd, &ir, 1 /* register operands are two bytes */, L.nreg, fd->cpool_count, fd->regvm_pic_count,
-                                ctx->rt->atom_size, L.nreg, ident, pc_to_insn, B->bc_len, win_size, -1, &fd->regvm_code, &fd->regvm_len,
+                                ctx->rt->atom_size, L.nreg, ident, pc_to_insn, B->bc_len + tr.n, win_size, -1, &fd->regvm_code, &fd->regvm_len,
                                 &fd->regvm_reg_count, NULL, &fd->regvm_rcc, QJS_REGVM_PC2LINE ? NULL : &fd->regvm_src_pc, pwhy))
         goto done;
     fd->regvm_reg_count = L.total;
     REGVM_STATS.encoded_funcs++;
     rc = 0;
  done:
+    lower_free(ctx, tr.at);
     lower_free(ctx, ctl_ops);
     lower_free(ctx, pc_to_insn);
     lower_free(ctx, ir.aw_reads);
