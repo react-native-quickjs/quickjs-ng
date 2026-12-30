@@ -586,7 +586,7 @@ if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT QJS_BUILD_LIBC)
 endif()
 
 if(QJS_EMBED)
-    foreach(name embed-host embed-mem embed-texts)
+    foreach(name embed-host embed-mem embed-texts embed-gc)
         add_executable(${name}-test tests/${name}.c)
         target_compile_definitions(${name}-test PRIVATE ${qjs_defines})
         target_link_libraries(${name}-test PRIVATE qjs Threads::Threads)

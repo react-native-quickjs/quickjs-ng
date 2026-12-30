@@ -61,7 +61,7 @@ build() { # CONFIGURATION
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         # with the statistics and the switches that the collector's own tests need, and with compiled code, which holds and stores objects too
         collector) target="all gc-run"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_GC_TRACE=ON;;
-        # the arenas stay, for the thread that reads the heap needs them, so a small block that is used after it was freed is not seen here
+        # the arenas stay, so a small block that is used after it was freed is not seen here
         collector-asan) target="all gc-run"; flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- $asan -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_GC_TRACE=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
         # the 32-bit phones: the stack VM
@@ -113,6 +113,7 @@ for name in "$@"; do
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
         collector*)
             run "collector" env JOBS="$jobs" bash tests/gc/run.sh "$b/gc-run$exe" "$b/qjs$exe"
+            run "weak cells and hooks of hosts" "$b/embed-gc-test$exe"
             for gc in "QJS_GC_PIECES=1000" "QJS_GC_PIECES=20 QJS_GC_SMALL=1"; do
                 run "engine tests, $gc" env $gc "$b/run-test262$exe" -c tests.conf -x tests/embed-excluded.txt
                 run "API, $gc" env $gc "$b/api-test$exe"
@@ -128,6 +129,7 @@ for name in "$@"; do
             run "interface for hosts" "$b/embed-host-test$exe"
             run "memory, calls and WebAssembly of hosts" "$b/embed-mem-test$exe"
             run "texts of errors" "$b/embed-texts-test$exe"
+            run "weak cells and hooks of hosts" "$b/embed-gc-test$exe"
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         *) basic;;
     esac
