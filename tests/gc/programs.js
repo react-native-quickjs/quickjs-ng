@@ -17,6 +17,7 @@ const D = node ? {
     __proto__: inEngine,
     peakKB() { return process.resourceUsage().maxRSS; }, heap() { return process.memoryUsage().heapUsed; }
 } : dom;
+if (node && process.env.NODE_DOM) Object.assign(D, require(process.env.NODE_DOM));        // node-dom.cc
 
 let seed = 1234567;
 function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; }
