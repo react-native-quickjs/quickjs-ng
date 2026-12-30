@@ -7068,7 +7068,7 @@ typedef uint64_t YOcc[Y_OCC_WORDS];
 #define Y_OCC_SZ (Y_REGION_SZ / 65536 * sizeof(YOcc))
 /* What freeing an old object of a chunk needs, behind the bits: these of all chunks are together, and the chunk's own header is seldom in the cache then.
    `live`: its old objects; `inv`: 2^32 / stride rounded up. */
-typedef struct YSide { uint32_t live, inv; } YSide;
+typedef struct YSide { uint32_t live, inv, few, at; } YSide;
 #define Y_SIDE_SZ (Y_REGION_SZ / 65536 * sizeof(YSide))
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the prelude");
@@ -7558,7 +7558,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
         yn->owned++;
         yn->cnt[12]++;
     }
-    Y_SIDE_OF(c)->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx; Y_SIDE_OF(c)->inv = UINT32_MAX / k->stride + 1;
+    Y_SIDE_OF(c)->live = 0; c->ymode = 1; c->rec = 0; c->bump = (uint8_t *)c + 64; c->stride = k->stride; c->bsi = idx; Y_SIDE_OF(c)->inv = UINT32_MAX / k->stride + 1; Y_SIDE_OF(c)->few = (uint32_t)y_recfrac * ((y_chunk_sz - 64) / k->stride) / 100;
     y_nurs_add(yn, c);
     k->cur = c;
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
@@ -7611,7 +7611,13 @@ static void y_pool_rest(JSRuntime *rt)
 }
 static void y_chunk_release(YChunk *c) {
     YNursery *yn = c->nur;
-    if (c->rec == 1) return;
+    if (c->rec == 1) {                      /* any kind of object may have it now */
+        YCls *k = &yn->cls[c->bsi];
+        YChunk *last = k->rec[--k->rec_n];
+
+        k->rec[Y_SIDE_OF(last)->at = Y_SIDE_OF(c)->at] = last;
+        c->rec = 0;
+    }
     c->listed = false; c->kept = 0;
     c->ymode = 0; Y_SIDE_OF(c)->live = 0;
     c->scan = (uint8_t *)yn->pool; yn->pool = c; yn->pool_n++;
@@ -7710,6 +7716,18 @@ int JS_SetNursery(JSRuntime *rt, bool on)
         y_nursery_new(rt);
     return 0;
 }
+/* So many of its cells are free that new objects are made in them. */
+static void y_chunk_has_room(YNursery *yn, YChunk *c)
+{
+    YCls *k = &yn->cls[c->bsi];
+
+    /* without room on the list its free cells stay unused until the chunk is empty */
+    if (c->rec == 0 && y_table_room(&k->rec, &k->rec_cap, k->rec_n + 1, 64)) {
+        c->rec = 1;
+        Y_SIDE_OF(c)->at = k->rec_n;
+        k->rec[k->rec_n++] = c;
+    }
+}
 static void y_chunk_free_cell(JSRuntime *rt, void *ptr) {
     YChunk *c = Y_CHUNK_OF(ptr);
     YSide *sd = Y_SIDE_OF(c);
@@ -7717,7 +7735,14 @@ static void y_chunk_free_cell(JSRuntime *rt, void *ptr) {
     yn->cnt[4]++;
     Y_KIND(ptr) = 0x20; yn->livecells--;
     y_occ_clear(c, ptr);
-    if (--sd->live == 0 && !c->ymode) y_chunk_release(c);
+    if (unlikely(--sd->live == sd->few) || unlikely(sd->live == 0)) {
+        if (c->ymode)
+            return;                 /* the collection of the nursery looks at it */
+        if (sd->live == 0)
+            y_chunk_release(c);
+        else
+            y_chunk_has_room(yn, c);
+    }
 }
 /* Pretenuring. Each shape that nursery cells are made with owns a site record: how many young cells were made with it and how many were promoted. A
    site whose cells almost all survive makes them old (one in 64 stays young to keep measuring); the nursery itself stays on for every other site. A
@@ -18010,11 +18035,8 @@ static void y_collect(JSRuntime *rt)
                 yn->nurs_cells += (y_chunk_sz - 64) / c->stride;
                 rt->gcp.fresh += (size_t)c->kept * c->stride;           /* these are not old */
             }
-            if (!waits && (uint64_t)Y_SIDE_OF(c)->live * 100 <= (uint64_t)y_recfrac * ((y_chunk_sz - 64) / c->stride)) {
-                YCls *k = &yn->cls[c->bsi];
-                /* without room on the list its free cells stay unused until the chunk is empty */
-                if (y_table_room(&k->rec, &k->rec_cap, k->rec_n + 1, 64)) { c->rec = 1; k->rec[k->rec_n++] = c; }
-            }
+            if (!waits && Y_SIDE_OF(c)->live <= Y_SIDE_OF(c)->few)
+                y_chunk_has_room(yn, c);
         }
     }
     cells = (uint32_t)yn->abytes; yn->abytes = 0; yn->budget = 0;
