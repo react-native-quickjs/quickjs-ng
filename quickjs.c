@@ -6966,6 +6966,7 @@ static JSValue js_promise_reaction_run(JSContext *ctx, JSJobEntry *e);
 static JSValue js_promise_follow(JSContext *ctx, JSJobEntry *e, bool *pkept);
 static bool js_async_function_continue(JSContext *ctx, JSJobEntry *e);
 static void promise_reaction_add(JSContext *ctx, JSObject *p, JSJobEntry *e);
+static void js_reactions_free(JSRuntime *rt, JSJobEntry *e);
 
 static inline void js_prefetch_value(JSValueConst v)
 {
@@ -7434,6 +7435,9 @@ typedef struct YNursery {
     uint32_t stk_cap, mk_cap;
     JSObject **dold;            /* the old objects whose count reached zero during it */
     uint32_t dold_n, dold_cap;
+    JSObject **waited;          /* the promises in it that something waits for: what waits is memory of its own, and freed when they die (js_reactions_free) */
+    uint32_t waited_n, waited_cap;
+    struct JSJobEntry *unwaited;    /* what waited for those that the collection found dead */
     /* The cells that lived through one collection stay in the nursery until the next real one (Y_KEPT). What they hold outside of it is counted, and all that is
        on a list, with a tag in the low bits (Y_KR_*): what is counted for them then is counted first, and then these counts go back. */
     JSObject **kept, **kept1;
@@ -8023,6 +8027,7 @@ static void y_nursery_free(JSRuntime *rt)
     __builtin_free(yn->stk);
     __builtin_free(yn->mk);
     __builtin_free(yn->dold);
+    __builtin_free(yn->waited);
     __builtin_free(yn->kept);
     __builtin_free(yn->kept1);
     __builtin_free(yn->kref);
@@ -18335,6 +18340,43 @@ static inline void y_kept_ref(YNursery *yn, void *p, uint32_t tag)
     if (yn->kref_n < yn->kref_cap || y_table_room(&yn->kref, &yn->kref_cap, yn->kref_n + 1, 4096))
         yn->kref[yn->kref_n++] = (uintptr_t)p | tag;
 }
+/* The promise `p` of the nursery gets something that waits for it. False: there is no room to note that. */
+static bool y_waited_for(JSObject *p)
+{
+    YNursery *yn = Y_NUR_OF(p);
+
+    if (unlikely(yn->waited_n >= yn->waited_cap) && !y_table_room(&yn->waited, &yn->waited_cap, yn->waited_n + 1, 1024))
+        return false;
+    yn->waited[yn->waited_n++] = p;
+    return true;
+}
+/* In a collection, with all that lives marked: the promises that something waits for. What waits holds counted references, so all it names lives. */
+static void y_look_waited(YNursery *yn)
+{
+    uint32_t i, n = 0;
+
+    for (i = 0; i < yn->waited_n; i++) {
+        JSObject *p = yn->waited[i];
+        JSJobEntry *last;
+
+        if (i + 8 < yn->waited_n)
+            __builtin_prefetch(js_rc(yn->waited[i + 8]), 0, 3);
+        /* one that is made old frees them as any other; the memory of one that died so may be that of another cell now */
+        if (!Y_IS(p) || JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || p->class_id != JS_CLASS_PROMISE || p->u.promise.state != JS_PROMISE_PENDING ||
+            (last = p->u.promise.u.reactions) == NULL)
+            continue;
+        if (js_rc(p)->mark) {
+            if (y_stays(yn, p))
+                yn->waited[n++] = p;
+            continue;
+        }
+        p->u.promise.u.reactions = NULL;
+        JSJobEntry *first = last->next;
+        last->next = yn->unwaited;
+        yn->unwaited = first;
+    }
+    yn->waited_n = n;
+}
 static no_inline uint32_t y_kept_tag(JSValue v)
 {
     switch (JS_VALUE_GET_TAG(v)) {
@@ -18627,6 +18669,8 @@ static void y_collect(JSRuntime *rt)
             js_rc(o)->mark = 0;
         }
     }
+    if (yn->waited_n != 0)
+        y_look_waited(yn);
     /* The cells that stayed and are dead now leave room in their chunks. One that was made old in between is none any more. */
     for (i = 0; i < was_n; i++) {
         JSObject *p = yn->kept[i];
@@ -18763,8 +18807,13 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     rt->gcp.fell = false;
     if (rt->gcp.hold_n != 0)
         gcp_late_free(rt);
-    if (collected)
+    if (collected) {
+        JSJobEntry *e = rt->nursery->unwaited;
+
         y_kept_let_go(rt);
+        rt->nursery->unwaited = NULL;
+        js_reactions_free(rt, e);
+    }
 #if QJS_REGVM
     js_cells_sweep(rt);
 #endif
@@ -139188,8 +139237,8 @@ static void promise_reaction_add(JSContext *ctx, JSObject *p, JSJobEntry *e)
     if (p->u.promise.state == JS_PROMISE_PENDING) {
         JSJobEntry *last = p->u.promise.u.reactions;
 
-        if (Y_YOUNG(p))
-            y_promote_now(p);           /* what waits is freed with it, and nothing is freed with a cell of the nursery */
+        if (Y_YOUNG(p) && last == NULL && !y_waited_for(p))
+            y_promote_now(p);
         if (last == NULL) {
             e->next = e;
         } else {
@@ -139516,11 +139565,28 @@ static void js_promise_settle(JSContext *ctx, JSValueConst promise, JSValueConst
     }
 }
 
+/* Frees the reactions from `e` on, which wait for nothing any more. */
+static void js_reactions_free(JSRuntime *rt, JSJobEntry *e)
+{
+    JSJobEntry *next;
+    int i;
+
+    for (; e != NULL; e = next) {
+        next = e->next;
+        if (e->kind == JS_JOB_AWAIT)
+            js_async_function_free(rt, js_job_waiter(e));
+        else
+            for (i = 0; i < JR_COUNT; i++)
+                JS_FreeValueRT(rt, e->argv[i]);
+        JS_JOB_DATA_FREE(rt, e);
+        js_job_free(rt, e);
+    }
+}
+
 static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
 {
     JSObject *p = JS_VALUE_GET_OBJ(val);
-    JSJobEntry *e, *next, *last;
-    int i;
+    JSJobEntry *e, *last;
 
     if (p->u.promise.state != JS_PROMISE_PENDING) {
         JS_FreeValueRT(rt, p->u.promise.u.result);
@@ -139529,18 +139595,9 @@ static void js_promise_finalizer(JSRuntime *rt, JSValueConst val)
     last = p->u.promise.u.reactions;
     if (last == NULL)
         return;
-    next = last->next;
-    do {
-        e = next;
-        next = e->next;
-        if (e->kind == JS_JOB_AWAIT)
-            js_async_function_free(rt, js_job_waiter(e));
-        else
-            for (i = 0; i < JR_COUNT; i++)
-                JS_FreeValueRT(rt, e->argv[i]);
-        JS_JOB_DATA_FREE(rt, e);
-        js_free_rt(rt, e);
-    } while (e != last);
+    e = last->next;
+    last->next = NULL;
+    js_reactions_free(rt, e);
 }
 
 static void js_promise_mark(JSRuntime *rt, JSValueConst val,
