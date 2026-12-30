@@ -16742,6 +16742,9 @@ static inline __attribute__((always_inline)) void free_tree_ahead(const JSObject
     }
 }
 
+/* A parked value that retains at least this many bytes should force a
+   reconcile soon, rather than waiting for the count-based safepoint trigger. */
+#define JS_DRC_LARGE_VALUE_MIN (64 * 1024)
 /* A reference is gone. A string of its own characters is one block and goes at once; a plain object or an array joins the stack, so a tree of them is
    released without a link and an unlink of every node; anything else takes the ordinary route. */
 static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, JSValue v, JSFreeNode *stk, int sp, JSFreeAcc *acc, const bool final)
@@ -16753,11 +16756,29 @@ static inline __attribute__((always_inline)) int free_tree_child(JSRuntime *rt, 
         return sp;
     if ((rc = --JS_REF_COUNT(JS_VALUE_GET_PTR(v))) > 0)
         return sp;
+    tag = JS_VALUE_GET_TAG(v);
     if (!final && rc == 0) {
+        /* A register or the nursery may name it: it waits for the next reconcile. What js_free_value_rt_slow does, for the frequent kinds. */
+        void *c = JS_VALUE_GET_PTR(v);
+
+        if (tag == JS_TAG_OBJECT ? ((JSObject *)c)->class_id == JS_CLASS_OBJECT && rt->zpark_len < rt->zpark_cap :
+            tag == JS_TAG_STRING && ((JSString *)c)->kind == JS_STRING_KIND_NORMAL && ((JSString *)c)->len < JS_DRC_LARGE_VALUE_MIN / 2 &&
+            rt->zct_len < rt->zct_cap) {
+            if (likely(!JS_GC_IN_ZCT(c) && !JS_GC_ENROLLED(c) && rt->gcp.phase < GCP_RESTORE) && (tag == JS_TAG_STRING || !Y_IS(c))) {
+                JS_GC_IN_ZCT(c) = 1;
+                rt->gcp.fell = true;
+                if (tag == JS_TAG_OBJECT) {
+                    rt->zpark[rt->zpark_len++] = c;
+                    rt->zct_nobj++;
+                } else {
+                    rt->zct[rt->zct_len++] = v;
+                }
+                return sp;
+            }
+        }
         js_free_value_rt_slow(rt, v);
         return sp;
     }
-    tag = JS_VALUE_GET_TAG(v);
     if (tag == JS_TAG_OBJECT) {
         JSObject *c = JS_VALUE_GET_OBJ(v);
 
@@ -17028,10 +17049,6 @@ static void js_drc_push(JSRuntime *rt, JSValue v)
         return;
     rt->zct[rt->zct_len++] = v;
 }
-
-/* A parked value that retains at least this many bytes should force a
-   reconcile soon, rather than waiting for the count-based safepoint trigger. */
-#define JS_DRC_LARGE_VALUE_MIN (64 * 1024)
 
 /* True when parking 'v' would keep a large buffer alive: a long string or rope,
    a large BigInt, or an object owning a large array buffer / typed array. */
