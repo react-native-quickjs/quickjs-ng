@@ -3117,7 +3117,7 @@ static JSValue jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue 
         YSite *ys = &yn->site[sh->y_site];
 
         room = y_plain_cap(room);
-        if (ys->pre && (ys->tick + 1) & 63 && (p = js_plain_block_cached(rt, room)) != NULL) {
+        if (ys->pre && (ys->tick + 1) & 63 && (p = js_plain_block_ready(rt, room)) != NULL) {
             ys->tick++;
             js_plain_init(p, sh, room);
             JS_REF_COUNT(sh)++;

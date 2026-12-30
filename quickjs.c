@@ -14831,6 +14831,22 @@ static inline __attribute__((always_inline)) void *js_plain_block_cached(JSRunti
 
 /* The fields of a plain object in a block of its own with room for `cap` properties, but for the list it is on. All flags are one word, and so is
    what the collector keeps in the block's header. */
+/* The same, and one that was never used when none was freed. Nothing is collected: null when it may be time for that, or at the limit. */
+static inline __attribute__((always_inline)) void *js_plain_block_ready(JSRuntime *rt, uint32_t cap)
+{
+    void *p = js_plain_block_cached(rt, cap);
+    JSMallocState *ms = &rt->malloc_state;
+    size_t used = ms->malloc_size;
+    unsigned int bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
+
+    if (p != NULL || JS_ARENA_LARGE_BLOCKS_ONLY || bsi == 0xff || used + sizeof(JSObject) > rt->malloc_gc_threshold ||
+        used + offsetof(JSObject, u) + cap * sizeof(JSProperty) > ms->malloc_limit - 1 || (p = js_arena_pop(rt, bsi, arena_block_sizes[bsi])) == NULL)
+        return p;
+    ms->malloc_count++;
+    ms->malloc_size = used + (arena_block_sizes[bsi] - sizeof(JSMallocBlockHeader) + MALLOC_OVERHEAD);
+    js_drc_malloc_pressure(rt);
+    return p;
+}
 static inline __attribute__((always_inline)) void js_plain_init(JSObject *p, JSShape *sh, uint32_t cap)
 {
     memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
