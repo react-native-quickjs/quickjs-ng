@@ -2920,6 +2920,16 @@ static void js_jit_job_poll(JSJit *J)
 {
     if (JS_RELAXED_LOAD(J->ndone) != 0)
         js_jit_install(J);
+    if (J->jobs_out == 0 && J->idle >= 0 && ++J->idle > JIT_IDLE_POLLS) {
+        JSJitJob *job;
+
+        for (job = J->free; job != NULL; job = job->next) {
+            if (job->arena)
+                jj_arena_free(&job->in.arena);
+            job->arena = 0;
+        }
+        J->idle = -1;
+    }
     if (J->nold) {
         struct list_head *el, *el1;
 
@@ -3025,6 +3035,7 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
         return;
     }
     J->jobs_out++;
+    J->idle = 0;
     if (jf->seeded && !J->hurry && ctx->interrupt_counter > JIT_SPEED_TICK)
         ctx->interrupt_counter = JIT_SPEED_TICK;
     {
