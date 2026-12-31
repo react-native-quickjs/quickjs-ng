@@ -410,7 +410,7 @@ typedef struct JJLayout {
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
-    int32_t off_shape, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
+    int32_t off_shape, shape32, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;

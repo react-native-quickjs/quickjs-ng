@@ -12,8 +12,9 @@
 
 /* ---- shapes ---- */
 
-static inline void ob_shape(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_64, d, o, lay->off_shape); }
-static inline void ob_set_shape(L *l, int o, int s) { OB(l); ja_st(A, JSZ_64, s, o, lay->off_shape); }
+#define OB_SHAPE_SIZE (lay->shape32 ? JSZ_32 : JSZ_64)
+static inline void ob_shape(L *l, int d, int o) { OB(l); ja_ld(A, OB_SHAPE_SIZE, d, o, lay->off_shape); }
+static inline void ob_set_shape(L *l, int o, int s) { OB(l); ja_st(A, OB_SHAPE_SIZE, s, o, lay->off_shape); }
 /* A field of a shape */
 static inline void sh_ld(L *l, int size, int d, int s, int32_t off) { ja_ld(&l->A, size, d, s, off); }
 
@@ -22,10 +23,17 @@ static void ob_shape_is(L *l, int o, const void *sh)
 {
     OB(l);
 #if JJ_X64
+    if (lay->shape32 && !l->g->in->link) {
+        ja_cmpmi32(A, o, lay->off_shape, (int32_t)(uint32_t)(uintptr_t)sh);
+        return;
+    }
     load_const(l, JR_S1, (uint64_t)(uintptr_t)sh, 0);
-    ja_cmpm64(A, JR_S1, o, lay->off_shape);
+    if (lay->shape32)
+        ja_cmpm32(A, JR_S1, o, lay->off_shape);
+    else
+        ja_cmpm64(A, JR_S1, o, lay->off_shape);
 #else
-    ja_ld(A, JSZ_64, JR_S0, o, lay->off_shape);
+    ja_ld(A, OB_SHAPE_SIZE, JR_S0, o, lay->off_shape);
     cmp_const(l, JR_S0, (uint64_t)(uintptr_t)sh);
 #endif
 }
@@ -94,5 +102,5 @@ static inline void ob_test_parked(L *l, int o) { OB(l); ja_testi(A, JSZ_8, o, la
 /* ---- a new object ---- */
 
 static inline void cell_word(L *l, int c, int v) { OB(l); ja_st(A, JSZ_64, v, c, OB_BLOCK + lay->off_flagword); }
-static inline void cell_shape(L *l, int c, int s) { OB(l); ja_st(A, JSZ_64, s, c, OB_BLOCK + lay->off_shape); }
+static inline void cell_shape(L *l, int c, int s) { OB(l); ja_st(A, OB_SHAPE_SIZE, s, c, OB_BLOCK + lay->off_shape); }
 #undef OB

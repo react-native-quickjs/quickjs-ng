@@ -571,6 +571,10 @@ typedef struct JSMallocState {
 #ifndef QJS_FAIL_ALLOC
 #define QJS_FAIL_ALLOC 0
 #endif
+/* An object names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc). */
+#ifndef QJS_SHAPE32
+#define QJS_SHAPE32 0
+#endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
 #define JS_ARENA_BLOCK_SIZE_COUNT  33
@@ -710,6 +714,7 @@ enum { GCB_HOLE, GCB_ARENA, GCB_OBJS = GCB_ARENA | 2 /* an arena that has had an
 #define GCB_KIND(e) ((unsigned int)((e) & 7))
 #define GCB_PTR(e)  ((void *)((e) & ~(uintptr_t)7))
 #define GCB_MAX     ((uint32_t)1 << 24)
+#define JS_SHAPE_BLOCK_IDX 0xfc                                             /* ... and of a shape (quickjs-shapemem.inc) */
 #define JS_GC_BLOCK_IDX 0xfd                                                /* JSMallocBlockHeader.block_size_idx of the object of a JSGCBlock */
 typedef struct GCNotes { uint32_t *v, n, cap; } GCNotes;                    /* the numbers of objects, see quickjs-gcwalk.inc */
 typedef struct GCVec { struct JSGCObjectHeader **v; uint32_t n, cap; } GCVec;
@@ -3439,7 +3444,11 @@ struct JSObject {
     uint8_t is_kept : 1; /* in the runtime's kept_targets */
     uint8_t arr_kind; /* JS_CLASS_ARRAY only: JS_ARR_KIND_* (see QJS_PACKED_ARRAYS); always 0 unless the flag is on */
     /* byte offset: 8 */
+#if QJS_SHAPE32
+    uint32_t shape_; /* the address of the prototype and property names + flag */
+#else
     JSShape *shape_; /* prototype and property names + flag */
+#endif
     /* byte offsets: 16 */
     union {
         void *opaque;
@@ -3534,8 +3543,13 @@ struct JSObject {
     /* byte sizes: 40/48/72 */
 };
 /* What an object has, wherever its layout keeps it. */
+#if QJS_SHAPE32
+#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(p)->shape_)
+#define JS_SET_SHAPE(p, v) ((p)->shape_ = (uint32_t)(uintptr_t)(v))
+#else
 #define JS_SHAPE(p) ((p)->shape_)
 #define JS_SET_SHAPE(p, v) ((p)->shape_ = (v))
+#endif
 /* An object's properties lie in its own block while they fit; of one that has outgrown it the array is a block of its own. Its shape says which. */
 #define JS_SHAPE_OUTGROWN(sh) ((sh)->props_at & 1)
 #define JS_OUTGROWN(p) JS_SHAPE_OUTGROWN(JS_SHAPE(p))
@@ -3547,7 +3561,7 @@ struct JSObject {
 #define JS_PROPS_HOME(p, sh) ((JSProperty **)(void *)((uint8_t *)(p) + ((sh)->props_at & ~1u)))
 static inline JSProperty *js_props(const JSObject *p)
 {
-    const JSShape *sh = p->shape_;
+    const JSShape *sh = JS_SHAPE(p);
     uint8_t *at = (uint8_t *)(uintptr_t)p + sh->props_at;
 
     return likely(!JS_SHAPE_OUTGROWN(sh)) ? (JSProperty *)(void *)at : *(JSProperty **)(void *)(at - 1);
@@ -5906,6 +5920,9 @@ static void js_arena_rest(JSRuntime *rt)
 #endif
 }
 
+#if QJS_SHAPE32
+static size_t js_shape_mem_size(const void *p);
+#endif
 static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
 {
     const JSMallocBlockHeader *b;
@@ -5916,6 +5933,10 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
     if (b->u.block_idx == JS_ARENA_FREE_NIL) {
         if (b == arena_zero_block(rt)) {
             return 0;
+#if QJS_SHAPE32
+        } else if (unlikely(b->block_size_idx == JS_SHAPE_BLOCK_IDX)) {
+            return js_shape_mem_size(ptr);
+#endif
         } else if (unlikely(b->block_size_idx == JS_GC_BLOCK_IDX)) {
             return js_arena_usable_size(rt, gc_block_of(ptr)) - sizeof(JSGCBlock);
 #if JS_ARENA_REGIONS
@@ -6194,6 +6215,10 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 #define Y_CHUNK_IDX 0x4000
 #define Y_IS_CELL(idx) ((idx) >> 14 == 1)
 static void y_chunk_free_cell(JSRuntime *rt, void *ptr);
+#if QJS_SHAPE32
+#include "quickjs-shapemem.inc"
+#endif
+
 void js_free_rt(JSRuntime *rt, void *ptr)
 {
     JSMallocState *s;
@@ -6242,6 +6267,12 @@ void js_free_rt(JSRuntime *rt, void *ptr)
             return;
         }
     }
+#if QJS_SHAPE32
+    if (unlikely(js_rc(ptr)->u.block_idx == JS_ARENA_FREE_NIL && js_rc(ptr)->block_size_idx == JS_SHAPE_BLOCK_IDX)) {
+        js_shape_mem_free(rt, ptr);
+        return;
+    }
+#endif
     if (unlikely(js_rc(ptr)->u.block_idx == JS_ARENA_FREE_NIL && js_rc(ptr)->block_size_idx == JS_GC_BLOCK_IDX))
         ptr = gc_block_gone(rt, ptr);
     size_t free_size = js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -14048,6 +14079,22 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
 
 /* Shape support */
 
+static void *js_shape_malloc(JSContext *ctx, size_t size)
+{
+#if QJS_SHAPE32
+    void *p = js_shape_malloc_rt(ctx->rt, size);
+
+    if (unlikely(p == NULL))
+        JS_ThrowOutOfMemory(ctx);
+    return p;
+#else
+    return js_gc_malloc(ctx, size);
+#endif
+}
+#if !QJS_SHAPE32
+#define js_shape_malloc_rt js_gc_malloc_rt
+#endif
+
 static inline size_t get_shape_size(size_t hash_size, size_t prop_size)
 {
     return hash_size * sizeof(uint32_t) + sizeof(JSShape) +
@@ -14196,7 +14243,7 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     void *sh_alloc;
     JSShape *sh;
 
-    sh_alloc = js_gc_malloc(ctx, get_shape_size(hash_size, prop_size));
+    sh_alloc = js_shape_malloc(ctx, get_shape_size(hash_size, prop_size));
     if (!sh_alloc)
         return NULL;
     sh = get_shape_from_alloc(sh_alloc, hash_size);
@@ -14322,7 +14369,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
 
     hash_size = sh1->prop_hash_mask + 1;
     size = get_shape_size(hash_size, sh1->prop_size);
-    sh_alloc = js_gc_malloc(ctx, size);
+    sh_alloc = js_shape_malloc(ctx, size);
     if (!sh_alloc)
         return NULL;
     sh_alloc1 = get_alloc_from_shape(sh1);
@@ -15448,7 +15495,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         JSShape *old_sh;
         /* resize the hash table and the properties */
         old_sh = sh;
-        sh_alloc = js_gc_malloc(ctx, get_shape_size(new_hash_size, new_size));
+        sh_alloc = js_shape_malloc(ctx, get_shape_size(new_hash_size, new_size));
         if (!sh_alloc) {
             js_free(ctx, moved);
             return -1;
@@ -15490,7 +15537,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         JSShape *old_sh = sh;
         size_t old_size = get_shape_size(new_hash_size, old_sh->prop_size), size = get_shape_size(new_hash_size, new_size);
 
-        sh_alloc = js_gc_malloc(ctx, size);
+        sh_alloc = js_shape_malloc(ctx, size);
         if (unlikely(!sh_alloc)) {
             js_free(ctx, moved);
             return -1;
@@ -15543,7 +15590,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
 
     /* resize the hash table and the properties */
     old_sh = sh;
-    sh_alloc = js_gc_malloc_rt(ctx->rt, get_shape_size(new_hash_size, new_size));
+    sh_alloc = js_shape_malloc_rt(ctx->rt, get_shape_size(new_hash_size, new_size));
     if (!sh_alloc)
         return -1; /* no exception: the object stays as it is */
     sh = get_shape_from_alloc(sh_alloc, new_hash_size);

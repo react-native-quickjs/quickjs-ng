@@ -58,6 +58,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->dec = dec;
     jj_decode_init(l, dec);
     l->off_shape = offsetof(JSObject, shape_);
+    l->shape32 = sizeof(((JSObject *)0)->shape_) == 4;
     l->off_class = offsetof(JSObject, class_id_);
     l->off_opaque = offsetof(JSObject, u.opaque);
     /* the flags are bit fields: find their word by setting them */
