@@ -144493,6 +144493,7 @@ static uint8_t *js_buffer_realloc(JSRuntime *rt, JSReallocArrayBufferDataFunc *r
 static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_len, bool shared);
 static void *js_store_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size);
 static bool js_store_set_length(QJSStore *s, size_t len);
+static void js_store_end(QJSStore *s, size_t len);
 static void js_store_drop(JSRuntime *rt, QJSStore *s);
 static void js_buffer_count(JSRuntime *rt, int64_t change);
 static void js_buffer_sync(JSRuntime *rt, JSArrayBuffer *abuf);
@@ -151145,6 +151146,76 @@ static JSValue js_uint8array_to_hex(JSContext *ctx, JSValueConst this_val,
     return JS_MKPTR(JS_TAG_STRING, ostr);
 }
 
+/* Memory for bytes whose number is known only once they are written. A large one becomes the array's own, a small one is copied into it. */
+typedef struct JSNewBytes {
+    uint8_t *data;
+    size_t size;
+#if QJS_EMBED
+    QJSStore *store;    /* of a large one */
+#endif
+} JSNewBytes;
+#define JS_NEW_BYTES_COPY 4096
+
+static bool js_new_bytes(JSContext *ctx, JSNewBytes *b, size_t size)
+{
+    bool collected = false;
+
+    b->size = size;
+    if (size <= JS_NEW_BYTES_COPY)
+        return (b->data = js_malloc(ctx, size)) != NULL;
+    do {
+#if QJS_EMBED
+        b->store = js_store_alloc(ctx->rt, size, NULL, false);
+        b->data = b->store != NULL ? JS_StoreData(b->store) : NULL;
+#else
+        b->data = js_malloc_rt(ctx->rt, size);
+#endif
+    } while (b->data == NULL && js_buffer_collect(ctx->rt, &collected));
+    if (b->data == NULL)
+        js_throw_no_buffer_memory(ctx);
+    return b->data != NULL;
+}
+
+static void js_new_bytes_free(JSContext *ctx, JSNewBytes *b)
+{
+#if QJS_EMBED
+    if (b->size > JS_NEW_BYTES_COPY) {
+        JS_StoreUnref(b->store);
+        return;
+    }
+#endif
+    js_free(ctx, b->data);
+}
+
+/* A Uint8Array with the first `len` bytes. The memory is given up in any case. */
+static JSValue js_new_bytes_array(JSContext *ctx, JSNewBytes *b, size_t len)
+{
+    JSReallocArrayBufferDataFunc *func = js_array_buffer_realloc;
+    void *opaque = NULL;
+    JSValue buffer;
+
+    if (b->size <= JS_NEW_BYTES_COPY || len < b->size - (b->size >> 3)) {     /* copied also when much of it would stay unused */
+        buffer = JS_NewUint8ArrayCopy(ctx, b->data, len);
+        js_new_bytes_free(ctx, b);
+        return buffer;
+    }
+#if QJS_EMBED
+    js_store_end(b->store, len);
+    func = js_store_realloc;
+    opaque = b->store;
+#endif
+    buffer = js_array_buffer_constructor3(ctx, JS_UNDEFINED, len, NULL, JS_CLASS_ARRAY_BUFFER, b->data, func, opaque, false);
+    if (JS_IsException(buffer)) {
+        js_new_bytes_free(ctx, b);
+        return JS_EXCEPTION;
+    }
+#if QJS_EMBED
+    js_get_array_buffer(ctx, buffer)->counted = true;
+    js_buffer_count(ctx->rt, len);
+#endif
+    return js_new_uint8array(ctx, buffer);
+}
+
 /* Uint8Array.fromBase64(string[, options]) */
 static JSValue js_uint8array_from_base64(JSContext *ctx, JSValueConst this_val,
                                          int argc, JSValueConst *argv)
@@ -151152,8 +151223,8 @@ static JSValue js_uint8array_from_base64(JSContext *ctx, JSValueConst this_val,
     const char *str;
     size_t str_len, read_pos, decoded_len, out_cap;
     int alphabet, last_chunk, err;
-    uint8_t *buf;
-    JSValue result, options;
+    JSNewBytes bytes;
+    JSValue options;
 
     if (!JS_IsString(argv[0]))
         return JS_ThrowTypeError(ctx, "expected string");
@@ -151179,26 +151250,23 @@ static JSValue js_uint8array_from_base64(JSContext *ctx, JSValueConst this_val,
     }
 
     out_cap = (str_len / 4) * 3 + 3;
-    buf = js_malloc(ctx, out_cap ? out_cap : 1);
-    if (!buf) {
+    if (!js_new_bytes(ctx, &bytes, out_cap)) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
     }
 
-    decoded_len = from_base64(str, str_len, buf, out_cap,
+    decoded_len = from_base64(str, str_len, bytes.data, out_cap,
                               alphabet == B64_ALPHABET_BASE64URL
                                   ? b64_flags_url : b64_flags,
                               last_chunk, &read_pos, &err);
     JS_FreeCString(ctx, str);
 
     if (err) {
-        js_free(ctx, buf);
+        js_new_bytes_free(ctx, &bytes);
         return JS_ThrowSyntaxError(ctx, "invalid base64 string");
     }
 
-    result = JS_NewUint8ArrayCopy(ctx, buf, decoded_len);
-    js_free(ctx, buf);
-    return result;
+    return js_new_bytes_array(ctx, &bytes, decoded_len);
 }
 
 /* Uint8Array.fromHex(string) */
@@ -151208,8 +151276,7 @@ static JSValue js_uint8array_from_hex(JSContext *ctx, JSValueConst this_val,
     const char *str;
     size_t str_len, read_pos, decoded_len, out_cap;
     int err;
-    uint8_t *buf;
-    JSValue result;
+    JSNewBytes bytes;
 
     if (!JS_IsString(argv[0]))
         return JS_ThrowTypeError(ctx, "expected string");
@@ -151219,23 +151286,20 @@ static JSValue js_uint8array_from_hex(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
 
     out_cap = str_len / 2 + 1;
-    buf = js_malloc(ctx, out_cap ? out_cap : 1);
-    if (!buf) {
+    if (!js_new_bytes(ctx, &bytes, out_cap)) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
     }
 
-    decoded_len = u8a_hex_decode(str, str_len, buf, out_cap, &read_pos, &err);
+    decoded_len = u8a_hex_decode(str, str_len, bytes.data, out_cap, &read_pos, &err);
     JS_FreeCString(ctx, str);
 
     if (err) {
-        js_free(ctx, buf);
+        js_new_bytes_free(ctx, &bytes);
         return JS_ThrowSyntaxError(ctx, "invalid hex string");
     }
 
-    result = JS_NewUint8ArrayCopy(ctx, buf, decoded_len);
-    js_free(ctx, buf);
-    return result;
+    return js_new_bytes_array(ctx, &bytes, decoded_len);
 }
 
 /* Return a { read, written } result object */

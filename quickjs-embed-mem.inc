@@ -142,6 +142,9 @@ static bool js_store_set_length(QJSStore *s, size_t len)
     return true;
 }
 
+/* A store that nobody else has yet was made longer than what came to be in it. */
+static void js_store_end(QJSStore *s, size_t len) { s->len = s->max_len = len; }
+
 /* The bytes of the engine's own stores are not from js_malloc, and count like that: for the limit and for when to collect. */
 static void js_buffer_count(JSRuntime *rt, int64_t change)
 {

@@ -92,4 +92,26 @@ function test_base64() {
     assert(A("dGVzdA=="), "test", "atob test");
 }
 
+// Large results have the memory they were decoded into: lengths around where that begins, with and without spaces in the text
+function test_large() {
+    for (const n of [4090, 4096, 4097, 4098, 5000, 100001]) {
+        const b = new Uint8Array(n).map((_, i) => i * 7 + (i >> 8));
+        const same = (x) => {
+            assert(x.length, n);
+            assert(x.buffer.byteLength, n);
+            assert(x.every((v, i) => v === b[i]), true);
+        };
+        const text = b.toBase64(), lines = text.replace(/.{76}/g, "$&\n");
+        const x = Uint8Array.fromBase64(text), y = Uint8Array.fromHex(b.toHex());
+        same(x);
+        same(y);
+        same(Uint8Array.fromBase64(lines));
+        same(Uint8Array.fromBase64(text.split("").join("  ")));
+        assert(new Uint8Array(x.buffer.transfer(n + 10)).length, n + 10);
+        assert(y.buffer.transfer().byteLength, n);
+        assertThrows(SyntaxError, () => Uint8Array.fromBase64(text.slice(0, -4) + "!!!!"));
+        assertThrows(SyntaxError, () => Uint8Array.fromHex(b.toHex() + "zz"));
+    }
+}
 test_base64();
+test_large();
