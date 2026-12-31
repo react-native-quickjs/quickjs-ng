@@ -288,6 +288,7 @@ typedef struct JSJit {
     uintptr_t stack_limit;          /* no compiled code is entered with the stack pointer below this */
     struct list_head fns, codes, dead;
     uint32_t ndead;
+    uint8_t lone_lost;              /* a function has a second function object, while code holds the first as the only one */
     uint32_t nold;                  /* codes that are JIT_OLD */
     JSJitVals *vals;
     JSRegRun none;                  /* stands for the caller of a light frame that has no light caller */
@@ -570,6 +571,8 @@ static void jit_drop_held(JSRuntime *rt)
             js_free_shape(rt, t[i]);
 }
 
+static void jit_drop_lone(JSRuntime *rt);
+
 /* The engine is about to free what nobody names. The cells compiled frames still name go to the front of the list. */
 static void js_jit_cells_look(JSRuntime *rt)
 {
@@ -578,6 +581,8 @@ static void js_jit_cells_look(JSRuntime *rt)
     if (rt->jit == NULL)
         return;
     rt->jit->ncollect++;
+    if (unlikely(rt->jit->lone_lost))
+        jit_drop_lone(rt);
     if (rt->cells.n == 0)
         return;
     js_jit_roots(rt, jit_cell_seen, NULL);
@@ -3544,6 +3549,56 @@ static void js_jit_invalidate(JSRuntime *rt, void *code)
     else if (jf->state == JIT_READY)
         js_jit_prof_start(rt, co->b, 1);
     js_jit_set_tab(rt, co->b);
+}
+
+/* `b` has a second function object. Seen to at the next collection: this one is just being made. */
+static void js_jit_lone_lost(JSFunctionBytecode *b)
+{
+    if (b->realm != NULL && b->realm->rt->jit != NULL)
+        b->realm->rt->jit->lone_lost = 1;
+}
+
+/* Does the code hold a function object as the only one of a function that has more by now? */
+static int jit_holds_lone(const JSJitCode *co)
+{
+    uint32_t i;
+
+    for (i = 0; i < co->refs.nv; i++) {
+        const JSObject *p = JS_VALUE_GET_TAG(co->refs.v[i]) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(co->refs.v[i]) : NULL;
+
+        if (p != NULL && p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode->jit_lone && p->u.func.function_bytecode->jit_clos > 1)
+            return 1;
+    }
+    return 0;
+}
+
+/* Code made for the first function object of a function, when there was no other, is of no use for the next ones, and would keep the first and all
+   it captured for as long as the code lives. It is compiled again for what is true now. */
+static void jit_drop_lone(JSRuntime *rt)
+{
+    struct list_head *el, *el1;
+
+    rt->jit->lone_lost = 0;
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+        JSJitFn *jf = co->b->jit;
+
+        if (co->code == NULL || !jit_holds_lone(co)) {
+            if (co->code == NULL)
+                rt->jit->lone_lost = 1;         /* being compiled: looked at when it is in place */
+            continue;
+        }
+#if QJS_JIT_DEBUG
+        rt->jit->log_why = "several";
+#endif
+        jit_kill(rt, co);
+#if QJS_JIT_DEBUG
+        rt->jit->log_why = NULL;
+#endif
+        if (jf->state == JIT_READY)
+            js_jit_prof_start(rt, co->b, 1);
+        js_jit_set_tab(rt, co->b);
+    }
 }
 
 static void js_jit_invalidate_kind(JSRuntime *rt, int uses)

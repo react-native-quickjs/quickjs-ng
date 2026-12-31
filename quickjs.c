@@ -1690,6 +1690,7 @@ static void js_jit_gone(JSRuntime *rt, struct JSFunctionBytecode *b);
 static int js_jit_on_poll(JSContext *ctx);
 static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj, JSValue *argv, int argc, int js);
 static void js_jit_invalidate(JSRuntime *rt, void *code);
+static void js_jit_lone_lost(struct JSFunctionBytecode *b);
 static void js_jit_flipped(JSRuntime *rt, JSObject *p, JSAtom atom);
 #if QJS_JIT_DEBUG
 static void js_jit_why(JSRuntime *rt, const char *why);
@@ -2702,6 +2703,7 @@ typedef struct JSFunctionBytecode {
     struct JSJitCode *jit_opt; /* optimized code that needs no interpreter frame, or NULL */
     uint8_t jit_light;      /* whether compiled code may put it on a light frame (js_jit_light): 0 not asked yet, 1 no, 2 yes, 3 yes, and it counts its arguments */
     uint8_t jit_clos;       /* function objects made of it so far: 0, 1, or 2 for more */
+    uint8_t jit_lone;       /* 1: compiled code that may be compiled again holds jit_self because there was no other */
     uint8_t jit_first;      /* 1: it may have code there that is not in place yet, which is looked for before a call */
     uint32_t jit_no;        /* its number, from 1, in a file of code made beforehand (quickjs-jit-image.inc), or 0 */
     JSObject *jit_self;     /* the only one, not counted; NULL when it is gone or there were more: compiled code takes what it captured for constant */
@@ -17265,6 +17267,8 @@ static inline void js_jit_closure_made(JSFunctionBytecode *b, JSObject *p)
     if (b->jit_clos < 2) {
         b->jit_self = b->jit_clos == 0 ? p : NULL;
         b->jit_clos++;
+        if (unlikely(b->jit_clos == 2 && b->jit_lone))
+            js_jit_lone_lost(b);
     }
 }
 #endif
