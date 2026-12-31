@@ -2729,6 +2729,36 @@ static void write_object_oom(void)
     }
 }
 
+/* A name that is or begins like `using` does not make the functions around it compile at once. */
+static void names_like_using(void)
+{
+    static const char *const calls[] = { "await v(i);", "await u(i);", "await usingX(i);", "x(i);", "using(i);", "using = i;" };
+    char src[8000];
+    int64_t size[countof(calls)];
+    size_t i, k;
+
+    for (i = 0; i < countof(calls); i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSMemoryUsage before, after;
+        JSValue v;
+        size_t n = snprintf(src, sizeof(src), "function around() { async function f(i) {");
+
+        for (k = 0; k < 300; k++)
+            n += snprintf(src + n, sizeof(src) - n, "%s", calls[i]);
+        snprintf(src + n, sizeof(src) - n, "} }");
+        JS_ComputeMemoryUsage(rt, &before);
+        v = JS_Eval(ctx, src, strlen(src), "<names>", JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(v));
+        JS_ComputeMemoryUsage(rt, &after);
+        size[i] = after.malloc_size - before.malloc_size - (int64_t)strlen(src);
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(size[i] < size[0] + 2000);
+    }
+}
+
 /* The functions of a source that is only compiled wait for their first call. Written while they do, a second time, or after some
    have run, the program loads and runs. */
 static void write_waiting_functions(int mode)
@@ -4889,6 +4919,7 @@ static void large_blocks_counted(void)
 
 int main(void)
 {
+    names_like_using();
     native_fields();
     optimized_loops();
     buffers_after_garbage();

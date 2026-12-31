@@ -883,6 +883,15 @@ function test_using()
         assert(disposed, 1);
     })();
 
+    /* a name is not a declaration, also in a function that waits for its first call */
+    (function() {
+        function f(using) { using(1); using = 2; using
+        ; return using }
+        function g() { let log = ""; { using x = { [Symbol.dispose]() { log += "d" } }; log += "b" } return log }
+        assert(f(() => 0), 2);
+        assert(g(), "bd");
+    })();
+
     /* for-of using: validation applies per-iteration. */
     (function() {
         var iters = 0;
