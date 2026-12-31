@@ -2227,7 +2227,10 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
             continue;
         p = JS_VALUE_GET_OBJ(x->vv[i]);
         if (vo[i]->shape == JV_CELL) {
-            ((JSVarRef *)p)->value = js_dup(ST_VAL(x, x->co->words[vo[i]->first]));
+            JSValue v = ST_VAL(x, x->co->words[vo[i]->first]);
+
+            /* a cell in the nursery does not count its value: that is counted when the cell leaves it */
+            ((JSVarRef *)p)->value = Y_IS(p) ? v : js_dup(v);
             continue;
         }
 
