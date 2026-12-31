@@ -69176,7 +69176,6 @@ static void js_emit_load_at(JSParseState *s, int line, int col)
 /* The expression ends that js_first_load_from was called for: its place is that of its last operation. */
 static void js_first_load_at_expr(JSParseState *s)
 {
-#if JS_ENABLE_DEBUGGER
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
@@ -69185,7 +69184,6 @@ static void js_first_load_at_expr(JSParseState *s)
         put_u32(bc->buf + fd->first_load + 5, s->expr_col);
     }
     fd->first_at = fd->first_load = -1;
-#endif
 }
 #define JS_STATEMENT_AT(s, line, col) js_first_load_from(s, line, col)
 #define JS_STATEMENT_HERE(s) js_first_load_from(s, (s)->token.line_num, (s)->token.col_num)
@@ -75987,8 +75985,6 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         min_prec = prec;
 #if JS_POSITIONS
         const int at_line = s->token.line_num, at_col = s->token.col_num;
-#endif
-#if JS_POSITIONS
         const int tok = s->token.val;
         const bool longer = tok == last;
         if (!longer) {
