@@ -52,19 +52,26 @@ static JSValue JSON_NAME(string)(JSParseState *s, const JSON_CHAR **pp, const JS
 
     q = JSON_NAME(run)(p, end, &bits);
     if (q < end && *q == '"') {
+#if JSON_WIDE
         size_t n = q - p;
 
         *pp = q + 1;
-        if (json_shares(s, n) && (!JSON_WIDE || bits > 0xff))
-            return js_sub_string(ctx, s->json_text, p - (const JSON_CHAR *)strv(s->json_text), q - (const JSON_CHAR *)strv(s->json_text));
-#if JSON_WIDE
+        if (unlikely(s->json_saves) && json_shares(s, n) && bits > 0xff)
+            return js_sub_string(ctx, s->json_text, p - str16(s->json_text), q - str16(s->json_text));
         if (n == 0)
             return js_empty_string(ctx->rt);
         if (n == 1)
             return js_new_string_char(ctx, *p);
         if (bits <= 0xff) {
-            JSString *str = js_alloc_string(ctx, n, 0);
+            JSString *str;
 
+            if (unlikely(s->json_saves) && n <= JSON_SAME_LEN && ctx->rt->mem.stage >= 2) {
+                uint8_t piece[JSON_SAME_LEN];
+
+                json_narrow(piece, p, n);
+                return json_short(s, piece, (uint32_t)n);
+            }
+            str = js_alloc_string(ctx, n, 0);
             if (unlikely(str == NULL))
                 return JS_EXCEPTION;
             json_narrow((uint8_t *)&str[1], p, n);
@@ -73,7 +80,8 @@ static JSValue JSON_NAME(string)(JSParseState *s, const JSON_CHAR **pp, const JS
         }
         return js_new_string16_len(ctx, p, n);
 #else
-        return js_new_string8_len(ctx, (const char *)p, n);
+        *pp = q + 1;
+        return json_string8(s, p, q);
 #endif
     }
     if (string_buffer_init(ctx, b, 48))

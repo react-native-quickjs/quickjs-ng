@@ -66637,6 +66637,8 @@ typedef struct JSParseState {
     JSString *json_text; /* JSON.parse: the text, when a large part of it may be a slice of it (json_shares), else NULL */
     JSAtom json_key_hint; /* JSON.parse: the key the shape being built expects next (only during json_next_key_token) */
     bool json_key_hint_plain; /* ... and its string needs no escape, so the input only has to hold the same bytes */
+    bool json_saves;    /* JSON.parse: there is json_text, or memory is tight */
+    JSString **json_same; /* JSON.parse while memory is tight: recent short values (json_short), each holds a count; else NULL */
     JSAtom *json_kcache;  /* JSON.parse: JSON_KCACHE_N recent keys by a hash of their bytes (each holds a count), allocated at the first key */
 
     /* JSON.parse shape-reuse cache, indexed by object nesting depth */
@@ -68686,7 +68688,65 @@ static inline const uint8_t *json_scan_plain(const uint8_t *q, const uint8_t *en
    than it saves. */
 static inline bool json_shares(const JSParseState *s, size_t n)
 {
-    return unlikely(s->json_text != NULL) && n > JS_STRING_SLICE_LEN_MAX && n >= s->json_text->len / 2;
+    return s->json_text != NULL && n > JS_STRING_SLICE_LEN_MAX && n >= s->json_text->len / 2;
+}
+
+/* Data repeats its values: while memory is tight, a short one that was read a moment ago is that string again. Looking for it takes time with each
+   value, so otherwise each is a string of its own. */
+#define JSON_SAME 128
+#define JSON_SAME_LEN 32
+static no_inline JSValue json_short(JSParseState *s, const uint8_t *p, uint32_t n)
+{
+    JSContext *ctx = s->ctx;
+    JSString **e, *str;
+    uint32_t h = n, i;
+    JSValue v;
+
+    if (s->json_same == NULL && (s->json_same = js_mallocz_rt(ctx->rt, JSON_SAME * sizeof(*s->json_same))) == NULL)
+        return js_new_string8_len(ctx, (const char *)p, n);
+    for (i = 0; i < n; i++)
+        h = h * 31 + p[i];
+    e = &s->json_same[(h ^ h >> 7) & (JSON_SAME - 1)];
+    str = *e;
+    if (str != NULL && str->len == n && memcmp(str8(str), p, n) == 0) {
+        JS_REF_COUNT(str)++;
+        return JS_MKPTR(JS_TAG_STRING, str);
+    }
+    v = js_new_string8_len(ctx, (const char *)p, n);
+    if (!JS_IsException(v)) {
+        if (str != NULL)
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, str));
+        *e = JS_VALUE_GET_STRING(v);
+        JS_REF_COUNT(*e)++;
+    }
+    return v;
+}
+
+/* The value from `p` to `q`, 8-bit characters of the text without escapes */
+static no_inline JSValue json_string8_saves(JSParseState *s, const uint8_t *p, const uint8_t *q)
+{
+    size_t n = q - p;
+
+    if (json_shares(s, n))
+        return js_sub_string(s->ctx, s->json_text, p - str8(s->json_text), q - str8(s->json_text));
+    if (n - 1 < JSON_SAME_LEN && s->ctx->rt->mem.stage >= 2)
+        return json_short(s, p, (uint32_t)n);
+    return js_new_string8_len(s->ctx, (const char *)p, n);
+}
+static inline JSValue json_string8(JSParseState *s, const uint8_t *p, const uint8_t *q)
+{
+    return unlikely(s->json_saves) ? json_string8_saves(s, p, q) : js_new_string8_len(s->ctx, (const char *)p, q - p);
+}
+
+static void json_same_free(JSContext *ctx, JSParseState *s)
+{
+    int i;
+
+    for (i = 0; i < JSON_SAME; i++)
+        if (s->json_same[i] != NULL)
+            JS_FreeValue(ctx, JS_MKPTR(JS_TAG_STRING, s->json_same[i]));
+    js_free_rt(ctx->rt, s->json_same);
+    s->json_same = NULL;
 }
 
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
@@ -68703,8 +68763,7 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     {
         const uint8_t *q = json_scan_plain(p, s->buf_end, s->json_latin1);
         if (q < s->buf_end && *q == '"') {
-            JSValue str = json_shares(s, q - p) ? js_sub_string(s->ctx, s->json_text, p - str8(s->json_text), q - str8(s->json_text))
-                                                : js_new_string8_len(s->ctx, (const char *)p, q - p);
+            JSValue str = json_string8(s, p, q);
             if (JS_IsException(str))
                 return -1;
             s->token.val = TOK_STRING;
@@ -133774,6 +133833,7 @@ static void json_caches_free(JSRuntime *rt, JSAtom *names, JSONShapeCache *place
 /* Go on with the caches of the call before. One that is made meanwhile, by a reviver, starts with none. */
 static void json_shape_cache_take(JSRuntime *rt, JSParseState *s)
 {
+    s->json_saves = s->json_text != NULL || rt->mem.stage >= 2;
     s->json_serial = ++rt->json_serial;
     s->json_kcache = rt->json_names;
     rt->json_names = NULL;
@@ -133788,6 +133848,8 @@ static void json_shape_cache_free(JSContext *ctx, JSParseState *s)
     JSRuntime *rt = ctx->rt;
     int i;
 
+    if (unlikely(s->json_same != NULL))
+        json_same_free(ctx, s);
     if (rt->json_names == NULL && rt->json_places == NULL && s->json_shapes_cap == JSON_PLACES) {
         for (i = 0; i < s->json_shapes_len; i++)
             if (s->json_shapes[i].cap > 32) {

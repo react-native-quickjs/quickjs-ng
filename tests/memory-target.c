@@ -267,6 +267,42 @@ static void compiled(void)
     CHECK(questions > 0, "none came near its target");
 }
 
+/* Data that repeats its values takes less while memory is tight, and is the same data. `wide`: the text has a character of 16 bits. */
+#define ROWS "globalThis.read = JSON.parse('[' + Array.from({ length: 4000 }, (_, i) => `{\"id\":${i},\"state\":\"active\",\"kind\":\"customer\",\"city\":\"Rotterdam\",\"one\":\"%s\"}`).join() + ']'); read.length"
+static size_t rows(bool tight, bool wide)
+{
+    JSContext *ctx = start(tight ? 32 * MB : 0, 0);
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    char src[500];
+    size_t before, after;
+
+    run(ctx, "globalThis.fill = new ArrayBuffer(28.5 * 2 ** 20); 0");
+    JS_RunGC(rt);
+    CHECK(JS_GetMemoryStage(rt) == (tight ? 2 : 0), "stage %d", JS_GetMemoryStage(rt));
+    before = used;
+    snprintf(src, sizeof(src), ROWS, wide ? "\\u20ac" : "e");
+    CHECK(run(ctx, src) == 4000, "ended early");
+    JS_RunGC(rt);
+    after = used;
+    CHECK(run(ctx, "let ok = 0; for (const [i, x] of read.entries()) { x.city += '!'; ok += x.id === i && x.state === 'active' && x.kind === 'customer' && "
+              "x.city === 'Rotterdam!' && (x.one === 'e' || x.one === '\\u20ac'); } ok") == 4000, "other data");
+    end(ctx);
+    return after - before;
+}
+static void repeats(void)
+{
+    int wide;
+
+    what = "repeated values";
+    for (wide = 0; wide < 2; wide++) {
+        size_t all = rows(false, wide), shared = rows(true, wide);
+
+        if (verbose)
+            printf("  %s (%s): %zu bytes, tight %zu\n", what, mode, all, shared);
+        CHECK(shared + 4000 * 3 * 24 < all, "%zu bytes, tight %zu", all, shared);
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; int pieces, deferred, bounded; } modes[] = {
@@ -302,6 +338,8 @@ int main(int argc, char **argv)
             large(false);
         if (part == 0 || part == 7)
             compiled();
+        if (part == 0 || part == 8)
+            repeats();
     }
     printf("%d checks, %d failed\n", tests, bad);
     return bad != 0;

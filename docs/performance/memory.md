@@ -145,7 +145,7 @@ JS_SetMemoryTarget(rt, 32 * 1024 * 1024);
 |---|---|---|
 | 0 | up to 70% | Nothing. |
 | 1 | from 70% | Bounds garbage as [`JS_SetGCBound`](../api/memory#JS_SetGCBound) does, and keeps less free memory. |
-| 2 | from 85% | Also compiles no machine code, drops optimized code, and collects everything whenever half of what is left has been used. |
+| 2 | from 85% | Also compiles no machine code, drops optimized code, collects everything whenever half of what is left has been used, and `JSON.parse` makes a short value that repeats only once. |
 | 3 | from 95% | The same, also for a host that puts collections off. When what lives does not fit, it asks the [handler](../api/runtime#JS_SetMemoryHandler). Without one the script ends. |
 
 A stage ends 5% below where it began. The target also sets how much the heap grows between two collections (1/32 of the target, at most 4 MB) and how large the nursery gets (1/16; none below 4 MB). A large target changes neither.
