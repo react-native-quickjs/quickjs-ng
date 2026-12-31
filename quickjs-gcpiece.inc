@@ -78,8 +78,8 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
         return;
     }
     JS_REF_COUNT(p) += m->rc + 1;
-    JS_GC_ENROLLED(p) = 0;
-    JS_GC_MARK(p) = 1;
+    JS_SET_GC_ENROLLED(p, 0);
+    JS_SET_GC_MARK(p, 1);
     m->rc = (int32_t)rt->gcp.pend.n;
     if (unlikely(!gc_vec_add(rt, &rt->gcp.pend, p)))
         rt->gcp.lost = true;
@@ -232,7 +232,7 @@ static void gcp_late_free(JSRuntime *rt)
 static void gcp_back(JSRuntime *rt, JSGCObjectHeader *p)
 {
     rt->gcp.lived++;
-    JS_GC_MARK(p) = 0;
+    JS_SET_GC_MARK(p, 0);
     if (gc_noted_kind(JS_GC_TYPE(p)))
         gco_set_age(p, GCO_AGES);
     gcp_unhold(rt, p);
@@ -512,7 +512,7 @@ static no_inline void gcp_cancel(JSRuntime *rt)
         for (; (p = gc_box_obj(&b, &cell)) != NULL; cell++) {
             if (JS_GC_ENROLLED(p)) {
                 JS_REF_COUNT(p) += gcp_member(rt, *b.base + cell)->rc;
-                JS_GC_ENROLLED(p) = 0;
+                JS_SET_GC_ENROLLED(p, 0);
             } else if (JS_GC_MARK(p)) {
                 rt->gcp.hold_marked = true;
             }
@@ -661,7 +661,7 @@ static bool gcp_enrol(JSRuntime *rt)
         m = gcp_member(rt, *b.base + rt->gcp.cell);
         m->rc = m->ext = JS_REF_COUNT(p);
         JS_REF_COUNT(p) = 0;
-        JS_GC_ENROLLED(p) = 1;
+        JS_SET_GC_ENROLLED(p, 1);
         rt->gcp.members++;
     }
     return true;
@@ -986,8 +986,8 @@ static void gcp_step1(JSRuntime *rt)
                 if (!JS_GC_ENROLLED(p))
                     continue;
                 JS_REF_COUNT(p) = gcp_member(rt, i)->rc;
-                JS_GC_ENROLLED(p) = 0;
-                JS_GC_MARK(p) = 1;
+                JS_SET_GC_ENROLLED(p, 0);
+                JS_SET_GC_MARK(p, 1);
                 if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
                     JO_T(((JSObject *)p))->gc_cut = 0;
                 /* any other goes with the last object that holds it; the entries up to this one were all read */
@@ -1136,7 +1136,7 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
     if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)
         js_hide_dead(rt, JS_VALUE_GET_OBJ(v));
     else if (js_is_name(v))
-        JS_GC_ENROLLED(JS_VALUE_GET_PTR(v)) = 1;
+        JS_SET_GC_ENROLLED(JS_VALUE_GET_PTR(v), 1);
     return true;
 }
 
@@ -1180,7 +1180,7 @@ static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
     case JS_TAG_SYMBOL: {
         JSString *s = JS_VALUE_GET_PTR(v);
 
-        JS_GC_ENROLLED(s) = 0;
+        JS_SET_GC_ENROLLED(s, 0);
         if (JS_REF_COUNT(s) != 0 || JS_GC_IN_ZCT(s))
             break;                      /* a name that was found again: it is in use, or parked for the next reconcile */
         js_free_string0(rt, s);

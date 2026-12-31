@@ -170,9 +170,9 @@ static JWObj *jw_obj_new(JSContext *ctx, uint32_t type, uint32_t n)
     if (t->refs) {
         add_gc_object(rt, GC_HDR(o), JS_GC_OBJ_TYPE_WASM);
     } else {
-        JS_GC_MARK(o) = 0;
-        JS_GC_TYPE(o) = JS_GC_OBJ_TYPE_WASM;
-        JS_GC_NOTRACE(o) = 1;
+        JS_SET_GC_MARK(o, 0);
+        JS_SET_GC_TYPE(o, JS_GC_OBJ_TYPE_WASM);
+        JS_SET_GC_NOTRACE(o, 1);
         gcb_has_objects(rt, o);
     }
     st->has_objs = 1;

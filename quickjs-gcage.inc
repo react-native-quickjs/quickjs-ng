@@ -479,7 +479,7 @@ static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
 
     for (i = 0; i < n; i++)
         if ((JS_REF_COUNT(m[i]) & (GCO_HOST | GCO_LIVE)) == GCO_HOST) {
-            JS_GC_MARK(m[i]) = 1;
+            JS_SET_GC_MARK(m[i], 1);
             gco_marks(rt, m[i], gco_again);
         }
     rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;       /* JS_IsLiveObject, and what is no member and loses its last reference is parked */
@@ -569,7 +569,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, int age, uint32_t
                 rt->gco.zero[rt->gco.zero_n++] = JS_MKPTR(JS_TAG_OBJECT, p);
             continue;
         }
-        JS_GC_MARK(p) = 1;
+        JS_SET_GC_MARK(p, 1);
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             JO_T(((JSObject *)p))->gc_cut = 0;
             rt->gco.stk[free++] = p;

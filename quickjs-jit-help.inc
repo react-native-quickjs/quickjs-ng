@@ -55,7 +55,7 @@ static inline __attribute__((always_inline)) JSValue jit_out_text(JSContext *ctx
 
     if (likely(!rt->drc_in_reconcile && rt->zct_len < rt->zct_cap)) {
         JS_REF_COUNT(q) = 0;
-        JS_GC_IN_ZCT(q) = 1;
+        JS_SET_GC_IN_ZCT(q, 1);
         rt->zct[rt->zct_len++] = v;
         return v;
     }
@@ -3507,7 +3507,7 @@ static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
     if (unlikely(!js_drc_zarray || rt->zpark_len >= rt->zpark_cap || rt->drc_in_reconcile))
         return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
     JS_REF_COUNT(p) = 0;
-    JS_GC_IN_ZCT(p) = 1;
+    JS_SET_GC_IN_ZCT(p, 1);
     rt->zpark[rt->zpark_len++] = GC_HDR(p);
     rt->zct_nobj++;
     return JS_MKPTR(JS_TAG_OBJECT, p);
@@ -3518,7 +3518,7 @@ static inline void jit_fill_new(JSRuntime *rt, JSValue *restrict dst, const JSVa
         JSValue v = dst[i] = js_dup(w[i]);
 
         if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && rt->zpark_len != 0 && rt->zpark[rt->zpark_len - 1] == JS_VALUE_GET_PTR(v) && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) == 1) {
-            JS_GC_IN_ZCT(JS_VALUE_GET_PTR(v)) = 0;
+            JS_SET_GC_IN_ZCT(JS_VALUE_GET_PTR(v), 0);
             rt->zpark_len--;
             rt->zct_nobj--;
         }
@@ -4950,7 +4950,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     r = JS_MKPTR(JS_TAG_STRING, q);
     y_slot_touch(slot);
     if (--JS_REF_COUNT(a) == 0 && !JS_GC_IN_ZCT(a)) {
-        JS_GC_IN_ZCT(a) = 1;
+        JS_SET_GC_IN_ZCT(a, 1);
         rt->zct[rt->zct_len++] = *slot;
     }
     *slot = r;
@@ -5304,7 +5304,7 @@ static __attribute__((noinline, preserve_all)) void jit_note(void *p)
     if (unlikely(yn->roots_n >= yn->roots_cap)) {
         jit_note_full(p);
     } else {
-        Y_NOTED(p) = 1;
+        JS_SET_GC_IN_ZCT(p, 1);
         yn->roots[yn->roots_n++] = p;
     }
 }

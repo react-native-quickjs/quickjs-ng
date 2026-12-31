@@ -376,7 +376,7 @@ static inline void gc_wait(JSRuntime *rt, GCVec *t, void *p)
 {
     if (JS_GC_IN_ZCT(p))
         return;
-    JS_GC_IN_ZCT(p) = 1;
+    JS_SET_GC_IN_ZCT(p, 1);
     if (unlikely(!gc_vec_add(rt, t, p)))
         rt->zero_lost = true;
 }
@@ -400,7 +400,7 @@ static inline void gc_object_gone(JSRuntime *rt, void *p)
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(p) != 0) {
         *gc_shell_link(p) = rt->gc_shells;
         rt->gc_shells = p;
-        JS_GC_MARK(p) = 1;
+        JS_SET_GC_MARK(p, 1);
     } else {
         js_free_rt(rt, p);
     }
