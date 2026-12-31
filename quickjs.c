@@ -21208,6 +21208,7 @@ void JS_RunGCWithoutSiteCaches(JSRuntime *rt)
 {
     rt->gc_drop_sites = true;
     JS_RunGC(rt);
+    rt->gc_drop_sites = false;  /* it did not come to it */
 }
 
 /* The collection an allocation threshold or a pending request asks for: a young one while the heap has not grown past what the last full one left,
