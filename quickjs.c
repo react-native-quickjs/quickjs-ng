@@ -4458,6 +4458,7 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                                JSValueConst array_arg, uint32_t max);
 static JSProperty *js_prop_grow(JSContext *ctx, JSObject *p, size_t nbytes);
 static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab);
+static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
 static inline JSValue js_young_list(JSContext *ctx, int len, const JSValue *tab);
 #endif
@@ -46194,7 +46195,6 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val, int argc
 static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueConst key);
-static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 static JSValue js_object_getPrototypeOf(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic);
 static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv);
 static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target, int argc, JSValueConst *argv);
