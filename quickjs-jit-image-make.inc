@@ -336,7 +336,7 @@ static void im_find_alive(JSImSave *K)
     JSImAlive *L = &K->alive;
     int i;
 
-    im_alive_add(rt, &K->ctx->header);
+    im_alive_add(rt, GC_HDR(K->ctx));
     while (L->ntodo != 0 && !L->failed) {
         JSGCObjectHeader *gp = L->todo[--L->ntodo];
 
@@ -361,7 +361,7 @@ static void im_scan(JSImSave *K)
 
     im_find_alive(K);
     for (i = 0; i < K->ntree && lives != NULL; i++)
-        if (K->tree[i].b != NULL && im_is_alive(K, &K->tree[i].b->header))
+        if (K->tree[i].b != NULL && im_is_alive(K, GC_HDR(K->tree[i].b)))
             lives[im_script_of(K, i)] = 1;
     for (i = 1; i < IM_LAY_COUNT; i++)
         im_name(K, (const void *)(uintptr_t)(im_lay(&K->job->lay, i) & 0xffffffffffffull), IE_LAY, 0, 0, i, 0);
@@ -386,7 +386,7 @@ static void im_scan(JSImSave *K)
             continue;
         no = im_name(K, b, IE_FN, 0, 0, i, 0);
         if (js_jit_only(ctx->rt, b) != NULL && b->jit_clos == 1 && no != 0 &&
-            (im_is_alive(K, &b->jit_self->header) || (lives != NULL && !lives[im_script_of(K, i)])))
+            (im_is_alive(K, GC_HDR(b->jit_self)) || (lives != NULL && !lives[im_script_of(K, i)])))
             im_reach(K, JIT_OBJVAL(b->jit_self), IE_ONLY, no, 0, 1);
     }
     free(lives);

@@ -62,8 +62,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_class = offsetof(JSObject, class_id);
     l->off_opaque = offsetof(JSObject, u.opaque);
     /* the flags are bit fields: find their word by setting them */
-    l->off_flags = 16;
-    l->off_fast_byte = 16;
+    l->off_flags = 0;
+    l->off_fast_byte = 0;
     l->fast_mask = 0x10;
     l->flags_event = 0x201;
     l->flags_plain = 0x0b;
@@ -76,16 +76,16 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     o.fast_array = 0;
     o.is_prototype = 1;
     o.gv_watched = 1;
-    if ((raw[16] | raw[17] << 8) != 0x201)
+    if ((raw[0] | raw[1] << 8) != 0x201)
         return 0;
     o.gv_watched = 0;
     o.is_exotic = 1;
     o.extensible = 1;
-    if (raw[16] != l->flags_plain || offsetof(JSObject, class_id) != 18 || offsetof(JSObject, arr_kind) != 21)
+    if (raw[0] != l->flags_plain || offsetof(JSObject, class_id) != 2 || offsetof(JSObject, arr_kind) != 5)
         return 0;
     o.extensible = o.is_exotic = o.is_prototype = 0;
     o.prop_inline_cap = 1;
-    l->flags_watched = (raw[16] | raw[17] << 8) == 0x400 ? 0x200 : 0;
+    l->flags_watched = (raw[0] | raw[1] << 8) == 0x400 ? 0x200 : 0;
     assert(l->flags_watched != 0);      /* without it no field is added in place */
     l->off_rc = (int32_t)((char *)&JS_REF_COUNT((void *)any) - any);
     {
@@ -129,15 +129,15 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         l->p_typeof_tag = l->typeof_tag;
         memset(&o, 0, sizeof(o));
         o.is_HTMLDDA = 1;
-        if ((raw[16] | raw[17] << 8) != l->flag_dda)
+        if ((raw[0] | raw[1] << 8) != l->flag_dda)
             return 0;
         o.is_HTMLDDA = 0;
         o.holey = 1;
-        if (raw[16] != l->holey_mask)
+        if (raw[0] != l->holey_mask)
             return 0;
         o.holey = 0;
         o.is_exotic = 1;
-        if (raw[16] != JJ_FLAG_EXOTIC)
+        if (raw[0] != JJ_FLAG_EXOTIC)
             return 0;
         o.is_exotic = 0;
     }

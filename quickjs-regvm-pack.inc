@@ -4220,7 +4220,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     /* what a body needs is allocated when it is read: js_alloc_body */
     if (s->lazy_src)
         js_function_layout(0, 0, v[PK_H_CLOSURES], 0, 0, &layout);
-    b = js_mallocz(ctx, layout.total_size);
+    b = js_gc_mallocz(ctx, layout.total_size);
     if (!b)
         goto fail;
     JS_REF_COUNT(b) = 1;
@@ -4265,7 +4265,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     }
     if (!s->lazy_src)
         b->regvm_code = (void *)((uint8_t *)b + layout.byte_code_offset);
-    add_gc_object(ctx->rt, &b->header, JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
+    add_gc_object(ctx->rt, GC_HDR(b), JS_GC_OBJ_TYPE_FUNCTION_BYTECODE);
     obj = JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b);
     if (pk_get_name(s, &r, PK_A_FUNC, borrow, &b->func_name))
         goto fail;

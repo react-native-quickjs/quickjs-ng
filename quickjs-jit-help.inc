@@ -2784,7 +2784,7 @@ static JSObject *jit_setter(JSObject *p, JSAtom atom)
 static inline void jit_outgrown(JSObject *p, JSShape *nsh)
 {
     if (Y_YOUNG(p) && p->class_id == JS_CLASS_OBJECT && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-        YSite *ys = &Y_NUR_OF(p)->site[Y_SITE_OF(p) & ~Y_KEPT];
+        YSite *ys = &Y_NUR_OF(p)->site[Y_SITE_OF(p) & (Y_SITE_MAX - 1)];
 
         if (nsh->prop_size > ys->pad && nsh->prop_size <= JS_OBJ_LEARNED_INLINE_MAX)
             ys->pad = (uint16_t)nsh->prop_size;
@@ -3469,11 +3469,11 @@ static JSValue JJ_CC jh_new_object(JSContext *ctx, uint64_t place)
         young = 0;
     r = js_new_plain_object_ex(ctx, js_dup_shape(sh), *slot != 0 ? ys->pad : 0, young);
     if (likely(JS_VALUE_GET_TAG(r) == JS_TAG_OBJECT) && Y_YOUNG(JS_VALUE_GET_OBJ(r)) && *slot != 0) {
-        uint32_t *si = (uint32_t *)JS_VALUE_GET_OBJ(r);
+        JSObject *p = JS_VALUE_GET_OBJ(r);
 
-        yn->site[*si].made--;
+        yn->site[Y_SITE_OF(p) & (Y_SITE_MAX - 1)].made--;
         ys->made++;
-        *si = *slot;
+        Y_SITE_OF(p) = Y_CHUNK_IDX | *slot;
     }
     return jit_out(ctx, r);
 }
@@ -3488,7 +3488,7 @@ static inline void jit_undef(JSValue *v, uint32_t n)
 /* An object of a known shape from the values of its fields. */
 /* `cap`: the fields to make room for in the object itself */
 static_assert(sizeof(JSProperty) == sizeof(JSValue), "the fields of an object are copied as an array of values");
-/* A new object that only registers name waits on the list of those with a count of zero. Most are put into the next new object at once: the last one on the list
+/* A new object that only registers name waits in the table of those with a count of zero. Most are put into the next new object at once: the last one in the table
    leaves it again then, and the reconcile does not come to it. */
 static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
 {
@@ -3498,7 +3498,7 @@ static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
         return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
     JS_REF_COUNT(p) = 0;
     JS_GC_IN_ZCT(p) = 1;
-    rt->zpark[rt->zpark_len++] = &p->header;
+    rt->zpark[rt->zpark_len++] = GC_HDR(p);
     rt->zct_nobj++;
     return JS_MKPTR(JS_TAG_OBJECT, p);
 }
@@ -3534,9 +3534,7 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
             ys->tick++;
             js_plain_init(p, sh, room);
             JS_REF_COUNT(sh)++;
-#ifndef QJS_EXP_NOLIST
-            list_add_tail(&p->header.link, &rt->gc_obj_list);
-#endif
+            gc_note(rt, p);
             jit_fill_new(rt, &p->prop[0].u.value, w, k);
             jit_undef(&p->prop[k].u.value, m - k);
             return jit_out_new(ctx, p);

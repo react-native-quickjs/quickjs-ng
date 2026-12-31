@@ -235,7 +235,7 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
     if (!sh)
         return NULL;
     js_trigger_gc(ctx->rt, body);
-    p = js_mallocz(ctx, body + sh->prop_size * sizeof(JSProperty));
+    p = js_gc_mallocz(ctx, body + sh->prop_size * sizeof(JSProperty));
     if (!p) {
         js_free_shape(ctx->rt, sh);
         return NULL;
@@ -247,7 +247,7 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
     p->prop = (JSProperty *)((uint8_t *)p + body);
     p->shape = sh;
     JS_REF_COUNT(p) = 1;
-    add_gc_object(ctx->rt, &p->header, JS_GC_OBJ_TYPE_JS_OBJECT);
+    add_gc_object(ctx->rt, GC_HDR(p), JS_GC_OBJ_TYPE_JS_OBJECT);
     return p;
 }
 
@@ -333,9 +333,9 @@ static void js_host_function_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
     JSObject *p = JS_VALUE_GET_OBJ(val);
 
     if (p->u.host_fn.owner)
-        mark_func(rt, &p->u.host_fn.owner->header);
+        mark_func(rt, GC_HDR(p->u.host_fn.owner));
     if (p->u.host_fn.realm)
-        mark_func(rt, &p->u.host_fn.realm->header);
+        mark_func(rt, GC_HDR(p->u.host_fn.realm));
 }
 
 /* The prototype for an object that `new` makes with a host function. */
@@ -1812,5 +1812,5 @@ int JS_DetachGlobalObject(JSContext *ctx)
 #undef JS_MarkContext
 void JS_MarkContext(JSRuntime *rt, JSContext *ctx, JS_MarkFunc *mark_func)
 {
-    mark_func(rt, &ctx->header);
+    mark_func(rt, GC_HDR(ctx));
 }

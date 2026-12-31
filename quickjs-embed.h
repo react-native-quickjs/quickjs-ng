@@ -113,9 +113,9 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
 /* Where the class id (uint16_t) of an object is, where its class data starts,
    and how large it is without fields and properties, in bytes from the address
    that is the value of the object. */
-#define QJS_OBJECT_CLASS_ID_OFFSET 18
-#define QJS_OBJECT_DATA_OFFSET 40
-#define QJS_OBJECT_SIZE 64
+#define QJS_OBJECT_CLASS_ID_OFFSET 2
+#define QJS_OBJECT_DATA_OFFSET 24
+#define QJS_OBJECT_SIZE 48
 
 static inline bool qjs_is_object(JSValueConst v)
 {

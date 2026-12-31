@@ -57,24 +57,21 @@ static int js_kept_order(const void *a, const void *b)
 static void js_kept_sweep(JSRuntime *rt)
 {
     struct JSKeptScripts *l = rt->kept_scripts;
-    struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
+    JSGCObjectHeader *g;
     int n = 0;
 
-    js_gc_settle(rt);       /* a function that the collector has on a list of its own is there, too */
+    js_gc_settle(rt);
     /* a script can end up behind those that it imports */
     qsort(l->tab, l->count, sizeof(*l->tab), js_kept_order);
-    for (int i = 0; i < 2; i++) {
-        list_for_each(el, lists[i]) {
-            const JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
-            JSKeptScript key, *k;
+    GC_EACH_USED(rt, g) {
+        JSKeptScript key, *k;
 
-            if (JS_GC_TYPE(&b->header) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
-                continue;
-            key.id = b->script_id;
-            k = bsearch(&key, l->tab, l->count, sizeof(*l->tab), js_kept_order);
-            if (k != NULL)
-                k->alive = true;
-        }
+        if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_FUNCTION_BYTECODE)
+            continue;
+        key.id = ((JSFunctionBytecode *)g)->script_id;
+        k = bsearch(&key, l->tab, l->count, sizeof(*l->tab), js_kept_order);
+        if (k != NULL)
+            k->alive = true;
     }
     for (int i = 0; i < l->count; i++) {
         if (l->tab[i].alive) {
@@ -553,22 +550,20 @@ static void js_stops_share_templates(JSRuntime *rt, JSFunctionBytecode *from, JS
 /* The host's script that has the functions, or NULL */
 static JSObject *js_stops_embed_script(JSRuntime *rt, uint32_t script)
 {
-    struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
+    JSGCObjectHeader *g;
 
     js_gc_settle(rt);
-    for (int i = 0; i < 2; i++) {
-        list_for_each(el, lists[i]) {
-            const JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, g) {
+        const JSFunctionBytecode *b = (JSFunctionBytecode *)g;
 
-            if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == script && b->script != NULL)
-                return b->script;
-        }
+        if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == script && b->script != NULL)
+            return b->script;
     }
     return NULL;
 }
 #endif
 
-/* Every object that is there is on the lists afterwards, and nothing is in the middle of looking at them. */
+/* Only what is in use is there afterwards, and nothing is in the middle of looking at the objects. */
 static void js_stops_settle(JSRuntime *rt)
 {
     JS_RunGC(rt);
@@ -663,12 +658,13 @@ static void js_stops_keep_running(JSRuntime *rt, JSStopSwap *swaps, int count)
 }
 
 /* Every function object of `from` gets `to`, and so does what makes more of them. The pairs are of one script, sorted, and all counted by the
-   caller; what is on the lists of objects is all that there is (js_stops_settle). */
+   caller; nothing else has any (js_stops_settle). */
 static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
 {
     JSRuntime *rt = ctx->rt;
     const uint32_t id = swaps[0].from->script_id;
-    struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
+    JSGCObjectHeader *g;
+    struct list_head *el;
     JSStopList code = { 0 };
     JSStopSwap *before = insp_malloc(sizeof(*before) * count);
     JSStopWaiting *waiting = NULL;
@@ -685,8 +681,7 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
 
     /* what waits goes on with the old code */
     for (j = 0; j < 2; j++) {
-        list_for_each(el, &rt->gc_obj_list) {
-            JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
+        GC_EACH_USED(rt, g) {
             JSAsyncFunctionState *s = js_stops_state(g);
             JSStopSwap *w = s != NULL ? js_stops_swap_of(swaps, count, js_stops_code_of(s->frame.cur_func)) : NULL;
 
@@ -731,11 +726,11 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
         js_jit_invalidate_kind(rt, JIT_USES_ALL);
 #endif
     /* what a function captured and does not use goes, perhaps with other functions: they are held meanwhile */
-    list_for_each(el, &rt->gc_obj_list) {
-        JSObject *p = (JSObject *)list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, g) {
+        JSObject *p = (JSObject *)g;
         JSStopSwap *w;
 
-        if (JS_GC_TYPE(&p->header) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark || !js_class_has_bytecode(p->class_id))
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark || !js_class_has_bytecode(p->class_id))
             continue;
         w = js_stops_swap_of(swaps, count, p->u.func.function_bytecode);
         if (w == NULL || w->to == NULL)
@@ -767,14 +762,12 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
         if (waiting[i].stand_in != NULL)
             waiting[i].stand_in->u.func.function_bytecode = waiting[i].b;
 
-    /* the functions that will be made. A constant pool can move its function to the other list. */
-    for (i = 0; i < 2; i++) {
-        list_for_each(el, lists[i]) {
-            JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+    /* the functions that will be made */
+    GC_EACH_USED(rt, g) {
+        JSFunctionBytecode *b = (JSFunctionBytecode *)g;
 
-            if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == id && !b->is_lazy && b->cpool != NULL)
-                js_stops_push(&code, b);
-        }
+        if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == id && !b->is_lazy && b->cpool != NULL)
+            js_stops_push(&code, b);
     }
     for (i = 0; i < code.count; i++) {
         JSFunctionBytecode *b = code.b[i];
@@ -871,7 +864,7 @@ static JSValue js_stops_remake(JSContext *ctx, uint32_t script, bool stops)
 {
     JSRuntime *rt = ctx->rt;
     const JSKeptScript *found = js_kept_find(rt, script);
-    struct list_head *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list }, *el;
+    JSGCObjectHeader *g;
     JSKeptScript k;
     JSStopList made = { 0 }, old = { 0 };
     JSStopSwap *swaps = NULL;
@@ -927,14 +920,11 @@ static JSValue js_stops_remake(JSContext *ctx, uint32_t script, bool stops)
     qsort(made.b, made.count, sizeof(*made.b), js_stops_compare);
 
     js_stops_settle(rt);
-    for (i = 0; i < 2; i++) {
-        list_for_each(el, lists[i]) {
-            JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, g) {
+        JSFunctionBytecode *b = (JSFunctionBytecode *)g;
 
-            if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == script && b->realm == ctx &&
-                (insp_info(rt, b) == NULL) == stops)
-                js_stops_push(&old, b);
-        }
+        if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script_id == script && b->realm == ctx && (insp_info(rt, b) == NULL) == stops)
+            js_stops_push(&old, b);
     }
     /* they stay until the end */
     for (i = 0; i < old.count; i++)

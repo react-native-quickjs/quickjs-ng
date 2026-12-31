@@ -185,10 +185,10 @@ static inline uint32_t jw_off_pairs(uint32_t min) { return (8 * min + 15) & ~15u
 /* An object of wasm: what the engine's collector needs, the type (the run time's JWType), then the fields, or the length of an array and behind
    it the elements. Numbers take the bytes they have, references 8. */
 #define JW_OBJ_COUNT    (-4)        /* the references to it, an int32_t */
-#define JW_OBJ_TYPE     16
-#define JW_OBJ_FIELDS   24
-#define JW_OBJ_LEN      24
-#define JW_OBJ_ELEMS    32
+#define JW_OBJ_TYPE     0
+#define JW_OBJ_FIELDS   8
+#define JW_OBJ_LEN      8
+#define JW_OBJ_ELEMS    16
 #define JW_SUPERS       8           /* the list of the types a type is of has at least so many entries, so that shallow types need no look at its length */
 /* What is known about the reference of a test, and what is wanted. */
 enum { JW_ISA_NULL = 1 /* null is of the type */, JW_ISA_NONNULL = 2 /* it is not null */, JW_ISA_OBJECT = 4 /* it is an object if it is not null */,

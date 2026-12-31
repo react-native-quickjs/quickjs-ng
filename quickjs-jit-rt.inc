@@ -499,7 +499,7 @@ static void jit_refs_mark(JSRuntime *rt, const JSJitRefs *r, JS_MarkFunc *mark_f
     for (i = 0; i < r->nv; i++)
         JS_MarkValue(rt, r->v[i], mark_func);
     for (i = 0; i < r->nsh; i++)
-        mark_func(rt, &r->sh[i]->header);
+        mark_func(rt, GC_HDR(r->sh[i]));
 }
 
 /* ---- frames of compiled code ---- */
@@ -635,9 +635,8 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
 
             yk->bump += yk->stride;
             cell[0] = yk->hdrw - ((uint64_t)1 << 32);
-            cell[1] = 0;
             c = (JSVarRef *)(cell + 1);
-            cell[3] = (uint64_t)1 | (uint64_t)0x80 << 40 | yn->ep48;        /* is_detached, in the nursery, since when */
+            cell[1] = (uint64_t)1 | (uint64_t)0x80 << 40 | yn->ep48;        /* is_detached, in the nursery, since when */
             c->pvalue = &c->value;
             c->value = v;
             return c;
@@ -2348,7 +2347,6 @@ static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarR
     /* It stays on the list of cells, which holds it for the nursery's function objects: whether one has it is not known until a collection. */
     gcp_leave(rt, c);
     *home = c->value;
-    remove_gc_object(&c->header);
     c->is_detached = false;
     c->is_coro = false;
     c->gc_age = 0;
@@ -4116,20 +4114,20 @@ static void js_jit_mark_fn(JSRuntime *rt, JSFunctionBytecode *b, JS_MarkFunc *ma
         for (k = 0; k < JC_WAYS; k++) {
             const JSJitTarget *t = &jf->calls[i].t[k];
 
-            if (t->bc) mark_func(rt, &t->bc->header);
-            if (t->extra) mark_func(rt, &t->extra->header);
-            if (t->fobj) mark_func(rt, &t->fobj->header);
+            if (t->bc) mark_func(rt, GC_HDR(t->bc));
+            if (t->extra) mark_func(rt, GC_HDR(t->extra));
+            if (t->fobj) mark_func(rt, GC_HDR(t->fobj));
         }
     for (i = 0; i < jf->ngets; i++) {
-        if (jf->gets[i].shape) mark_func(rt, &jf->gets[i].shape->header);
-        if (jf->gets[i].holder) mark_func(rt, &jf->gets[i].holder->header);
-        if (jf->gets[i].getter) mark_func(rt, &jf->gets[i].getter->header);
+        if (jf->gets[i].shape) mark_func(rt, GC_HDR(jf->gets[i].shape));
+        if (jf->gets[i].holder) mark_func(rt, GC_HDR(jf->gets[i].holder));
+        if (jf->gets[i].getter) mark_func(rt, GC_HDR(jf->gets[i].getter));
     }
     for (i = 0; i < jf->naccs; i++) {
         JS_MarkValue(rt, jf->accs[i].key, mark_func);
         for (k = 0; k < jf->accs[i].n; k++) {
-            mark_func(rt, &jf->accs[i].w[k].sh->header);
-            if (jf->accs[i].w[k].to) mark_func(rt, &jf->accs[i].w[k].to->header);
+            mark_func(rt, GC_HDR(jf->accs[i].w[k].sh));
+            if (jf->accs[i].w[k].to) mark_func(rt, GC_HDR(jf->accs[i].w[k].to));
         }
     }
 }

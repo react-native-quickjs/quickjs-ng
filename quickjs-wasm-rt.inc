@@ -107,7 +107,7 @@ typedef struct JWStore {
     JSValue *keep;
     uint32_t nkeep, capkeep, limkeep;
     size_t fresh;                   /* bytes of the objects made since the stack was searched */
-    struct list_head dead;          /* objects nobody has any more, while `freeing` */
+    GCVec dead;                     /* objects nobody has any more, while `freeing` */
     uint8_t freeing, has_objs;
     struct JWWrap **wraps;          /* what JavaScript has for objects of wasm, by their address */
     uint32_t nwraps, capwraps;
@@ -1141,18 +1141,14 @@ static bool js_wasm_has_objs(const JSRuntime *rt) { return rt->wasm != NULL && r
 static void js_wasm_gc_pin(JSRuntime *rt)
 {
     JWStore *st = rt->wasm;
-    struct list_head *el;
+    JSGCObjectHeader *p;
     JWWords w;
 
     if (st == NULL || st->depth == 0 || !st->has_objs || !jw_seen(rt, &w))
         return;
-    gco_whole(rt);
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *p = list_entry(el, JSGCObjectHeader, link);
-
-        if ((JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) && w.v[jw_word(&w, (uintptr_t)p)] != 0)
+    GC_EACH_USED(rt, p)
+        if (!JS_GC_NOTRACE(p) && (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) && w.v[jw_word(&w, (uintptr_t)p)] != 0)
             (void)jw_keep(rt, js_dup(JS_MKPTR(JS_TAG_OBJECT, p)));
-    }
     js_free_rt(rt, w.v);
 }
 #endif
@@ -3395,7 +3391,7 @@ static void js_wasm_instance_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
 
     if (own == NULL)
         return;
-    mark_func(rt, &own->ctx->header);
+    mark_func(rt, GC_HDR(own->ctx));
     JS_MarkValue(rt, own->exports, mark_func);
     for (i = 0; own->mems != NULL && i < own->m->nmems; i++)
         JS_MarkValue(rt, own->mems[i], mark_func);
@@ -5773,7 +5769,6 @@ static int jw_store_new(JSRuntime *rt)
     st->cls[JO_MEMORY] = JS_CLASS_WASM_MEMORY;
 #endif
     init_list_head(&st->owners);
-    init_list_head(&st->dead);
     rt->wasm = st;                  /* js_wasm_free takes it away, also when a class is missing */
 #if JW_TEST_ENV && JW_COMPILER
     if (js_env("QJS_WASM_CACHE") != NULL)

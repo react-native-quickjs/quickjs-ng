@@ -125,8 +125,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
 {
     JSObject *p = (JSObject *)(cell + 8);
 
-    *(uint64_t *)cell = head;
-    *(uint32_t *)p = si;
+    *(uint64_t *)cell = head + si;
     memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
     p->extensible = true;
     p->is_constructor = c->has_prototype;
@@ -134,7 +133,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     p->class_id = JS_CLASS_BYTECODE_FUNCTION;
     p->values_inline = c->closure_var_count != 0;
     p->arr_kind = 0x80;
-    *(uint16_t *)((uint8_t *)p + 22) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
+    Y_EPOCH_OF(p) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
     p->shape = sh;
     p->prop = (JSProperty *)(p + 1);
     p->prop[0].u.value = js_int32(c->defined_arg_count);

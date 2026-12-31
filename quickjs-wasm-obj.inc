@@ -10,7 +10,6 @@
  * A new one belongs to the list of kept values, as a reference does that comes from outside. jw_sweep releases it when nothing on the stack names it.
  */
 typedef struct JWObj {
-    JSGCObjectHeader header;
     const JWType *type;
     uint32_t n;                     /* elements of an array; the fields of a struct start here */
 } JWObj;
@@ -101,7 +100,7 @@ static void js_wasm_obj_mark(JSRuntime *rt, JSGCObjectHeader *h, JS_MarkFunc *ma
     if (o->type->simple) {
         JW_EACH_ANY(o, v, {
             if (v >> 48 == 0)
-                mark_func(rt, &((JWObj *)(uintptr_t)v)->header);
+                mark_func(rt, GC_HDR((JWObj *)(uintptr_t)v));
             else
                 JS_MarkValue(rt, jw_held(JWT_ANYREF, v), mark_func);
         });
@@ -120,27 +119,22 @@ static void js_wasm_obj_free(JSRuntime *rt, JSGCObjectHeader *h)
         else
             JW_EACH_REF(o, t, p, jw_uncount(rt, t, *p));
     }
-    remove_gc_object(h);
-    if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(h) != 0)
-        list_add_tail(&h->link, &rt->gc_zero_ref_count_list);
-    else
-        js_free_rt(rt, o);
+    gc_object_gone(rt, o);
 }
 
-/* Nothing has `h` any more. What it alone had is put behind it, so a long list needs no stack. */
+/* Nothing has `h` any more. What it alone had waits then, too, so a long list needs no stack. */
 static void js_wasm_obj_zero(JSRuntime *rt, JSGCObjectHeader *h)
 {
     JWStore *st = rt->wasm;
 
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && !JS_GC_NOTRACE(h))
         return;                     /* it is garbage already */
-    list_del(&h->link);
-    list_add_tail(&h->link, &st->dead);
+    gc_wait(rt, &st->dead, h);
     if (st->freeing)
         return;
     st->freeing = 1;
-    while (!list_empty(&st->dead))
-        js_wasm_obj_free(rt, list_entry(st->dead.next, JSGCObjectHeader, link));
+    while (st->dead.n != 0)
+        js_wasm_obj_free(rt, st->dead.v[--st->dead.n]);
     st->freeing = 0;
 }
 
@@ -161,7 +155,7 @@ static JWObj *jw_obj_new(JSContext *ctx, uint32_t type, uint32_t n)
         jw_sweep(rt);
     st->fresh += size;
     js_trigger_gc(rt, size);
-    o = js_malloc_rt(rt, size);
+    o = js_gc_malloc_rt(rt, size);
     if (o == NULL) {
         JS_ThrowOutOfMemory(ctx);
         return NULL;
@@ -174,12 +168,12 @@ static JWObj *jw_obj_new(JSContext *ctx, uint32_t type, uint32_t n)
         JW_EACH_REF(o, f, p, if (jw_top(f) == JWT_EXTERNREF) *p = (uint64_t)JS_NULL);
     JS_REF_COUNT(o) = 1;
     if (t->refs) {
-        add_gc_object(rt, &o->header, JS_GC_OBJ_TYPE_WASM);
+        add_gc_object(rt, GC_HDR(o), JS_GC_OBJ_TYPE_WASM);
     } else {
         JS_GC_MARK(o) = 0;
         JS_GC_TYPE(o) = JS_GC_OBJ_TYPE_WASM;
         JS_GC_NOTRACE(o) = 1;
-        list_add_tail(&o->header.link, &rt->gc_notrace_list);
+        gcb_has_objects(rt, o);
     }
     st->has_objs = 1;
     (void)jw_keep(rt, JS_MKPTR(JS_TAG_OBJECT, o));
@@ -311,7 +305,7 @@ static void js_wasm_object_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *ma
     JWWrap *w = JS_GetOpaque(val, rt->wasm->cls[JO_OBJECT]);
 
     if (w != NULL)
-        mark_func(rt, &w->obj->header);
+        mark_func(rt, GC_HDR(w->obj));
 }
 
 /* A value of JavaScript as a reference of type `any`. No reference is taken. */

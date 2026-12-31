@@ -1677,16 +1677,16 @@ static void hs_function(HeapSnap *h, JSObject *p)
         h->loc[h->nloc].line = b->line_num > 0 ? b->line_num - 1 : 0;
         h->loc[h->nloc++].col = b->col_num > 0 ? b->col_num - 1 : 0;
     }
-    hs_named_gc(h, HE_INTERNAL, "shared", &b->header);
+    hs_named_gc(h, HE_INTERNAL, "shared", GC_HDR(b));
     if (p->u.func.home_object != NULL)
-        hs_named_gc(h, HE_INTERNAL, "home_object", &p->u.func.home_object->header);
+        hs_named_gc(h, HE_INTERNAL, "home_object", GC_HDR(p->u.func.home_object));
     /* a captured variable is shown as what the function's context holds */
     for (i = 0; p->u.func.var_refs != NULL && b->closure_var != NULL && i < b->closure_var_count; i++) {
         JSVarRef *vr = p->u.func.var_refs[i];
 
         if (vr == NULL || !(vr->is_detached || vr->is_coro))
             continue;
-        hs_edge(h, HE_CONTEXT, hs_atom(h, b->closure_var[i].var_name), hs_gc(h, &vr->header));
+        hs_edge(h, HE_CONTEXT, hs_atom(h, b->closure_var[i].var_name), hs_gc(h, GC_HDR(vr)));
     }
 }
 
@@ -1721,7 +1721,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
     int i;
 
     if (sh->proto != NULL)
-        hs_edge(h, HE_PROPERTY, hs_cstr(h, "__proto__"), hs_gc(h, &sh->proto->header));
+        hs_edge(h, HE_PROPERTY, hs_cstr(h, "__proto__"), hs_gc(h, GC_HDR(sh->proto)));
 #if QJS_EMBED
     if ((p->class_id == JS_CLASS_HOST || p->class_id == JS_CLASS_HOST_EXOTIC || p->class_id == JS_CLASS_HOST_DATA) && h->opt != NULL && h->opt->host_object != NULL)
         h->opt->host_object(h->opt->opaque, (JSHeapSnapshotSink *)h, JS_MKPTR(JS_TAG_OBJECT, p), h->cur);
@@ -1735,7 +1735,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
         hs_edge(h, HE_INTERNAL, hs_cstr(h, "source"), hs_new_node(h, HN_STRING, hs_str(h, t->buf, len), 0, t->len, HT_NONE, NULL));
     }
 #endif
-    hs_named_gc(h, HE_INTERNAL, "map", &sh->header);
+    hs_named_gc(h, HE_INTERNAL, "map", GC_HDR(sh));
     for (i = 0; i < sh->prop_count; i++, prs++) {
         JSProperty *pr = &p->prop[i];
         uint32_t idx;
@@ -1754,10 +1754,10 @@ static void hs_object(HeapSnap *h, JSObject *p)
             memcpy(tmp, "get ", 5);
             insp_atom(rt, tmp + 4, sizeof(tmp) - 4, prs->atom);
             if (JS_PR_GS(pr).getter != NULL)
-                hs_named_gc(h, HE_PROPERTY, tmp, &JS_PR_GS(pr).getter->header);
+                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(pr).getter));
             tmp[0] = 's';
             if (JS_PR_GS(pr).setter != NULL)
-                hs_named_gc(h, HE_PROPERTY, tmp, &JS_PR_GS(pr).setter->header);
+                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(pr).setter));
             break;
         case JS_PROP_VARREF:
             if (pr->u.var_ref->pvalue != NULL)
@@ -1768,7 +1768,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
         }
     }
     if ((is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) && p->u.typed_array != NULL && p->u.typed_array->buffer != NULL)
-        hs_named_gc(h, HE_INTERNAL, "buffer", &p->u.typed_array->buffer->header);
+        hs_named_gc(h, HE_INTERNAL, "buffer", GC_HDR(p->u.typed_array->buffer));
     switch (p->class_id) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
@@ -1899,9 +1899,9 @@ static void hs_look_at(HeapSnap *h, uint32_t i)
         JSShape *sh = n.ptr;
 
         if (sh->proto != NULL)
-            hs_named_gc(h, HE_INTERNAL, "prototype", &sh->proto->header);
+            hs_named_gc(h, HE_INTERNAL, "prototype", GC_HDR(sh->proto));
         if (sh->parent != NULL)
-            hs_named_gc(h, HE_INTERNAL, "back_pointer", &sh->parent->header);
+            hs_named_gc(h, HE_INTERNAL, "back_pointer", GC_HDR(sh->parent));
         break;
     }
     default:
@@ -1954,7 +1954,7 @@ uint32_t JS_HeapSnapshotScript(JSHeapSnapshotSink *sink, JSValueConst code)
     HeapSnap *h = (HeapSnap *)sink;
     const JSFunctionBytecode *b = js_code_of(code);
 
-    return h->failed || b == NULL || b->script == NULL ? 0 : hs_gc(h, &b->script->header);
+    return h->failed || b == NULL || b->script == NULL ? 0 : hs_gc(h, GC_HDR(b->script));
 #else
     (void)sink; (void)code;
     return 0;
@@ -1993,7 +1993,8 @@ void JS_HeapSnapshotDescribe(JSHeapSnapshotSink *sink, uint32_t node, const char
 static void hs_build(HeapSnap *h)
 {
     JSRuntime *rt = h->rt;
-    struct list_head *el, *lists[2] = { &rt->gc_obj_list, &rt->gc_notrace_list };
+    JSGCObjectHeader *gp;
+    struct list_head *el;
     uint32_t root, roots, stack, handles, engine, other, done, i, n;
     uint64_t atoms = 0;
     JSDebugWalk w;
@@ -2051,12 +2052,12 @@ static void hs_build(HeapSnap *h)
         if (fr.cb == NULL && fr.at.light == NULL && fr.at.sf != NULL)
             hs_named(h, HE_INTERNAL, "function", fr.at.sf->cur_func);
         else if (js_debug_frame_fn(&fr) != NULL)
-            hs_named_gc(h, HE_INTERNAL, "function", &js_debug_frame_fn(&fr)->header);
+            hs_named_gc(h, HE_INTERNAL, "function", GC_HDR(js_debug_frame_fn(&fr)));
     }
     h->cur = engine;
     h->root_what = NULL;
     list_for_each(el, &rt->context_list)
-        hs_named_gc(h, HE_INTERNAL, "context", &list_entry(el, JSContext, link)->header);
+        hs_named_gc(h, HE_INTERNAL, "context", GC_HDR(list_entry(el, JSContext, link)));
     for (i = 0; i < (uint32_t)rt->atom_size; i++) {
         JSString *s = rt->atom_array[i];
 
@@ -2068,22 +2069,19 @@ static void hs_build(HeapSnap *h)
     done = hs_follow(h, roots + 1);     /* (the synthetic ones among them hold nothing more) */
 
     /* What no context leads to is held by the embedder, by a job that waits, or by a variable of a running function. */
-    for (i = 0; i < 2; i++) {
-        list_for_each(el, lists[i]) {
-            JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-            uint32_t *slot;
+    GC_EACH_USED(rt, gp) {
+        uint32_t *slot;
 
-            if (h->failed)
-                return;
-            slot = hs_slot(h, gp);
-            if (slot == NULL)
-                return;
-            if (*slot)
-                continue;
-            h->cur = other;
-            hs_edge(h, HE_ELEMENT, ++n, hs_gc(h, gp));
-            done = hs_follow(h, done);
-        }
+        if (h->failed)
+            return;
+        slot = hs_slot(h, gp);
+        if (slot == NULL)
+            return;
+        if (*slot)
+            continue;
+        h->cur = other;
+        hs_edge(h, HE_ELEMENT, ++n, hs_gc(h, gp));
+        done = hs_follow(h, done);
     }
     if (rt->malloc_state.malloc_size > h->counted) {
         h->cur = engine;
@@ -2232,12 +2230,10 @@ uint64_t JS_GetHeapObjectId(JSValueConst v)
 
 JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id)
 {
-    struct list_head *el;
+    JSGCObjectHeader *gp;
 
     js_gc_settle(ctx->rt);
-    list_for_each(el, &ctx->rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
-
+    GC_EACH_USED(ctx->rt, gp) {
         if (hs_id(gp) == id && JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && !((JSObject *)gp)->free_mark)
             return js_dup(JS_MKPTR(JS_TAG_OBJECT, gp));
     }
@@ -2248,7 +2244,7 @@ JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id)
 JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
 {
     JSRuntime *rt = ctx->rt;
-    struct list_head *el;
+    JSGCObjectHeader *gp;
     JSObject **found = NULL, *want;
     uint32_t n = 0, cap = 0, i;
     JSValue arr;
@@ -2258,8 +2254,7 @@ JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
     want = JS_VALUE_GET_OBJ(proto);
     JS_RunGC(rt);
     js_gc_settle(rt);
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *gp = list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, gp) {
         JSObject *p, *o;
 
         if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)

@@ -207,7 +207,7 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
     JSScript *s = js_script_by_id(ctx, script_id);
     JSOwnStopList made = { 0 }, old = { 0 };
     JSOwnStopSwap *swaps = NULL;
-    struct list_head *el;
+    JSGCObjectHeader *g;
     JSObject *script;
     JSFunctionBytecode *top;
     JSValue v, pending;
@@ -235,15 +235,12 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         goto done;
     qsort(made.b, made.count, sizeof(*made.b), js_own_stops_compare);
 
-    /* every object is on a list then: code that refers to nothing has one of its own */
     JS_RunGC(rt);
-    for (i = 0; i < 2; i++) {
-        list_for_each(el, i ? &rt->gc_notrace_list : &rt->gc_obj_list) {
-            JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, g) {
+        JSFunctionBytecode *b = (JSFunctionBytecode *)g;
 
-            if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script == script && b->realm == ctx && !b->has_stops)
-                js_own_stops_push(&old, b);
-        }
+        if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE && b->script == script && b->realm == ctx && !b->has_stops)
+            js_own_stops_push(&old, b);
     }
     if (old.failed || !old.count)
         goto done;
@@ -265,9 +262,7 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
     js_debug_walk_init(rt, &walk);
     while (js_debug_walk_next(rt, &walk, &frame))
         js_own_stops_keep(swaps, old.count, js_debug_frame_fn(&frame));
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *g = list_entry(el, JSGCObjectHeader, link);
-
+    GC_EACH_USED(rt, g) {
         if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
             if (((JSAsyncFunctionData *)g)->is_active)
                 js_own_stops_keep_state(swaps, old.count, &((JSAsyncFunctionData *)g)->func_state);
@@ -287,11 +282,11 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
     if (rt->jit)
         js_jit_invalidate_kind(rt, JIT_USES_ALL);
 #endif
-    list_for_each(el, &rt->gc_obj_list) {
-        JSObject *p = (JSObject *)list_entry(el, JSGCObjectHeader, link);
+    GC_EACH_USED(rt, g) {
+        JSObject *p = (JSObject *)g;
         JSOwnStopSwap *w;
 
-        if (JS_GC_TYPE(&p->header) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_class_has_bytecode(p->class_id) || !p->u.func.function_bytecode)
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_class_has_bytecode(p->class_id) || !p->u.func.function_bytecode)
             continue;
         w = js_own_stops_swap_of(swaps, old.count, p->u.func.function_bytecode);
         if (!w || !w->to || !js_own_stops_give(rt, p, w->from, w->to))

@@ -947,15 +947,13 @@ static void js_empty_dead_caller_regs(JSLiveWalk *w)
 static void js_gc_empty_dead_regs(JSRuntime *rt)
 {
     JSLiveWalk w = { .rt = rt };
-    struct list_head *el;
+    JSGCObjectHeader *h;
     size_t i;
 
     w.sites = rt->mf.js_calloc(rt->malloc_state.opaque, JS_LIVE_SITES, sizeof(*w.sites));
     if (!w.sites)
         return;
-    list_for_each(el, &rt->gc_obj_list) {
-        JSGCObjectHeader *h = list_entry(el, JSGCObjectHeader, link);
-
+    GC_EACH_USED(rt, h) {
         if (JS_GC_TYPE(h) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION) {
             if (((JSAsyncFunctionData *)h)->is_active)
                 js_empty_dead_regs(&w, &((JSAsyncFunctionData *)h)->func_state);

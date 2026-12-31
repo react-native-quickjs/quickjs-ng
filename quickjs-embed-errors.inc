@@ -345,7 +345,7 @@ static JSObject *js_frame_promise(const JSStackFrame *sf, const JSFunctionByteco
     if (b->func_kind == JS_FUNC_ASYNC && sf->cur_gc_obj && JS_GC_TYPE(sf->cur_gc_obj) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         return js_promise_of(((JSAsyncFunctionData *)sf->cur_gc_obj)->resolving_funcs[0]);
     if (b->func_kind == JS_FUNC_ASYNC_GENERATOR && sf->cur_gc_obj && JS_GC_TYPE(sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
-        const JSObject *g = container_of(sf->cur_gc_obj, JSObject, header);
+        const JSObject *g = (const JSObject *)sf->cur_gc_obj;
 
         return g->class_id == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
     }
