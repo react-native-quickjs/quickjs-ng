@@ -916,11 +916,12 @@ static int jit_direct(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
    `new` gives. Plus 4: it looks at new.target, which its code takes for the function itself. */
 static int jit_makes(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
 {
-    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len, *size = J->lay.opsize;
+    const uint8_t *p = b->regvm_code, *end, *size = J->lay.opsize;
     int cls, r = 2;
 
-    if (b->is_derived_class_constructor || b->regvm_code == NULL || b->regvm_len > 4096 || jit_fn(realm->rt, b) == NULL)
+    if (b->is_derived_class_constructor || p == NULL || b->regvm_len > 4096 || jit_fn(realm->rt, b) == NULL)
         return 0;
+    end = p + b->regvm_len;
     cls = b->jit->ctor;
     if (!cls && !jit_direct(J, b, realm))
         return 0;
