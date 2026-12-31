@@ -4891,8 +4891,126 @@ static void large_blocks_counted(void)
     JS_FreeRuntime(rt);
 }
 
+static int text_freed;
+
+static void free_text(JSRuntime *rt, void *opaque, const char *buf)
+{
+    assert(opaque == &text_freed);
+    text_freed++;
+    free((void *)buf);
+}
+
+/* a string value of n characters in memory of its exact size */
+static JSValue external_text(JSContext *ctx, const char *head, size_t n, const char *tail)
+{
+    size_t h = strlen(head), t = strlen(tail);
+    char *p = malloc(h + n + t);
+
+    memcpy(p, head, h);
+    memset(p + h, 'x', n);
+    memcpy(p + h + n, tail, t);
+    text_freed = 0;
+    return JS_NewStringExternal(ctx, p, h + n + t, free_text, &text_freed);
+}
+
+static void run_with(JSContext *ctx, JSValue text, const char *code)
+{
+    JSValue global = JS_GetGlobalObject(ctx), ret;
+
+    JS_SetPropertyStr(ctx, global, "t", text);
+    ret = eval(ctx, code);
+    if (JS_IsException(ret)) {
+        ret = JS_GetException(ctx);
+        fprintf(stderr, "%s\n", JS_ToCString(ctx, ret));
+        assert(0);
+    }
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    JS_FreeValue(ctx, global);
+}
+
+/* Strings whose text is in memory of the host */
+static void external_strings(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v, w;
+    const char *s;
+
+    /* what a script does with one, also with a part of it */
+    run_with(ctx, external_text(ctx, "<h\xe9>", 3000, "</h>"),
+             "t.length === 3008 && t.charCodeAt(2) === 233 && t[3007] === '>' && t[3008] === undefined && t.indexOf('</h>') === 3004 &&"
+             "t.slice(4, 14) === 'xxxxxxxxxx' && /x+<.h>$/.exec(t)[0].length === 3004 && t.replace('<', '[')[0] === '[' && (t + t).length === 6016 &&"
+             "t.split('<').length === 3 && t === t.slice(0, 2000) + t.slice(2000) && t.slice(1, 2500).slice(3, 2400) === 'x'.repeat(2397) &&"
+             "[...t].length === 3008 && t.toUpperCase().slice(-4) === '</H>' && JSON.stringify(t).length === 3010 && encodeURIComponent(t).length > 3008 &&"
+             "new Map([[t, 1]]).get('<h\\xe9>' + 'x'.repeat(3000) + '</h>') === 1 && Symbol(t).description === t && t > 'a' === false");
+    assert(text_freed == 0);
+    /* a part keeps it, a name does not */
+    v = eval(ctx, "part = t.slice(10, 2010); name = { [t]: 1, [t.slice(5, 2005)]: 2 }; t = null; part.length === 2000");
+    assert(JS_IsBool(v) && JS_VALUE_GET_BOOL(v));
+    JS_RunGC(rt);
+    assert(text_freed == 0);
+    /* RegExp.input has what was matched last */
+    v = eval(ctx, "/a/.exec('a'); s = part.slice(1, 1500); part = null; s === 'x'.repeat(1499) && Object.keys(name)[0].length === 3008");
+    assert(JS_IsBool(v) && JS_VALUE_GET_BOOL(v));
+    JS_RunGC(rt);
+    assert(text_freed == 0);
+    JS_FreeValue(ctx, eval(ctx, "s = null"));
+    JS_RunGC(rt);
+    assert(text_freed == 1);
+    v = eval(ctx, "Object.keys(name)[1] === 'x'.repeat(2000)");
+    assert(JS_IsBool(v) && JS_VALUE_GET_BOOL(v));
+
+    /* its JSON, with every kind of value at the end of the text */
+    run_with(ctx, external_text(ctx, "{\"a\":[1,-2.5,true],\"b\":\"", 2000, "\",\"c\":{\"a\":null}}"),
+             "o = JSON.parse(t); o.a[1] === -2.5 && o.b.length === 2000 && o.c.a === null");
+    run_with(ctx, external_text(ctx, "[\"", 2000, "\",1"), "(() => { try { JSON.parse(t) } catch (e) { return e instanceof SyntaxError } })()");
+    run_with(ctx, external_text(ctx, "[\"", 2000, "\",tru"), "(() => { try { JSON.parse(t) } catch (e) { return e instanceof SyntaxError } })()");
+    run_with(ctx, external_text(ctx, "\"", 2000, "\\u00"), "(() => { try { JSON.parse(t) } catch (e) { return e instanceof SyntaxError } })()");
+    run_with(ctx, external_text(ctx, "\"", 2000, "\""), "JSON.parse(t).length === 2000");
+
+    JS_FreeValue(ctx, eval(ctx, "t = null"));
+    JS_RunGC(rt);
+
+    /* a large value that shares the text */
+    v = external_text(ctx, "{\"data\":\"", 100000, "\",\"n\":1}");
+    w = JS_ParseJSONText(ctx, v, JS_PARSE_JSON_SHARE);
+    assert(JS_IsObject(w));
+    JS_FreeValue(ctx, v);
+    JS_RunGC(rt);
+    assert(text_freed == 0);
+    v = JS_GetPropertyStr(ctx, w, "data");
+    s = JS_ToCString(ctx, v);
+    assert(strlen(s) == 100000 && s[99999] == 'x');
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, v);
+    JS_FreeValue(ctx, w);
+    JS_RunGC(rt);
+    assert(text_freed == 1);
+    v = external_text(ctx, "{\"data\":\"", 100000, "\",\"n\":1}");
+    w = JS_ParseJSONText(ctx, v, 0);
+    JS_FreeValue(ctx, v);
+    JS_RunGC(rt);
+    assert(text_freed == 1 && JS_IsObject(w));
+    JS_FreeValue(ctx, w);
+
+    /* a short one is copied */
+    v = external_text(ctx, "short", 0, "");
+    assert(text_freed == 1 && JS_IsString(v));
+    JS_FreeValue(ctx, v);
+    v = JS_NewStringExternal(ctx, "", 0, NULL, NULL);
+    assert(JS_IsString(v));
+    JS_FreeValue(ctx, v);
+    v = JS_NewStringExternal(ctx, "", (size_t)1 << 31, NULL, NULL);
+    assert(JS_IsException(v));
+    JS_FreeValue(ctx, JS_GetException(ctx));
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
+    external_strings();
     native_fields();
     optimized_loops();
     buffers_after_garbage();

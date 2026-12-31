@@ -1070,6 +1070,22 @@ Parses JSON text.
 
 **Returns** The value, or `JS_EXCEPTION` with a `SyntaxError`. Free it with [`JS_FreeValue()`](./values#JS_FreeValue).
 
+### JS_ParseJSONText {#JS_ParseJSONText}
+
+```c
+JSValue JS_ParseJSONText(JSContext *ctx, JSValueConst text, int flags);
+```
+
+Parses the JSON text in a string value, like `JSON.parse()`. The text is read where it is, without a copy.
+
+| Parameter | Description |
+|---|---|
+| `ctx` | The context. |
+| `text` | The text. Other values are converted to a string. |
+| `flags` | `0`, or `JS_PARSE_JSON_SHARE`: a string value that is at least half of the text is no copy, it keeps the text in memory. This saves memory when one large value (a document, encrypted data) is most of the text. A runtime with a [memory target](../performance/memory#a-memory-target-js_setmemorytarget) always does this. |
+
+**Returns** The value, or `JS_EXCEPTION` with a `SyntaxError`. Free it with [`JS_FreeValue()`](./values#JS_FreeValue).
+
 ### JS_JSONStringify {#JS_JSONStringify}
 
 ```c

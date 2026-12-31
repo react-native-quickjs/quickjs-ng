@@ -391,6 +391,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_NewWasmMemoryObject`](./embed/buffers#JS_NewWasmMemoryObject) | Creates a `WebAssembly.Memory` object for a shared memory, such as one from another thread. |
 | [`JS_NewWasmModuleObject`](./embed/buffers#JS_NewWasmModuleObject) | Creates a `WebAssembly.Module` object, also in another runtime. |
 | [`JS_NextAsyncWait`](./promises#JS_NextAsyncWait) | Returns when `JS_SettleAsyncWaits()` has something to do. |
+| [`JS_ParseJSONText`](./objects#JS_ParseJSONText) | Parses the JSON text in a string value, without copying it. |
 | [`JS_ParseJSON`](./objects#JS_ParseJSON) | Parses JSON text. |
 | [`JS_PreventExtensions`](./objects#JS_PreventExtensions) | Stops new properties from being added to an object. |
 | [`JS_PreviewEntries`](./embed/values#JS_PreviewEntries) | Returns what is in a `Map`, `Set`, `WeakMap` or `WeakSet`, or what is left for an iterator of a `Map` or `Set`. |

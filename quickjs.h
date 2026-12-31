@@ -1968,6 +1968,10 @@ JS_EXTERN void *JS_GetAnyOpaque(JSValueConst obj, JSClassID *class_id);
 /* 'buf' must be zero terminated i.e. buf[buf_len] = '\0'. */
 JS_EXTERN JSValue JS_ParseJSON(JSContext *ctx, const char *buf, size_t buf_len,
                                const char *filename);
+/* JSON.parse(text) for a string value: its text is read where it is.
+   JS_PARSE_JSON_SHARE: a string value that is at least half of the text has no copy of it, it keeps the text. A memory target does this too. */
+#define JS_PARSE_JSON_SHARE (1 << 0)
+JS_EXTERN JSValue JS_ParseJSONText(JSContext *ctx, JSValueConst text, int flags);
 JS_EXTERN JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                                    JSValueConst replacer, JSValueConst space0);
 

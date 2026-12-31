@@ -1427,6 +1427,8 @@ struct JSRuntime {
        and whether the last collection found at least a sixteenth of the allocation it swept to be garbage (gc_yield_ok; true until one has run). */
     uint64_t gc_t0, gc_spent;
     uint32_t gc_runs;           /* collections of everything in one stop */
+    bool json_share;            /* JS_PARSE_JSON_SHARE, for the call that runs */
+    bool nursery_off;           /* JS_SetNursery; the first context makes the nursery */
     size_t gc_after_last;
     bool gc_yield_ok;
     /* Set by JS_FreeRuntime for its final collection: this runtime scans no native stack (every word on it is stale). A field of the runtime, not a
@@ -66378,6 +66380,7 @@ typedef struct JSParseState {
     const uint8_t *mark; // first token character, invariant: eol < mark
     bool json_key_mode;
     bool json_latin1;   /* JSON.parse of an 8-bit string's own bytes: a byte >= 0x80 is that code point, not UTF-8 */
+    JSString *json_text; /* JSON.parse: the text, when a large part of it may be a slice of it (json_shares), else NULL */
     JSAtom json_key_hint; /* JSON.parse: the key the shape being built expects next (only during json_next_key_token) */
     bool json_key_hint_plain; /* ... and its string needs no escape, so the input only has to hold the same bytes */
     JSAtom *json_kcache;  /* JSON.parse: JSON_KCACHE_N recent keys by a hash of their bytes (each holds a count), allocated at the first key */
@@ -68425,6 +68428,13 @@ static inline const uint8_t *json_scan_plain(const uint8_t *q, const uint8_t *en
     return q;
 }
 
+/* Whether a string value of `n` characters is a slice of the text: when at least half of the text is in it. A smaller one would keep more
+   than it saves. */
+static inline bool json_shares(const JSParseState *s, size_t n)
+{
+    return unlikely(s->json_text != NULL) && n > JS_STRING_SLICE_LEN_MAX && n >= s->json_text->len / 2;
+}
+
 static int json_parse_string(JSParseState *s, const uint8_t **pp)
 {
     const uint8_t *p, *p_next;
@@ -68439,7 +68449,8 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
     {
         const uint8_t *q = json_scan_plain(p, s->buf_end, s->json_latin1);
         if (q < s->buf_end && *q == '"') {
-            JSValue str = js_new_string8_len(s->ctx, (const char *)p, q - p);
+            JSValue str = json_shares(s, q - p) ? js_sub_string(s->ctx, s->json_text, p - str8(s->json_text), q - str8(s->json_text))
+                                                : js_new_string8_len(s->ctx, (const char *)p, q - p);
             if (JS_IsException(str))
                 return -1;
             s->token.val = TOK_STRING;
@@ -109934,6 +109945,7 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 }
 
 static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend);
+static JSValue json_fast_parse2(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend, JSString *text);
 
 /* `eval("(" + text + ")")` where the text is a JSON object or array: the literal's value, built without a program. JS_UNINITIALIZED when the
    source is anything else. JSON is a part of the language except for the key __proto__, which sets the prototype in a literal: a source that
@@ -134256,7 +134268,14 @@ static int json_fast_value(JSParseState *s, const uint8_t **pp, int depth, JSVal
 /* The whole input by json_fast_value; JS_UNINITIALIZED when it gave up (nothing pending: an exception one of its readers threw is
    cleared, except an uncatchable one, which is returned as JS_EXCEPTION). With `pend`, the value may be followed by other text: *pend
    is where that starts, after white space. */
+static JSValue json_fast_end(JSContext *ctx, JSParseState *s, JSValue val, int ok);
+
 static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend)
+{
+    return json_fast_parse2(ctx, buf, buf_len, latin1, pend, NULL);
+}
+
+static JSValue json_fast_parse2(JSContext *ctx, const char *buf, size_t buf_len, bool latin1, const char **pend, JSString *text)
 {
     JSParseState s1, *s = &s1;
     const uint8_t *p;
@@ -134265,6 +134284,7 @@ static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, 
 
     js_parse_init(ctx, s, buf, buf_len, "<input>", 1);
     s->json_latin1 = latin1;
+    s->json_text = text;
     json_shape_cache_take(ctx->rt, s);
     p = json_fast_ws((const uint8_t *)buf);
     ok = json_fast_value(s, &p, 0, &val) == 0;
@@ -134277,6 +134297,11 @@ static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, 
             ok = 0;
         }
     }
+    return json_fast_end(ctx, s, val, ok);
+}
+
+static JSValue json_fast_end(JSContext *ctx, JSParseState *s, JSValue val, int ok)
+{
     json_shape_cache_free(ctx, s);
     if (ok)
         return val;
@@ -134287,6 +134312,81 @@ static JSValue json_fast_parse(JSContext *ctx, const char *buf, size_t buf_len, 
         JS_FreeValue(ctx, exc);
     }
     return JS_UNINITIALIZED;
+}
+
+#define JSON_PIECE 256      /* a name or number of so many characters is read by the general parser's readers, from a copy */
+
+#ifdef JS_SIMD
+/* The bits that any of the eight has */
+static inline uint32_t json_any8(js_u16x8 v)
+{
+    uint64_t w[2];
+
+    memcpy(w, &v, sizeof(w));
+    w[0] |= w[1];
+    w[0] |= w[0] >> 32;
+    return (uint16_t)(w[0] | w[0] >> 16);
+}
+#endif
+
+/* The readers look at `piece` now, also for the place of an error (which nobody sees, the text is read again). */
+static inline void json_piece(JSParseState *s, const uint8_t *piece, size_t n)
+{
+    s->buf_start = s->buf_ptr = s->line_start = s->mark = piece;
+    s->eol = piece - QJS_EMBED;
+    s->buf_end = piece + n;
+}
+
+static inline void json_narrow(uint8_t *to, const uint16_t *from, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        to[i] = (uint8_t)from[i];
+}
+
+#define JSON_WIDE 0
+#define JSON_CHAR uint8_t
+#define JSON_NAME(n) json_open_ ## n
+#include "quickjs-json-text.inc"
+#define JSON_WIDE 1
+#define JSON_CHAR uint16_t
+#define JSON_NAME(n) json_wide_ ## n
+#include "quickjs-json-text.inc"
+
+/* The value of a text read where it is, as json_fast_parse does; `share`: json_shares */
+static JSValue json_text_parse(JSContext *ctx, JSString *t, bool share)
+{
+    JSParseState s1, *s = &s1;
+    JSValue val = JS_UNDEFINED;
+    int ok;
+
+    if (!t->is_wide_char && t->kind != JS_STRING_KIND_INDIRECT && str8(t)[t->len] == 0)     /* the readers of numbers and words look one byte further */
+        return json_fast_parse2(ctx, (const char *)str8(t), t->len, true, NULL, share ? t : NULL);
+    js_parse_init(ctx, s, "", 0, "<input>", 1);
+    s->json_latin1 = true;
+    s->json_text = share ? t : NULL;
+    json_shape_cache_take(ctx->rt, s);
+    if (t->is_wide_char) {
+        const uint16_t *p = str16(t), *end = p + t->len;
+
+        p = json_wide_ws(p, end);
+        ok = json_wide_value(s, &p, end, 0, &val) == 0;
+        if (ok && json_wide_ws(p, end) != end) {
+            JS_FreeValue(ctx, val);
+            ok = 0;
+        }
+    } else {
+        const uint8_t *p = str8(t), *end = p + t->len;
+
+        p = json_open_ws(p, end);
+        ok = json_open_value(s, &p, end, 0, &val) == 0;
+        if (ok && json_open_ws(p, end) != end) {
+            JS_FreeValue(ctx, val);
+            ok = 0;
+        }
+    }
+    return json_fast_end(ctx, s, val, ok);
 }
 
 static JSValue JS_ParseJSON_internal2(JSContext *ctx, const char *buf, size_t buf_len,
@@ -134476,13 +134576,26 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
     const char *str;
     size_t len;
 
-    /* An 8-bit string without a reviver is parsed from its own bytes (Latin-1: JSON outside string literals is ASCII, and inside one
+    if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING_ROPE) {
+        JSValue text = js_force_tostring(ctx, argv[0]);
+        JSValueConst args[2] = { text, argc > 1 ? argv[1] : JS_UNDEFINED };
+
+        if (JS_IsException(text))
+            return JS_EXCEPTION;
+        obj = js_json_parse(ctx, this_val, 2, args);
+        JS_FreeValue(ctx, text);
+        return obj;
+    }
+    /* A string without a reviver is parsed from its own characters (Latin-1: JSON outside string literals is ASCII, and inside one
        a byte is its code point), with no UTF-8 copy of the input. Any failure is redone below from the UTF-8 copy, so every error,
        its message and its position are the ones the general path gives. */
     if (JS_VALUE_GET_TAG(argv[0]) == JS_TAG_STRING && !(argc > 1 && JS_IsFunction(ctx, argv[1]))) {
         JSString *jp = JS_VALUE_GET_STRING(argv[0]);
-        /* the tokenizer reads the byte after the end (a number's last digit test): it must be the terminator */
-        if (!jp->is_wide_char && str8(jp)[jp->len] == 0) {
+
+        obj = json_text_parse(ctx, jp, ctx->rt->json_share || ctx->rt->mem.target != 0);
+        if (!JS_IsUninitialized(obj))
+            return obj;
+        if (!jp->is_wide_char && jp->kind != JS_STRING_KIND_INDIRECT && str8(jp)[jp->len] == 0) {
             JSValue exc;
             obj = json_fast_parse(ctx, (const char *)str8(jp), jp->len, true, NULL);
             if (!JS_IsUninitialized(obj))
@@ -134550,6 +134663,21 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 #undef js_json_parse
+
+JSValue JS_ParseJSONText(JSContext *ctx, JSValueConst text, int flags)
+{
+    JSValue str = js_force_tostring(ctx, text), ret;
+    JSValueConst args[1];
+
+    if (JS_IsException(str))
+        return JS_EXCEPTION;
+    args[0] = str;
+    ctx->rt->json_share = (flags & JS_PARSE_JSON_SHARE) != 0;
+    ret = js_json_parse(ctx, JS_UNDEFINED, 1, args);
+    ctx->rt->json_share = false;
+    JS_FreeValue(ctx, str);
+    return ret;
+}
 
 static JSValue js_json_isRawJSON(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
