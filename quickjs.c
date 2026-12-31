@@ -22292,7 +22292,7 @@ static JSValue js_error_stack_format(JSContext *ctx, JSErrorStackData *esd)
         dbuf_putc(&dbuf, '\n');
     }
     if (dbuf_error(&dbuf))
-        ret = JS_NULL;
+        ret = JS_ThrowOutOfMemory(ctx);
     else
         ret = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
     dbuf_free(&dbuf);
@@ -22819,8 +22819,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         esd = JS_IsException(lazy_obj) ? NULL
             : js_mallocz(ctx, sizeof(*esd) + i * sizeof(esd->frames[0]));
         if (!esd) {
-            /* Out of memory: drop the frames and leave the slot empty, which is
-               what the eager path did on a dbuf failure. */
+            /* Out of memory: drop the frames. The error can do without them, but its stack stays a string. */
             for (k = 0; k < i; k++) {
                 JS_FreeValue(ctx, lazy_frames[k].func_name);
                 JS_FreeAtom(ctx, lazy_frames[k].filename);
@@ -22828,7 +22827,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                     JS_FreeValue(ctx, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, lazy_frames[k].bc));
             }
             JS_FreeValue(ctx, lazy_obj);
-            stack = JS_NULL;
+            stack = js_empty_string(rt);
         } else {
             esd->count = i;
             memcpy(esd->frames, lazy_frames, i * sizeof(esd->frames[0]));
@@ -22873,6 +22872,10 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
             stack = JS_NULL;
         else
             stack = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
+            JS_Throw(ctx, saved_exception);
+        }
+        if (JS_IsException(stack))
+            stack = js_empty_string(rt);
         dbuf_free(&dbuf);
     }
 
