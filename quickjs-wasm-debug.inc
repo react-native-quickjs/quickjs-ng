@@ -558,7 +558,7 @@ static JSValue jd_view(JSContext *ctx, JWOwner *own, int kind, JWView **pw)
     w->obj = w->names.index = JS_UNDEFINED;
     w->n = kind < JWN_COUNT ? jd_count(own->m, kind) : 0;
     JS_VALUE_GET_OBJ(o)->u.opaque = w;
-    JS_VALUE_GET_OBJ(o)->extensible = kind == JWN_ARRAY; /* it gets a length */
+    JO_T(JS_VALUE_GET_OBJ(o))->extensible = kind == JWN_ARRAY; /* it gets a length */
     if (pw != NULL)
         *pw = w;
     return o;
@@ -596,7 +596,7 @@ static JSValue jd_object(JSContext *ctx, JWOwner *own, JSValueConst v, const JWO
         if (jd_inner_names(ctx, m, 10, i, "field", &w->names) < 0)
             goto fail;
     }
-    JS_VALUE_GET_OBJ(o)->extensible = false;
+    JO_T(JS_VALUE_GET_OBJ(o))->extensible = false;
 
     js_dbuf_init(ctx, &d);
     if (m != NULL) {

@@ -250,7 +250,7 @@ static bool gcp_is_big(const JSGCObjectHeader *gp)
 {
     const JSObject *p = (const JSObject *)gp;
 
-    return JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS(p) == JS_CLASS_ARRAY && p->fast_array && JS_ARR_GENERIC(p) && !p->has_weak_ref &&
+    return JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JS_ARR_GENERIC(p) && !JO_T(p)->has_weak_ref &&
            js_array_held(p) > GCP_PART;
 }
 
@@ -289,7 +289,7 @@ static void gcp_big_next(JSRuntime *rt)
         rt->gcp.big = NULL;
         return;
     }
-    if (!p->fast_array || !JS_ARR_GENERIC(p)) {     /* frozen meanwhile, or of another kind: it is live, and looked at in one go */
+    if (!JO_W(p)->fast_array || !JS_ARR_GENERIC(p)) {     /* frozen meanwhile, or of another kind: it is live, and looked at in one go */
         rt->gcp.big = NULL;
         gcp_leave(rt, p);
         return;
@@ -789,7 +789,7 @@ static void gcp_hide_dead(JSRuntime *rt)
     if (rt->gcp.cells == 0)
         return;
     GCP_EACH(rt, p) {
-        if (JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !((JSObject *)p)->has_weak_ref)
+        if (JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT || !JO_T(((JSObject *)p))->has_weak_ref)
             continue;
         rt->gcp.cells--;
         reset_weak_ref(rt, weak_take(rt, (JSObject *)p));
@@ -956,7 +956,7 @@ static void gcp_step1(JSRuntime *rt)
                         gcp_touch(rt, p);
                         break;
                     }
-                    if (cells && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && ((JSObject *)p)->has_weak_ref)
+                    if (cells && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && JO_T(((JSObject *)p))->has_weak_ref)
                         rt->gcp.cells++;
                 }
             k |= 31;
@@ -989,7 +989,7 @@ static void gcp_step1(JSRuntime *rt)
                 JS_GC_ENROLLED(p) = 0;
                 JS_GC_MARK(p) = 1;
                 if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
-                    ((JSObject *)p)->gc_cut = 0;
+                    JO_T(((JSObject *)p))->gc_cut = 0;
                 /* any other goes with the last object that holds it; the entries up to this one were all read */
                 if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE || JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_SHAPE)
                     *gcp_dead(rt, rt->gcp.dead_all++) = p;
@@ -1059,7 +1059,7 @@ static bool gcp_due(JSRuntime *rt);
 /* `p` is dead but waits to be freed: no pointer that counts nothing may lead to it any more. */
 static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
 {
-    if (unlikely(p->has_weak_ref))
+    if (unlikely(JO_T(p)->has_weak_ref))
         reset_weak_ref(rt, weak_take(rt, p));
 #if QJS_JIT
     if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->jit_self == p)
@@ -1166,7 +1166,7 @@ static void gcp_free_dead_object(JSRuntime *rt, JSGCObjectHeader *p, JSFreeAcc *
 {
     if (likely(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && js_in_tree((JSObject *)p)))
         free_tree(rt, (JSObject *)p, acc);
-    else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS((JSObject *)p) == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
+    else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS((JSObject *)p) == JS_CLASS_BYTECODE_FUNCTION && !JO_T(((JSObject *)p))->has_weak_ref)
         free_function_object(rt, (JSObject *)p, acc);
     else
         free_gc_object(rt, p);

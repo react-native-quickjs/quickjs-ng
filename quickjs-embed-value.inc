@@ -89,7 +89,7 @@ bool JS_IsDenseArray(JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(v);
-    if (JS_CLASS(p) != JS_CLASS_ARRAY || (!p->fast_array && !js_array_is_frozen(p)) || (p->fast_array && p->holey))
+    if (JS_CLASS(p) != JS_CLASS_ARRAY || (!JO_W(p)->fast_array && !js_array_is_frozen(p)) || (JO_W(p)->fast_array && JO_W(p)->holey))
         return false;
     len = JS_PROPS(p)[0].u.value;
     return JS_VALUE_GET_TAG(len) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(len) == js_array_held(p);
@@ -213,7 +213,7 @@ static void js_keep_constructor_name(JSContext *ctx, JSObject *p)
     JSEmbedRT *e = &ctx->rt->embed;
     JSValue name;
 
-    if (!p->extensible || p->is_exotic || JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+    if (!JO_T(p)->extensible || JO_W(p)->is_exotic || JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
         return;
     name = get_func_name_value(ctx, js_known_constructor(p));
     if (!JS_IsString(name) || js_string_length(name) == 0) {
@@ -234,7 +234,7 @@ static void js_note_maker(JSContext *ctx, JSObject *proto, JSObject *ctor)
     JSEmbedRT *e = &ctx->rt->embed;
     JSValue name;
 
-    if (proto->is_exotic || !proto->extensible || !JS_IsUndefined(js_known_constructor(proto)))
+    if (JO_W(proto)->is_exotic || !JO_T(proto)->extensible || !JS_IsUndefined(js_known_constructor(proto)))
         return;
     name = get_func_name_value(ctx, JS_MKPTR(JS_TAG_OBJECT, ctor));
     if (!JS_IsString(name) || js_string_length(name) == 0 || !js_own_key(ctx, &e->maker_name))
@@ -387,7 +387,7 @@ int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom name, QJSLazy
     JSLazyHost *l;
     JSProperty *pr;
 
-    if (!p || JS_CLASS(p) == JS_CLASS_PROXY || (p->is_exotic && JS_CLASS(p) != JS_CLASS_HOST_EXOTIC && JS_CLASS(p) != JS_CLASS_HOST_CALLABLE_EXOTIC)) {
+    if (!p || JS_CLASS(p) == JS_CLASS_PROXY || (JO_W(p)->is_exotic && JS_CLASS(p) != JS_CLASS_HOST_EXOTIC && JS_CLASS(p) != JS_CLASS_HOST_CALLABLE_EXOTIC)) {
         JS_FreeValue(ctx, data);
         JS_ThrowTypeError(ctx, "the object can have no such property");
         return -1;
@@ -507,14 +507,14 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
         gs->getter = JS_VALUE_GET_OBJ(js_dup(getter));
         gs->setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
         /* the shape stays as it is, so whoever recorded one of the functions is told here */
-        if (p->gv_watched) {
+        if (JO_W(p)->gv_watched) {
             js_gv_obj_changes(ctx->rt, p, prop);
             js_aot_obj_event(ctx->rt, p, JS_AOT_EV_EDIT, prop, JS_UNDEFINED);
         }
         find_own_property(&pr, p, prop);
         js_prop_free_getset(ctx->rt, pr);
         pr->u.getset = gs;
-        if (p->is_prototype) {
+        if (JO_W(p)->is_prototype) {
             ic_watchpoint_bump(ctx->rt);
         }
     }
@@ -855,7 +855,7 @@ int JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj)
         JS_ThrowTypeError(ctx, "the prototype of this value cannot be made immutable");
         return -1;
     }
-    p->is_uncatchable_error = 1;
+    JO_T(p)->is_uncatchable_error = 1;
     return 0;
 }
 

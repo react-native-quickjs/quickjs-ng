@@ -242,7 +242,7 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
     }
     if (JS_SHAPE(p)->proto != NULL)
         im_reach(K, JIT_OBJVAL(JS_SHAPE(p)->proto), IE_PROTO, no, 0, cost + 1);
-    if ((b != NULL || p->is_prototype) && JS_SHAPE(p)->is_hashed) {
+    if ((b != NULL || JO_W(p)->is_prototype) && JS_SHAPE(p)->is_hashed) {
         uint32_t s = im_find(K, (uint64_t)(uintptr_t)JS_SHAPE(p));
 
         if (s != 0)
@@ -263,12 +263,12 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
                 im_reach(K, JIT_OBJVAL(pr->u.getset->setter), IE_SETTER, no, prs->atom, cost + 2);
         } else if (t == JS_PROP_NORMAL) {
             /* what functions and prototypes have stays where it is; other objects come and go */
-            int stays = b != NULL || p->is_prototype || jit_bc_of(pr->u.value) != NULL;
+            int stays = b != NULL || JO_W(p)->is_prototype || jit_bc_of(pr->u.value) != NULL;
 
             im_reach(K, pr->u.value, IE_PROP, no, prs->atom, cost + (prs->atom == JS_ATOM_prototype ? 1 : stays ? 2 : 4));
         }
     }
-    if (p->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && p->u.array.count <= 32)
+    if (JO_W(p)->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && p->u.array.count <= 32)
         for (i = 0; i < (int)p->u.array.count; i++)
             im_reach(K, p->u.array.u.values[i], IE_ELEM, no, (uint32_t)i, cost + 6);
 }
@@ -673,7 +673,7 @@ static int im_super(JSImSave *K, const JJPicWay *w)
     if (atom == 0 || im_ent(K, q) == 0)
         return 0;
     for (; find_own_property(&pr, q, w->atom) == NULL; q = JS_SHAPE(q)->proto)
-        if (q->is_exotic || JS_SHAPE(q)->proto == NULL || ++n > JIT_CHAIN || im_ent(K, JS_SHAPE(q)->proto) == 0 ||
+        if (JO_W(q)->is_exotic || JS_SHAPE(q)->proto == NULL || ++n > JIT_CHAIN || im_ent(K, JS_SHAPE(q)->proto) == 0 ||
             !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, JS_SHAPE(q)->proto)))
             return 0;
     return im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : IF_VALUE, im_ent(K, q), atom, im_value(K, im_bits(w->val))) &&

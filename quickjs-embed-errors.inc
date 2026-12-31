@@ -2751,7 +2751,7 @@ static bool js_put_v8(JSContext *ctx, DynBuf *d, const char *fmt, JSValueConst a
             JS_FreeValue(ctx, v);
             break;
         case 'o':
-            if (f && f->is_constructor) {
+            if (f && JO_T(f)->is_constructor) {
                 dbuf_putstr(d, "Construct");
                 break;
             }
@@ -2892,7 +2892,7 @@ static JSValue js_throw_v8_index(JSContext *ctx, JSValueConst val)
     JSValue ret;
 
     js_dbuf_init(ctx, &d);
-    if (f && f->is_constructor) {
+    if (f && JO_T(f)->is_constructor) {
         JSValueConst name = js_plain_property(f, JS_ATOM_name);
 
         str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
@@ -3255,7 +3255,7 @@ static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *
 
         if (!js_get_length32(ctx, &len, JS_MKPTR(JS_TAG_OBJECT, p))) {
             for (i = 0; i < len; i++) {
-                JSValue v = p->fast_array ? JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), i) : JS_UNDEFINED;
+                JSValue v = JO_W(p)->fast_array ? JS_GetPropertyUint32(ctx, JS_MKPTR(JS_TAG_OBJECT, p), i) : JS_UNDEFINED;
                 const bool found = JS_IsObject(v) && JS_VALUE_GET_OBJ(v) == q;
 
                 JS_FreeValue(ctx, v);

@@ -199,11 +199,11 @@ static inline bool gco_fits(JSGCObjectHeader *gp)
         switch (JS_CLASS(p)) {
         case JS_CLASS_OBJECT:
         case JS_CLASS_BYTECODE_FUNCTION:
-            return !p->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG;
+            return !JO_T(p)->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG;
         case JS_CLASS_ARRAY:
-            return !p->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
+            return !JO_T(p)->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
         default:
-            return !p->free_mark && gco_kind(gp) && gco_is_small(gp);
+            return !JO_T(p)->free_mark && gco_kind(gp) && gco_is_small(gp);
         }
     }
     if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF)
@@ -216,7 +216,7 @@ static inline int gco_age(const JSGCObjectHeader *gp)
 {
     const JSObject *p = (const JSObject *)gp;
 
-    return likely(JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) ? (p->gc_old ? GCO_AGES : p->gc_live) :
+    return likely(JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) ? (JO_T(p)->gc_old ? GCO_AGES : JO_T(p)->gc_live) :
         JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF ? ((const JSVarRef *)gp)->gc_age : ((const JSAsyncFunctionData *)gp)->gc_age;
 }
 static inline void gco_set_age(JSGCObjectHeader *gp, int age)
@@ -224,8 +224,8 @@ static inline void gco_set_age(JSGCObjectHeader *gp, int age)
     JSObject *p = (JSObject *)gp;
 
     if (likely(JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT)) {
-        p->gc_live = age == 1;
-        p->gc_old = age == GCO_AGES;
+        JO_T(p)->gc_live = age == 1;
+        JO_T(p)->gc_old = age == GCO_AGES;
     } else if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_VAR_REF) {
         ((JSVarRef *)gp)->gc_age = age;
     } else {
@@ -336,7 +336,7 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
             GCO_EDGE(((JSVarRef *)gp)->value);
         return true;
     }
-    if (p->has_weak_ref || (JS_CLASS(p) != JS_CLASS_OBJECT && JS_CLASS(p) != JS_CLASS_ARRAY && JS_CLASS(p) != JS_CLASS_BYTECODE_FUNCTION && !gco_hosts(p)))
+    if (JO_T(p)->has_weak_ref || (JS_CLASS(p) != JS_CLASS_OBJECT && JS_CLASS(p) != JS_CLASS_ARRAY && JS_CLASS(p) != JS_CLASS_BYTECODE_FUNCTION && !gco_hosts(p)))
         return false;
     pr = get_shape_prop(JS_SHAPE(p));
     n = JS_SHAPE(p)->prop_count;
@@ -433,7 +433,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
         if (unlikely(--JS_REF_COUNT(sh) <= 0))
             js_free_shape0(rt, sh);
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
-            if (!p->values_inline && JS_ARR_RAW(p) != NULL)
+            if (!JO_T(p)->values_inline && JS_ARR_RAW(p) != NULL)
                 js_free_block_acc(rt, JS_ARR_RAW(p), acc);
         } else if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION) {
             JSFunctionBytecode *b = p->u.func.function_bytecode;
@@ -442,7 +442,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
             if (b->jit_self == p)
                 b->jit_self = NULL;
 #endif
-            if (p->u.func.var_refs != NULL && !p->values_inline)
+            if (p->u.func.var_refs != NULL && !JO_T(p)->values_inline)
                 js_free_block_acc(rt, p->u.func.var_refs, acc);
             JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
         }
@@ -489,7 +489,7 @@ static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
             JSObject *p = (JSObject *)m[i];
             JSClassFinalizer *f = rt->class_array[JS_CLASS(p)].finalizer;
 
-            p->free_mark = 1;
+            JO_T(p)->free_mark = 1;
             if (f != NULL)
                 f(rt, JS_MKPTR(JS_TAG_OBJECT, p));
             p->u.opaque = NULL;
@@ -571,7 +571,7 @@ static no_inline uint32_t gco_trial(JSRuntime *rt, uint32_t n, int age, uint32_t
         }
         JS_GC_MARK(p) = 1;
         if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
-            ((JSObject *)p)->gc_cut = 0;
+            JO_T(((JSObject *)p))->gc_cut = 0;
             rt->gco.stk[free++] = p;
         }                               /* any other goes with the last object that holds it */
     }

@@ -343,7 +343,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
         return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? im_hold(M, pr->u.value, e->x) : IM_NONE;
     case IE_ELEM:
         p = im_obj(M, e->a);
-        return p != NULL && p->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && e->b < p->u.array.count ?
+        return p != NULL && JO_W(p)->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && e->b < p->u.array.count ?
                im_hold(M, p->u.array.u.values[e->b], e->x) : IM_NONE;
     case IE_PROTO:
         p = im_obj(M, e->a);

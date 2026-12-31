@@ -535,7 +535,7 @@ static void js_wasm_set_trap(JSValueConst err)
 #if QJS_EMBED
         js_error_set_trap(err);
 #else
-        JS_VALUE_GET_OBJ(err)->holey = 1;
+        JO_W(JS_VALUE_GET_OBJ(err))->holey = 1;
 #endif
 }
 static int jw_never_caught(JSValueConst err)
@@ -543,7 +543,7 @@ static int jw_never_caught(JSValueConst err)
 #if QJS_EMBED
     return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || js_error_is_trap(err));
 #else
-    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JS_VALUE_GET_OBJ(err)->holey);
+    return JS_GetClassID(err) == JS_CLASS_ERROR && (JS_IsUncatchableError(err) || JO_W(JS_VALUE_GET_OBJ(err))->holey);
 #endif
 }
 
@@ -1489,7 +1489,7 @@ static JSValue js_wasm_func_call(JSContext *ctx, JSValueConst func_obj, JSValueC
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
-    sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
+    JO_T(sf)->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     if (t->np > JW_ARGS && (a = js_malloc(ctx, t->np * sizeof(*a))) == NULL)

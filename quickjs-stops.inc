@@ -440,7 +440,7 @@ static JSAsyncFunctionState *js_stops_state(JSGCObjectHeader *g)
 
     if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         return ((JSAsyncFunctionData *)g)->is_active ? &((JSAsyncFunctionData *)g)->func_state : NULL;
-    if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark)
+    if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_JS_OBJECT || JO_T(p)->free_mark)
         return NULL;
     if (JS_CLASS(p) == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
@@ -512,7 +512,7 @@ static int js_stops_template(const JSFunctionBytecode *b, int i)
 {
     for (; i < b->cpool_count; i++)
         if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(b->cpool[i])) == JS_CLASS_ARRAY &&
-            !JS_VALUE_GET_OBJ(b->cpool[i])->extensible)
+            !JO_T(JS_VALUE_GET_OBJ(b->cpool[i]))->extensible)
             break;
     return i;
 }
@@ -730,7 +730,7 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
         JSObject *p = (JSObject *)g;
         JSStopSwap *w;
 
-        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark || !js_class_has_bytecode(JS_CLASS(p)))
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || JO_T(p)->free_mark || !js_class_has_bytecode(JS_CLASS(p)))
             continue;
         w = js_stops_swap_of(swaps, count, p->u.func.function_bytecode);
         if (w == NULL || w->to == NULL)

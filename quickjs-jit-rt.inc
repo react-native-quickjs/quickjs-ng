@@ -774,7 +774,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
                 return r;
             p = JS_VALUE_GET_OBJ(r);
         }
-        p->is_constructor = c->has_prototype;
+        JO_T(p)->is_constructor = c->has_prototype;
         to = js_object_record(p);
         for (i = 0; i < (int)nref; i++) {
             const JSClosureVar *v = &c->closure_var[i];
@@ -789,7 +789,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
             }
             JS_VAR_REF_DUP(to[i]);
         }
-        p->values_inline = nref != 0;
+        JO_T(p)->values_inline = nref != 0;
         p->u.func.function_bytecode = JS_VALUE_GET_PTR(js_dup(JIT_BCVAL(c)));
         js_jit_closure_made(c, p);
         p->u.func.home_object = NULL;
@@ -979,7 +979,7 @@ static int jit_iter_cursor(JSContext *ctx, JSValue v)
 {
     JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
 
-    return p != NULL && JS_CLASS(p) == JS_CLASS_ARRAY && p->fast_array && p != ctx->delegate_result && js_array_iteration_pristine(ctx, p) &&
+    return p != NULL && JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && p != ctx->delegate_result && js_array_iteration_pristine(ctx, p) &&
            !js_array_iter_return_possible(ctx);
 }
 
@@ -997,7 +997,7 @@ static int jit_iter_plain(JSContext *ctx)
     q = JS_SHAPE(ip)->proto;
     if (q == NULL || JS_SHAPE(q)->proto == NULL || JS_SHAPE(JS_SHAPE(q)->proto)->proto != NULL)
         return 0;
-    ap->gv_watched = ip->gv_watched = q->gv_watched = JS_SHAPE(q)->proto->gv_watched = 1;
+    JO_W(ap)->gv_watched = JO_W(ip)->gv_watched = JO_W(q)->gv_watched = JO_W(JS_SHAPE(q)->proto)->gv_watched = 1;
     ctx->iter_same[0] = ap;
     ctx->iter_same[1] = ip;
     ctx->iter_same[2] = q;
@@ -1014,7 +1014,7 @@ static JSObject *jit_plain_array(JSContext *ctx, JSValue v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return NULL;
     p = JS_VALUE_GET_OBJ(v);
-    if (JS_CLASS(p) != JS_CLASS_ARRAY || JS_SHAPE(p) != ctx->array_shape || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) || p == ap ||
+    if (JS_CLASS(p) != JS_CLASS_ARRAY || JS_SHAPE(p) != ctx->array_shape || !JO_W(p)->fast_array || JO_W(p)->holey || !JS_ARR_GENERIC(p) || p == ap ||
         JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != p->u.array.count)
         return NULL;
     if (unlikely(rt->arr_same[0] != ap)) {
@@ -1026,7 +1026,7 @@ static JSObject *jit_plain_array(JSContext *ctx, JSValue v)
             find_own_property(&pr, ap, JS_ATOM_Symbol_isConcatSpreadable) != NULL || find_own_property(&pr, op, JS_ATOM_Symbol_isConcatSpreadable) != NULL)
             return NULL;
         ac = JS_VALUE_GET_OBJ(ctx->array_ctor);
-        ap->gv_watched = op->gv_watched = ac->gv_watched = 1;   /* every way of changing them is reported from now on */
+        JO_W(ap)->gv_watched = JO_W(op)->gv_watched = JO_W(ac)->gv_watched = 1;   /* every way of changing them is reported from now on */
         rt->arr_same[0] = ap;
         rt->arr_same[1] = ac;
         rt->arr_same[2] = op;
@@ -1129,7 +1129,7 @@ static int js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
             continue;
         bt[i].func = J->selfb[k];
         /* the one of a constructor is for `new` alone */
-        if (JS_VALUE_GET_OBJ(J->selfb[k])->is_constructor)
+        if (JO_T(JS_VALUE_GET_OBJ(J->selfb[k]))->is_constructor)
             bt[i].is_constructor = true;
         bt[i].bc = NULL;
         bt[i].program = NULL;
@@ -2149,12 +2149,12 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
     uint32_t i, n;
 
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(args) != JS_TAG_OBJECT || jit_bc_of((JSValue)new_target) == NULL ||
-        JS_CLASS(co = JS_VALUE_GET_OBJ(func)) != JS_CLASS_BYTECODE_FUNCTION || !co->is_constructor)
+        JS_CLASS(co = JS_VALUE_GET_OBJ(func)) != JS_CLASS_BYTECODE_FUNCTION || !JO_T(co)->is_constructor)
         return JS_UNINITIALIZED;
     b = co->u.func.function_bytecode;
     p = JS_VALUE_GET_OBJ(args);
     if (b->is_derived_class_constructor || !js_jit_new_enters(b) || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
-        !(JS_CLASS(p) == JS_CLASS_ARRAY || JS_CLASS(p) == JS_CLASS_ARGUMENTS) || !p->fast_array || p->holey || !JS_ARR_GENERIC(p) ||
+        !(JS_CLASS(p) == JS_CLASS_ARRAY || JS_CLASS(p) == JS_CLASS_ARGUMENTS) || !JO_W(p)->fast_array || JO_W(p)->holey || !JS_ARR_GENERIC(p) ||
         (n = p->u.array.count) > countof(v) || JS_SHAPE(p)->prop_count == 0 || get_shape_prop(JS_SHAPE(p))[0].atom != JS_ATOM_length ||
         (get_shape_prop(JS_SHAPE(p))[0].flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT ||
         (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n || ctx->interrupt_counter <= 1)
@@ -3812,9 +3812,9 @@ static void jit_log_val(JSRuntime *rt, FILE *f, JSValue v)
 
         if (JS_CLASS(p) == JS_CLASS_ARRAY)
         {
-            uint32_t n = p->fast_array ? p->u.array.count : 0, i;
+            uint32_t n = JO_W(p)->fast_array ? p->u.array.count : 0, i;
 
-            fprintf(f, "array(%" PRIx64 "):%s%s:%u:", *(uint64_t *)((char *)p + 16), p->fast_array ? "fast" : "slow", p->holey ? "+holes" : "", n);
+            fprintf(f, "array(%" PRIx64 "):%s%s:%u:", *(uint64_t *)((char *)p + 16), JO_W(p)->fast_array ? "fast" : "slow", JO_W(p)->holey ? "+holes" : "", n);
             for (i = 0; i < n && i < 4 && JS_ARR_GENERIC(p); i++)
                 fprintf(f, "%s%d", i ? "," : "", JS_VALUE_GET_TAG(JS_ARR_VALS_RD(p)[i]));
         }

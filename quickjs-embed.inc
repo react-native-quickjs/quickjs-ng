@@ -241,7 +241,7 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
         return NULL;
     }
     JS_SET_CLASS(p, class_id);
-    p->extensible = 1;
+    JO_T(p)->extensible = 1;
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
     JS_SET_ROOM(p, sh->room);
     JS_SET_SHAPE(p, sh);
@@ -262,8 +262,8 @@ JSValue JS_NewHostObject(JSContext *ctx, const QJSHostTemplate *t, JSValueConst 
                           4 + more + (n > 8 ? (n + 63) / 64 : 0), proto, exotic);
     if (!p)
         return JS_EXCEPTION;
-    p->is_exotic = exotic;
-    p->is_constructor = t->call != NULL;
+    JO_W(p)->is_exotic = exotic;
+    JO_T(p)->is_constructor = t->call != NULL;
     p->u.host_data[0] = n;
     for (i = 0; i < 2 + more; i++)
         *js_host_field(p, i) = JS_UNDEFINED;
@@ -380,7 +380,7 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
-    sf->is_constructor = !JS_IsUndefined(new_target);
+    JO_T(sf)->is_constructor = !JS_IsUndefined(new_target);
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     sf->arg_buf = (JSValue *)argv;
@@ -502,7 +502,7 @@ JSValue JS_NewHostFunction(JSContext *ctx, const QJSHostFn *fn, JSValueConst own
     p->u.host_fn.realm = JS_DupContext(ctx);
     p->u.host_fn.fn = fn;
     p->u.host_fn.owner = JS_IsObject(owner) ? JS_VALUE_GET_OBJ(js_dup(owner)) : NULL;
-    p->is_constructor = fn->instance != NULL;
+    JO_T(p)->is_constructor = fn->instance != NULL;
     f = JS_MKPTR(JS_TAG_OBJECT, p);
     if (js_function_set_properties(ctx, f, name, length)) {
         JS_FreeValue(ctx, f);
@@ -1726,7 +1726,7 @@ static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
             free_property(ctx->rt, &prop[i], prs[i].flags);
     js_free(ctx, prop);
     js_free_shape(ctx->rt, old);
-    p->extensible = 1;
+    JO_T(p)->extensible = 1;
     return 0;
 }
 
@@ -1802,7 +1802,7 @@ int JS_DetachGlobalObject(JSContext *ctx)
         JS_FreeValue(ctx, v);
         return -1;
     }
-    JS_VALUE_GET_OBJ(v)->gv_watched = 1;
+    JO_W(JS_VALUE_GET_OBJ(v))->gv_watched = 1;
     js_gv_cell_invalidate(ctx->rt);
     ctx->global_obj = v;
     ctx->global_has_hooks = false;

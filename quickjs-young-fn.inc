@@ -127,11 +127,11 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
 
     *(uint64_t *)cell = head + si;
     JS_HEAD_CLEAR(p);
-    p->extensible = true;
-    p->is_constructor = c->has_prototype;
+    JO_T(p)->extensible = true;
+    JO_T(p)->is_constructor = c->has_prototype;
     JS_SET_ROOM(p, sh->room);
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
-    p->values_inline = c->closure_var_count != 0;
+    JO_T(p)->values_inline = c->closure_var_count != 0;
     JS_SET_ARR_KIND(p, 0x80);
     Y_EPOCH_OF(p) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
     JS_SET_SHAPE(p, sh);

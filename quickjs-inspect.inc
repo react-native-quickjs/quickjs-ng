@@ -1429,7 +1429,7 @@ static uint64_t hs_object_size(JSRuntime *rt, JSObject *p)
     switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
-        if (p->fast_array && !p->values_inline)
+        if (JO_W(p)->fast_array && !JO_T(p)->values_inline)
             n += p->u.array.count * (JS_ARR_GENERIC(p) ? sizeof(JSValue) : 8);
         break;
     case JS_CLASS_ARRAY_BUFFER:
@@ -1771,7 +1771,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
     switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
-        if (JS_ARR_GENERIC(p) && (p->fast_array || JS_CLASS(p) == JS_CLASS_ARRAY)) {
+        if (JS_ARR_GENERIC(p) && (JO_W(p)->fast_array || JS_CLASS(p) == JS_CLASS_ARRAY)) {
             n = js_array_held(p);
             for (i = 0; (uint32_t)i < n; i++) {
                 JSValue v = JS_ARR_VALS_RD(p)[i];
@@ -2233,7 +2233,7 @@ JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id)
 
     js_gc_settle(ctx->rt);
     GC_EACH_USED(ctx->rt, gp) {
-        if (hs_id(gp) == id && JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && !((JSObject *)gp)->free_mark)
+        if (hs_id(gp) == id && JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && !JO_T(((JSObject *)gp))->free_mark)
             return js_dup(JS_MKPTR(JS_TAG_OBJECT, gp));
     }
     return JS_UNDEFINED;
@@ -2259,7 +2259,7 @@ JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
         if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
             continue;
         p = (JSObject *)gp;
-        if (p->free_mark)
+        if (JO_T(p)->free_mark)
             continue;
         for (o = JS_SHAPE(p)->proto; o != NULL && o != want; o = JS_SHAPE(o)->proto)
             ;

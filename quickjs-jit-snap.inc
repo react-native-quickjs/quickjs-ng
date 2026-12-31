@@ -421,7 +421,7 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
     JSAotFact *g;
     JSObject *next = JS_SHAPE(p)->proto;
 
-    if (js_aot_facts_off_mask() != 0 || (p->is_exotic && JS_CLASS(p) != JS_CLASS_ARRAY))
+    if (js_aot_facts_off_mask() != 0 || (JO_W(p)->is_exotic && JS_CLASS(p) != JS_CLASS_ARRAY))
         return 0;
     g = watch_find(ctx->rt, p, atom, JS_UNINITIALIZED, 0);
     if (g == NULL) {
@@ -695,7 +695,7 @@ static uint32_t native_new_of(JSContext *ctx, const JSObject *p)
     int c = JS_CLASS(p) == JS_CLASS_C_FUNCTION ? p->u.cfunc.cproto : JS_CFUNC_generic;
 
     if ((c != JS_CFUNC_constructor && c != JS_CFUNC_constructor_magic && c != JS_CFUNC_constructor_or_func && c != JS_CFUNC_constructor_or_func_magic) ||
-        p->u.cfunc.realm != ctx || !p->is_constructor)
+        p->u.cfunc.realm != ctx || !JO_T(p)->is_constructor)
         return 0;
     return (c == JS_CFUNC_constructor || c == JS_CFUNC_constructor_or_func ? NK_NEW : NK_NEW_MAGIC) | (uint32_t)p->u.cfunc.length << 8;
 }
@@ -1206,7 +1206,7 @@ static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay
     w->holder = g->holder;
     w->watched = 1;
     for (q = g->holder; ; q = JS_SHAPE(q)->proto) {
-        if (q == NULL || q->is_exotic || ++n > JIT_CHAIN || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(q)))
+        if (q == NULL || JO_W(q)->is_exotic || ++n > JIT_CHAIN || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(q)))
             return 0;
         prs = find_own_property(&pr, q, g->atom);
         if (prs != NULL)
@@ -1522,7 +1522,7 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
 
         if (prs == NULL)
             continue;
-        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !p->gv_watched || p->is_exotic)
+        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !JO_W(p)->gv_watched || JO_W(p)->is_exotic)
             return NULL;
         if (write)
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;
@@ -1542,7 +1542,7 @@ static int jit_global_getter(JSContext *ctx, JSJitJob *job, JSAtom atom, JJPicWa
     JSShapeProperty *prs;
     JSProperty *pr;
 
-    if (rt->jit->save != NULL || p->is_exotic || !vars->gv_watched || !p->gv_watched || find_own_property(&pr, vars, atom) != NULL ||
+    if (rt->jit->save != NULL || JO_W(p)->is_exotic || !JO_W(vars)->gv_watched || !JO_W(p)->gv_watched || find_own_property(&pr, vars, atom) != NULL ||
         (prs = find_own_property(&pr, p, atom)) == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(pr).getter) == NULL ||
         (JS_CLASS(f) == JS_CLASS_C_FUNCTION && (jit_native_getter(f) != 0 || f->u.cfunc.cproto == JS_CFUNC_field)) ||
         !jit_ref(rt, &job->co->refs, JIT_OBJVAL(p)) || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !jit_names_global(rt, job, atom))
@@ -1749,7 +1749,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     JSShapeProperty *prs;
     int32_t sh = -1;
 
-    if (co->is_exotic)
+    if (JO_W(co)->is_exotic)
         return -1;
     o = js_create_from_ctor_cap_y(ctx, JIT_OBJVAL(co), JS_CLASS_OBJECT, JS_INST_ROOM(b), 1);
     if (JS_IsException(o)) {

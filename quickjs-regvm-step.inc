@@ -1858,7 +1858,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_field(uint8_t *ip, JSValue *fr, JSRe
                 JSValue val = js_dup(regs[v]);
                 if (JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT) {
                     JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
-                    if (likely(!po->is_exotic)) {
+                    if (likely(!JO_W(po)->is_exotic)) {
                         JSProperty *pr;
                         JSShapeProperty *prs = find_own_property(&pr, po, atom);
                         if (likely(prs != NULL &&
@@ -4492,7 +4492,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_object_fill(uint8_t *ip, JSValue *fr, JSReg
                 tpl = &b->objlit_tab[ti];
                 if (likely(JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT)) {
                     JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
-                    if (likely(!po->is_exotic && JS_SHAPE(po) == tpl->shape &&
+                    if (likely(!JO_W(po)->is_exotic && JS_SHAPE(po) == tpl->shape &&
                                (int)tpl->prop_count == n)) {
                         for (i2 = 0; i2 < n; i2++) {
 #if QJS_DRC
@@ -4772,7 +4772,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field(uint8_t *ip, JSValue *fr, JSRegRu
                             JSValue old = *slot;
 
 #if JS_ENABLE_IC
-                            if (unlikely(p->is_prototype))
+                            if (unlikely(JO_W(p)->is_prototype))
                                 ic_watchpoint_bump(ctx->rt);
 #endif
                             js_aot_content_store(ctx->rt, p, JS_SLOT_NO(JS_SHAPE(p), e->slot_off), regs[v]);
