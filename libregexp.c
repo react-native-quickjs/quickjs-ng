@@ -3836,7 +3836,8 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
    between matches (one per thread, handed out by moving it) so a pattern
    that needs a deep stack on every call does not allocate and regrow it each
    time. It comes from the C library, not the context's allocator, because
-   it outlives the context that grew it. */
+   it outlives the context that grew it. Except when the program has an
+   allocator of its own: then it is from there, and freed after each match. */
 #define LRE_SCRATCH_MAX_ELEMS ((size_t)1 << 20)
 static _Thread_local struct {
     StackElem *buf;
@@ -3859,6 +3860,18 @@ no_inline int lre_stack_realloc(REExecContext *s, size_t n)
     new_size = s->stack_size * 3 / 2;
     if (new_size < n)
         new_size = n;
+    if (lre_has_own_allocator(s->opaque)) {
+        bool first = s->stack_buf == s->static_stack_buf;
+
+        new_stack = lre_realloc(s->opaque, first ? NULL : s->stack_buf, new_size * sizeof(StackElem));
+        if (!new_stack)
+            return -1;
+        if (first)
+            memcpy(new_stack, s->stack_buf, s->stack_size * sizeof(StackElem));
+        s->stack_size = new_size;
+        s->stack_buf = new_stack;
+        return 0;
+    }
     if (!(s->stack_buf == s->static_stack_buf && lre_scratch.buf &&
           lre_scratch.size >= new_size)) {
         /* the block is not charged to the context's allocator, so ask it
@@ -3895,6 +3908,10 @@ static void stack_release(REExecContext *s)
 {
     if (s->stack_buf == s->static_stack_buf)
         return;
+    if (lre_has_own_allocator(s->opaque)) {
+        lre_realloc(s->opaque, s->stack_buf, 0);
+        return;
+    }
     if (!lre_scratch.buf && s->stack_size <= LRE_SCRATCH_MAX_ELEMS) {
         lre_scratch.buf = s->stack_buf;
         lre_scratch.size = s->stack_size;
@@ -4740,6 +4757,11 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 void *lre_realloc(void *opaque, void *ptr, size_t size)
 {
     return realloc(ptr, size);
+}
+
+bool lre_has_own_allocator(void *opaque)
+{
+    return false;
 }
 
 int main(int argc, char **argv)

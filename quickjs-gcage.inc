@@ -72,11 +72,11 @@ static void gco_end(JSRuntime *rt)
         GCOCohort *c = rt->gco.spare;
 
         rt->gco.spare = c->next;
-        __builtin_free(c);
+        js_side_free(rt, c);
     }
-    __builtin_free(rt->gco.m);
-    __builtin_free(rt->gco.stk);
-    __builtin_free(rt->gco.zero);
+    js_side_free(rt, rt->gco.m);
+    js_side_free(rt, rt->gco.stk);
+    js_side_free(rt, rt->gco.zero);
     rt->gco.zero = NULL;
     rt->gco.zero_cap = 0;
     rt->gco.m = rt->gco.stk = NULL;
@@ -90,7 +90,7 @@ static GCOCohort *gco_new(JSRuntime *rt)
 
     if (c != NULL)
         rt->gco.spare = c->next;
-    else if ((c = __builtin_malloc(sizeof(*c))) == NULL)
+    else if ((c = js_side_malloc(rt, sizeof(*c))) == NULL)
         return NULL;
     init_list_head(&c->objs);
     c->next = NULL;
@@ -232,7 +232,7 @@ static inline __attribute__((always_inline)) bool gco_join(JSRuntime *rt, JSGCOb
 static no_inline void gco_zero_grow(JSRuntime *rt)
 {
     uint32_t cap = rt->gco.zero_cap ? rt->gco.zero_cap * 2 : 1024;
-    JSValue *t = __builtin_realloc(rt->gco.zero, cap * sizeof(*t));
+    JSValue *t = js_side_realloc(rt, rt->gco.zero, cap * sizeof(*t));
 
     if (t == NULL) {
         rt->gco.failed = true;          /* all members are taken to live, and everything is counted again */
@@ -439,10 +439,10 @@ static bool gco_room(JSRuntime *rt, uint32_t n)
     if (n <= rt->gco.cap)
         return true;
     n += n / 2;
-    if ((m = __builtin_realloc(rt->gco.m, n * sizeof(*m))) == NULL)
+    if ((m = js_side_realloc(rt, rt->gco.m, n * sizeof(*m))) == NULL)
         return false;
     rt->gco.m = m;
-    if ((s = __builtin_realloc(rt->gco.stk, n * sizeof(*s))) == NULL)
+    if ((s = js_side_realloc(rt, rt->gco.stk, n * sizeof(*s))) == NULL)
         return false;
     rt->gco.stk = s;
     rt->gco.cap = n;

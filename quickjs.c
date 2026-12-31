@@ -6718,6 +6718,31 @@ static void *js_def_realloc(void *opaque, void *ptr, size_t size)
     return realloc(ptr, size);
 }
 
+/* For what the engine keeps beside the program's blocks, such as the tables of a collection: from the runtime's allocator as well, but not counted, and
+   asking for it never starts a collection. */
+static inline void *js_side_malloc(JSRuntime *rt, size_t size)
+{
+    return rt->mf.js_malloc(rt->malloc_state.opaque, size);
+}
+static inline void *js_side_calloc(JSRuntime *rt, size_t count, size_t size)
+{
+    return rt->mf.js_calloc(rt->malloc_state.opaque, count, size);
+}
+static inline void *js_side_realloc(JSRuntime *rt, void *ptr, size_t size)
+{
+    return ptr != NULL ? rt->mf.js_realloc(rt->malloc_state.opaque, ptr, size) : js_side_malloc(rt, size);
+}
+static inline void js_side_free(JSRuntime *rt, void *ptr)
+{
+    if (ptr != NULL)
+        rt->mf.js_free(rt->malloc_state.opaque, ptr);
+}
+/* An allocator of the program's own may be good on one thread only, and end with the runtime: nothing of it can go to other runtimes. */
+static inline bool js_has_own_allocator(JSRuntime *rt)
+{
+    return rt->mf.js_malloc != js_def_malloc;
+}
+
 static const JSMallocFunctions def_malloc_funcs = {
     js_def_calloc,
     js_def_malloc,
@@ -7521,7 +7546,7 @@ static int y_keep_on = 1;       /* QJS_Y_KEEP: whether cells stay in the nursery
 static int y_recfrac = 40;      /* percent of a chunk's cells in use up to which it is used again */
 static int y_sites = -1; static struct { uintptr_t ra; uint64_t n; } y_site[256];
 static bool y_sites_on(void) { if (unlikely(y_sites < 0)) y_sites = js_env("QJS_Y_SITES") != NULL; return y_sites; }
-static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t first);
+static bool y_table_room(JSRuntime *rt, void *table, uint32_t *cap, uint32_t need, uint32_t first);
 static void y_roots_compact(YNursery *yn);
 #define Y_KEPT 0x80000000u      /* in the first word of a nursery cell, beside the number of its site: it lived through a collection */
 #define Y_SITE_OF(p) (*(uint32_t *)(p))
@@ -7534,7 +7559,7 @@ void qjs_y_note_slow(void *p) {
         while (y_site[k].ra && y_site[k].ra != ra) k = (k + 1) & 255;
         y_site[k].ra = ra; y_site[k].n++;
     }
-    if (yn->roots_n >= yn->roots_sz && !y_table_room(&yn->roots, &yn->roots_sz, yn->roots_n + 1, 65536))
+    if (yn->roots_n >= yn->roots_sz && !y_table_room(yn->rt, &yn->roots, &yn->roots_sz, yn->roots_n + 1, 65536))
         y_roots_compact(yn);
     yn->roots_cap = y_sites_on() ? 0 : yn->roots_sz;
     Y_NOTED(p) = 1;
@@ -7727,7 +7752,7 @@ static inline uint32_t y_occ_next(const uint64_t *w, uint32_t i, uint32_t n, uin
 }
 void qjs_y_trip(JSContext *ctx) { ctx->rt->zct_limit = 0; ctx->rt->zct_nobj += 1; }
 /* Makes room for `need` entries. Without memory the table stays as it is and the result is false. */
-static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t first)
+static bool y_table_room(JSRuntime *rt, void *table, uint32_t *cap, uint32_t need, uint32_t first)
 {
     void **t = table, *p;
     uint32_t c = *cap ? *cap : first;
@@ -7736,7 +7761,7 @@ static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t fir
         return true;
     while (c < need)
         c *= 2;
-    p = __builtin_realloc(*t, (size_t)c * sizeof(void *));
+    p = js_side_realloc(rt, *t, (size_t)c * sizeof(void *));
     if (!p)
         return false;
     *t = p;
@@ -7750,8 +7775,8 @@ static bool y_nurs_room(YNursery *yn, uint32_t stride)
 {
     uint32_t cells = yn->nurs_cells + (y_chunk_sz - 64) / stride;
 
-    if (!y_table_room(&yn->nurs, &yn->nurs_cap, yn->nurs_n + 1, 64) || !y_table_room(&yn->stk, &yn->stk_cap, cells, 4096) ||
-        !y_table_room(&yn->mk, &yn->mk_cap, cells, 4096) || !y_table_room(&yn->roots, &yn->roots_sz, cells + Y_ROOTS_SPARE, 65536))
+    if (!y_table_room(yn->rt, &yn->nurs, &yn->nurs_cap, yn->nurs_n + 1, 64) || !y_table_room(yn->rt, &yn->stk, &yn->stk_cap, cells, 4096) ||
+        !y_table_room(yn->rt, &yn->mk, &yn->mk_cap, cells, 4096) || !y_table_room(yn->rt, &yn->roots, &yn->roots_sz, cells + Y_ROOTS_SPARE, 65536))
         return false;
     yn->roots_cap = y_sites_on() ? 0 : yn->roots_sz;
     return true;
@@ -8000,7 +8025,7 @@ static void y_chunk_release(YChunk *c) {
    touched as sites are used. */
 static void y_nursery_new(JSRuntime *rt)
 {
-    YNursery *yn = JS_RELAXED_LOAD(y_interp_on) ? __builtin_calloc(1, sizeof(*yn)) : NULL;
+    YNursery *yn = JS_RELAXED_LOAD(y_interp_on) ? js_side_calloc(rt, 1, sizeof(*yn)) : NULL;
     int b;
 
     rt->nursery = yn;
@@ -8066,19 +8091,19 @@ static void y_nursery_free(JSRuntime *rt)
         y_region_leave();
     }
     for (kb = 0; kb < Y_NCLS; kb++)
-        __builtin_free(yn->cls[kb].rec);
-    __builtin_free(yn->nurs);
-    __builtin_free(yn->roots);
-    __builtin_free(yn->stk);
-    __builtin_free(yn->mk);
-    __builtin_free(yn->dold);
-    __builtin_free(yn->waited);
-    __builtin_free(yn->views);
-    __builtin_free(yn->kept);
-    __builtin_free(yn->kept1);
-    __builtin_free(yn->kref);
-    __builtin_free(yn->kold);
-    __builtin_free(yn);
+        js_side_free(rt, yn->cls[kb].rec);
+    js_side_free(rt, yn->nurs);
+    js_side_free(rt, yn->roots);
+    js_side_free(rt, yn->stk);
+    js_side_free(rt, yn->mk);
+    js_side_free(rt, yn->dold);
+    js_side_free(rt, yn->waited);
+    js_side_free(rt, yn->views);
+    js_side_free(rt, yn->kept);
+    js_side_free(rt, yn->kept1);
+    js_side_free(rt, yn->kref);
+    js_side_free(rt, yn->kold);
+    js_side_free(rt, yn);
 }
 int JS_SetNursery(JSRuntime *rt, bool on)
 {
@@ -8096,7 +8121,7 @@ static void y_chunk_has_room(YNursery *yn, YChunk *c)
     YCls *k = &yn->cls[c->bsi];
 
     /* without room on the list its free cells stay unused until the chunk is empty */
-    if (c->rec == 0 && y_table_room(&k->rec, &k->rec_cap, k->rec_n + 1, 64)) {
+    if (c->rec == 0 && y_table_room(yn->rt, &k->rec, &k->rec_cap, k->rec_n + 1, 64)) {
         c->rec = 1;
         Y_SIDE_OF(c)->at = k->rec_n;
         k->rec[k->rec_n++] = c;
@@ -8873,13 +8898,13 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if QJS_REGVM
     js_free_retired_programs(rt); /* there may have been no memory to reconcile */
 #endif
-    __builtin_free(rt->ss_vec);
-    __builtin_free(rt->gcp.dead);
-    __builtin_free(rt->gcp.part);
-    __builtin_free(rt->gcp.hold);
+    js_side_free(rt, rt->ss_vec);
+    js_side_free(rt, rt->gcp.dead);
+    js_side_free(rt, rt->gcp.part);
+    js_side_free(rt, rt->gcp.hold);
     gcp_table_free(rt);
-    __builtin_free(rt->ss_sw);
-    __builtin_free(rt->ss_hash);
+    js_side_free(rt, rt->ss_sw);
+    js_side_free(rt, rt->ss_hash);
     if (rt->zct)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zct); /* raw realloc pair */
     if (rt->zpark)
@@ -9066,8 +9091,8 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_free_rt(rt, rt->weak_tab.key);
     js_free_rt(rt, rt->weak_tab.head);
     js_free_rt(rt, rt->shape_hash);
-    __builtin_free(rt->young.set);
-    __builtin_free(rt->young.stk);
+    js_side_free(rt, rt->young.set);
+    js_side_free(rt, rt->young.stk);
 #if !JS_MEGA_DISABLE
     js_free_rt(rt, rt->mega_cache);
     js_free_rt(rt, rt->put_add_cache);
@@ -14178,7 +14203,7 @@ static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const J
         return;
     if (edit == NULL) {
         n = y_all_shapes(rt, NULL);
-        all = __builtin_malloc((n + 1) * sizeof(*all));
+        all = js_side_malloc(rt, (n + 1) * sizeof(*all));
         if (all == NULL)
             return;
         y_all_shapes(rt, all);
@@ -14209,7 +14234,7 @@ static no_inline void y_check_shapes(JSRuntime *rt, const JSShape *edit, const J
             }
         }
     }
-    __builtin_free(all);
+    js_side_free(rt, all);
 }
 #define Y_CHECK_SHAPES(rt, edit, p) do { if (unlikely(y_check_on)) y_check_shapes(rt, edit, p); } while (0)
 #else
@@ -18166,6 +18191,7 @@ static void js_drc_pin_range(void *opaque, JSValue *regs, uint32_t nregs)
 /* 0: no native-stack scan; 1: the words are matched against nursery cells and parked blocks (roots found by scanning); 2: nursery cells only (the engine's own nursery cells held by C locals). */
 static _Thread_local int ss_on = -1;
 /* The scan's state is per thread: runtimes on different threads pin and unpin at the same time. */
+static _Thread_local JSRuntime *ss_rt;
 static _Thread_local JSValue *ss_vec; static _Thread_local uint32_t ss_n, ss_cap;
 /* A table of the scan could not grow: the scan is incomplete, and js_drc_pin gives up. */
 static _Thread_local bool ss_failed;
@@ -18174,7 +18200,7 @@ static inline void ss_pin(JSValue v)
 {
     if (unlikely(ss_n >= ss_cap)) {
         uint32_t cap = ss_cap ? ss_cap * 2 : 4096;
-        JSValue *t = __builtin_realloc(ss_vec, cap * sizeof(JSValue));
+        JSValue *t = js_side_realloc(ss_rt, ss_vec, cap * sizeof(JSValue));
         if (!t) {
             ss_failed = true;
             return;
@@ -18209,10 +18235,11 @@ static _Thread_local SSHash *ss_hash;
 /* The tables stay with the runtime between two scans: the thread it runs on may be another one then, or have ended. */
 static void ss_take_tables(JSRuntime *rt)
 {
+    ss_rt = rt;
     ss_vec = rt->ss_vec; ss_cap = rt->ss_cap; ss_n = 0;
     ss_sw = rt->ss_sw; ss_sw_cap = rt->ss_sw_cap; ss_sw_n = 0; ss_sw_sorted = 0;
     if (unlikely(!rt->ss_hash))
-        rt->ss_hash = __builtin_calloc(1, sizeof(SSHash));
+        rt->ss_hash = js_side_calloc(rt, 1, sizeof(SSHash));
     ss_hash = rt->ss_hash;
 }
 static void ss_leave_tables(JSRuntime *rt)
@@ -18450,7 +18477,7 @@ static __attribute__((noinline)) SS_NO_ASAN void ss_scan(JSRuntime *rt)
         if (Y_REG((void *)v) && ss_young_word(rt->nursery, v))
             continue;
         if (ss_on == 1 && (ss_in_heap(v) || Y_REG((void *)v))) {
-            if (!y_table_room(&ss_sw, &ss_sw_cap, ss_sw_n + 1, 4096)) { ss_failed = true; return; }
+            if (!y_table_room(ss_rt, &ss_sw, &ss_sw_cap, ss_sw_n + 1, 4096)) { ss_failed = true; return; }
             ss_sw[ss_sw_n++] = v; ss_stat[2]++;
             if (ss_sw_n <= (1u << (SS_HT_BITS - 1))) ss_hadd(v);
         }
@@ -18537,7 +18564,7 @@ static void y_dold_hold(YNursery *yn, JSObject *o, int d)
 
     if (o->class_id != JS_CLASS_OBJECT && o->class_id != JS_CLASS_ARRAY)
         return;
-    if (d < 0 && yn->dold_n >= yn->dold_cap && !y_table_room(&yn->dold, &yn->dold_cap, yn->dold_n + 1, 1024))
+    if (d < 0 && yn->dold_n >= yn->dold_cap && !y_table_room(yn->rt, &yn->dold, &yn->dold_cap, yn->dold_n + 1, 1024))
         return;
     Y_OLD_SLOTS(o, v, JS_REF_COUNT(JS_VALUE_GET_PTR(*v)) += d; n++);
     if (d < 0 && n != 0) {
@@ -18595,7 +18622,7 @@ static inline bool y_stays(const YNursery *yn, const void *p) { return yn->keep 
 /* A cell that stays holds `p`, which is counted for it. Without room on the list the count is never given back. */
 static inline void y_kept_ref(YNursery *yn, void *p, uint32_t tag)
 {
-    if (yn->kref_n < yn->kref_cap || y_table_room(&yn->kref, &yn->kref_cap, yn->kref_n + 1, 4096))
+    if (yn->kref_n < yn->kref_cap || y_table_room(yn->rt, &yn->kref, &yn->kref_cap, yn->kref_n + 1, 4096))
         yn->kref[yn->kref_n++] = (uintptr_t)p | tag;
 }
 /* The promise `p` of the nursery gets something that waits for it. False: there is no room to note that. */
@@ -18603,7 +18630,7 @@ static bool y_waited_for(JSObject *p)
 {
     YNursery *yn = Y_NUR_OF(p);
 
-    if (unlikely(yn->waited_n >= yn->waited_cap) && !y_table_room(&yn->waited, &yn->waited_cap, yn->waited_n + 1, 1024))
+    if (unlikely(yn->waited_n >= yn->waited_cap) && !y_table_room(yn->rt, &yn->waited, &yn->waited_cap, yn->waited_n + 1, 1024))
         return false;
     yn->waited[yn->waited_n++] = p;
     return true;
@@ -18638,7 +18665,7 @@ static void y_look_waited(YNursery *yn)
 /* The view `p` of the nursery is noted, for the time when the memory of its buffer goes. */
 static inline void y_view_made(YNursery *yn, JSObject *p, JSArrayBuffer *abuf)
 {
-    if (unlikely(yn->views_n >= yn->views_cap) && !y_table_room(&yn->views, &yn->views_cap, yn->views_n + 1, 1024)) {
+    if (unlikely(yn->views_n >= yn->views_cap) && !y_table_room(yn->rt, &yn->views, &yn->views_cap, yn->views_n + 1, 1024)) {
         y_promote_kept(p);
         return;
     }
@@ -18667,7 +18694,7 @@ static void y_look_views(YNursery *yn)
     yn->views_n = n;
     yn->views_base = base;
     if (yn->views_cap > 65536 && had < 8192) {      /* the program made many of them once */
-        JSObject **t = __builtin_realloc(yn->views, 16384 * sizeof(*t));
+        JSObject **t = js_side_realloc(yn->rt, yn->views, 16384 * sizeof(*t));
 
         if (t != NULL) {
             yn->views = t;
@@ -18808,7 +18835,7 @@ static void y_collect(JSRuntime *rt)
         if (!yn->again)
             yn->keep_off--;
     }
-    if (yn->keep && !y_table_room(&yn->kept1, &yn->kept1_cap, yn->nurs_cells, 4096))
+    if (yn->keep && !y_table_room(yn->rt, &yn->kept1, &yn->kept1_cap, yn->nurs_cells, 4096))
         yn->keep = false;
     for (kb = 0; kb < Y_NCLS; kb++) { YCls *k = &yn->cls[kb]; if (k->cur) { k->cur->bump = k->bump; yn->abytes += (uint64_t)(k->bump - k->run0) / k->stride; } }
     /* The dead old objects (parked at zero, named by no register or stack word: the reconcile frees them next) drop their counted
@@ -20640,7 +20667,7 @@ gc_young_edges(JSRuntime *rt, JSObject *o, int mode, size_t *sp)
 #define GC_YOUNG_PF 8
 
 /* Room for `need` objects in a table of gc_young. Without memory the table stays as it is and the result is false. */
-static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
+static bool gc_young_room(JSRuntime *rt, JSObject ***t, size_t *cap, size_t need)
 {
     size_t c = *cap ? *cap : 4096;
     JSObject **p;
@@ -20649,7 +20676,7 @@ static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
         return true;
     while (c < need)
         c *= 2;
-    p = __builtin_realloc(*t, c * sizeof(JSObject *));
+    p = js_side_realloc(rt, *t, c * sizeof(JSObject *));
     if (!p)
         return false;
     *t = p;
@@ -20685,7 +20712,7 @@ static void gc_young(JSRuntime *rt)
         if (o->has_weak_ref || (o->class_id != JS_CLASS_OBJECT && o->class_id != JS_CLASS_ARRAY))
             continue;
         /* each member is on the stack once at most, so both have their room before a count changes */
-        if (!gc_young_room(&rt->young.set, &rt->young.cap, rt->young.n + 1) || !gc_young_room(&rt->young.stk, &rt->young.stk_cap, rt->young.n + 1)) {
+        if (!gc_young_room(rt, &rt->young.set, &rt->young.cap, rt->young.n + 1) || !gc_young_room(rt, &rt->young.stk, &rt->young.stk_cap, rt->young.n + 1)) {
             while (rt->young.n)
                 rt->young.set[--rt->young.n]->gc_young = 0;
             return;
@@ -129181,6 +129208,11 @@ void *lre_realloc(void *opaque, void *ptr, size_t size)
     JSContext *ctx = opaque;
     /* No JS exception is raised here */
     return js_realloc_rt(ctx->rt, ptr, size);
+}
+
+bool lre_has_own_allocator(void *opaque)
+{
+    return js_has_own_allocator(((JSContext *)opaque)->rt);
 }
 
 static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,

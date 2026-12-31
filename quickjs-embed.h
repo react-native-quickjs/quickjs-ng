@@ -815,7 +815,8 @@ JS_EXTERN JSValue JS_NewArrayBufferFromStore(JSContext *ctx, QJSStore *s);
 /* A new count. NULL if the buffer is detached. Works for every buffer. The
    store of a buffer whose memory the program gave with a realloc function
    (JS_NewArrayBuffer) calls that function: let go of it on the runtime's thread
-   and before the runtime is freed. The other stores may outlive it. */
+   and before the runtime is freed. So is the store of any buffer of a runtime
+   with an allocator of its own (JS_NewRuntime2). The other stores may outlive it. */
 JS_EXTERN QJSStore *JS_GetArrayBufferStore(JSContext *ctx, JSValueConst buffer);
 
 typedef struct QJSBufferInfo {

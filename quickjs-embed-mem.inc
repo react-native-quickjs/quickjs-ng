@@ -17,6 +17,7 @@ struct QJSStore {
     size_t max_len; /* there is memory for so many bytes */
     void (*free_func)(void *data, size_t len, void *opaque);
     void *opaque;
+    JSRuntime *from; /* whose allocator, one of the program's own, the store itself is from; NULL: the C library's */
     /* of memory that the program gave a buffer with functions of its own */
     JSRuntime *rt;
     JSReallocArrayBufferDataFunc *realloc_func;
@@ -30,11 +31,25 @@ struct QJSStore {
 /* The bytes that a runtime keeps of each size. */
 #define JS_STORES_KEPT_BYTES (JS_ARENA_LARGE_BLOCKS_ONLY ? 0 : 96 * 1024)
 
+static void *js_store_block(JSRuntime *rt, size_t size)
+{
+    return js_has_own_allocator(rt) ? js_side_calloc(rt, 1, size) : calloc(1, size);
+}
+
+static void js_store_free_block(QJSStore *s)
+{
+    if (s->from != NULL)
+        js_side_free(s->from, s);
+    else
+        free(s);
+}
+
 static uint8_t js_no_bytes[16]; /* the memory of a buffer over a store without any: NULL would mean that the buffer is detached */
 
-static QJSStore *js_store_new(QJSStore *s, void *data, size_t len, size_t max_len, bool resizable, bool shared)
+static QJSStore *js_store_new(JSRuntime *rt, QJSStore *s, void *data, size_t len, size_t max_len, bool resizable, bool shared)
 {
     if (s != NULL) {
+        s->from = rt != NULL && js_has_own_allocator(rt) ? rt : NULL;
         s->refs = 1;
         s->data = data;
         s->len = len;
@@ -74,7 +89,7 @@ static void js_stores_free(JSRuntime *rt)
     for (k = 0; k < JS_STORE_KEPT_SIZES; k++) {
         while ((s = rt->embed.stores[k]) != NULL) {
             rt->embed.stores[k] = s->opaque;
-            free(s);
+            js_store_free_block(s);
         }
         rt->embed.nstores[k] = 0;
     }
@@ -95,12 +110,12 @@ static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_l
             rt->embed.nstores[k]--;
             memset(s, 0, JS_STORE_HEAD + (k + 1) * 64);
         } else {
-            s = calloc(1, JS_STORE_HEAD + (k + 1) * 64);
+            s = js_store_block(rt, JS_STORE_HEAD + (k + 1) * 64);
         }
     } else {
-        s = calloc(1, JS_STORE_HEAD + size);
+        s = js_store_block(rt, JS_STORE_HEAD + size);
     }
-    return js_store_new(s, (uint8_t *)s + JS_STORE_HEAD, len, size, max_len != NULL, shared);
+    return js_store_new(rt, s, (uint8_t *)s + JS_STORE_HEAD, len, size, max_len != NULL, shared);
 }
 
 /* JSReallocArrayBufferDataFunc of every buffer with a store, which is `opaque`. Size 0 lets go of it, so length 0 is asked for as 1. The caller says the new length afterwards. */
@@ -178,7 +193,7 @@ static void js_array_buffer_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *m
 
 QJSStore *JS_NewStore(void *data, size_t len, size_t max_len, bool shared, void (*free_func)(void *data, size_t len, void *opaque), void *opaque)
 {
-    QJSStore *s = js_store_new(max_len != 0 && max_len < len ? NULL : calloc(1, sizeof(*s)), data, len, max_len, max_len != 0, shared);
+    QJSStore *s = js_store_new(NULL, max_len != 0 && max_len < len ? NULL : calloc(1, sizeof(*s)), data, len, max_len, max_len != 0, shared);
 
     if (s != NULL) {
         s->free_func = free_func;
@@ -203,7 +218,7 @@ void JS_StoreUnref(QJSStore *s)
         s->realloc_func(s->rt, s->opaque, s->data, 0);
     else if (s->free_func != NULL)
         s->free_func(s->data, s->len, s->opaque);
-    free(s);
+    js_store_free_block(s);
 }
 
 void *JS_StoreData(const QJSStore *s)
@@ -323,7 +338,7 @@ QJSStore *JS_GetArrayBufferStore(JSContext *ctx, JSValueConst buffer)
     }
 #endif
     /* the program's memory: from now on the store lets go of it */
-    s = js_store_new(calloc(1, sizeof(*s)), abuf->data, abuf->byte_length, abuf->max_byte_length, array_buffer_is_resizable(abuf), abuf->shared);
+    s = js_store_new(rt, js_store_block(rt, sizeof(*s)), abuf->data, abuf->byte_length, abuf->max_byte_length, array_buffer_is_resizable(abuf), abuf->shared);
     if (s == NULL) {
         JS_ThrowOutOfMemory(ctx);
         return NULL;

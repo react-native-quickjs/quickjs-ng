@@ -100,6 +100,112 @@ static void *own_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
     return realloc(ptr, size);
 }
 
+// An allocator that knows its blocks: memory of the C library given back to it, or the other way around, does not pass.
+typedef struct {
+    size_t bytes, blocks, most;
+} OwnMem;
+typedef struct {
+    OwnMem *mem;
+    size_t size;
+} OwnHead;
+
+static void *own_malloc(void *opaque, size_t size)
+{
+    OwnMem *mem = opaque;
+    OwnHead *h = malloc(sizeof(*h) + size);
+
+    if (h == NULL)
+        return NULL;
+    h->mem = mem;
+    h->size = size;
+    mem->blocks++;
+    mem->bytes += size;
+    if (mem->bytes > mem->most)
+        mem->most = mem->bytes;
+    return h + 1;
+}
+static void *own_calloc(void *opaque, size_t count, size_t size)
+{
+    void *p = own_malloc(opaque, count * size);
+
+    return p != NULL ? memset(p, 0, count * size) : NULL;
+}
+static void own_free(void *opaque, void *ptr)
+{
+    OwnMem *mem = opaque;
+    OwnHead *h = (OwnHead *)ptr - 1;
+
+    if (ptr == NULL)
+        return;
+    CHECK(h->mem == mem);
+    mem->blocks--;
+    mem->bytes -= h->size;
+    h->mem = NULL;
+    free(h);
+}
+static void *own_resize(void *opaque, void *ptr, size_t size)
+{
+    void *p = own_malloc(opaque, size);
+
+    if (ptr != NULL && p != NULL) {
+        size_t old = ((OwnHead *)ptr - 1)->size;
+
+        memcpy(p, ptr, old < size ? old : size);
+        own_free(opaque, ptr);
+    }
+    return p;
+}
+static size_t own_size(const void *ptr)
+{
+    return ptr != NULL ? ((const OwnHead *)ptr - 1)->size : 0;
+}
+
+// All that a runtime needs comes from the allocator it was given, and goes back there.
+static void own_allocator(void)
+{
+    static const JSMallocFunctions mf = { own_calloc, own_malloc, own_free, own_resize, NULL };
+    OwnMem mem = { 0, 0, 0 };
+    JSMallocFunctions sized = mf;
+    JSRuntime *rt;
+    JSContext *ctx;
+    QJSStore *s;
+    JSValue v;
+    size_t before;
+    int nursery;
+
+    sized.js_malloc_usable_size = own_size;
+    for (nursery = 0; nursery < 2; nursery++) {
+        rt = JS_NewRuntime2(nursery ? &mf : &sized, &mem);
+        CHECK(rt != NULL && JS_SetNursery(rt, nursery) == 0);
+        ctx = JS_NewContext(rt);
+        // buffers, large and small, those that are kept for the next one too
+        before = mem.bytes;
+        v = run(ctx, "var large = new ArrayBuffer(4 << 20); large");
+        CHECK(mem.bytes >= before + (4 << 20));
+        s = JS_GetArrayBufferStore(ctx, v);
+        CHECK(s != NULL && JS_StoreLength(s) == 4 << 20);
+        JS_StoreUnref(s);
+        JS_FreeValue(ctx, v);
+        CHECK(num(ctx, "large = null; let n = 0; for (let i = 0; i < 2000; i++) n += new Uint8Array(i % 300).length; n") > 0);
+        CHECK(num(ctx, "let b = new ArrayBuffer(8, { maxByteLength: 1 << 20 }); b.resize(1 << 19); b.transfer(100).byteLength") == 100);
+        // a match that needs a deep stack
+        mem.most = mem.bytes;
+        before = mem.bytes;
+        CHECK(num(ctx, "/^(?:(a)|(b))*$/.exec('ab'.repeat(1 << 15) + 'c') === null ? 1 : 0") == 1);
+        CHECK(mem.most >= before + (1 << 20));
+        // collections of many objects in circles, some of which stay
+        CHECK(num(ctx, "let kept = []; for (let i = 0; i < 200000; i++) { let a = { i }, b = { a }; a.b = b; if (i % 10 == 0) kept.push(a); } kept.length") == 20000);
+        JS_RunGC(rt);
+        CHECK(num(ctx, "kept.every((a, i) => a.i == i * 10 && a.b.a == a) ? 1 : 0") == 1);
+        // calls from the host need slots
+        v = run(ctx, "(a) => a + 1");
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        CHECK(mem.blocks == 0 && mem.bytes == 0);
+    }
+}
+
 static void buffers(void)
 {
     JSRuntime *rt = JS_NewRuntime(), *rt2 = JS_NewRuntime();
@@ -846,6 +952,7 @@ static void wasm(void)
 
 int main(void)
 {
+    own_allocator();
     buffers();
     no_memory();
     fast();
