@@ -115,7 +115,8 @@ typedef struct JSJitCode {
     JSJitExit *exits;
     JSJitSite *sites;
     uint32_t *maps, *words;
-    JSJitSnap *snaps;
+    uint8_t *snaps;                 /* packed: jit_snap */
+    uint32_t *snap_at;              /* where every JIT_SNAP_RUN-th of them starts */
     JSJitVObj *vobjs;
     uint64_t *consts;
     JSJitPatch *patches;
@@ -822,6 +823,77 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
     return js_closure(b->realm, js_dup(JIT_BCVAL(c)), m->u.func.var_refs, &sf);
 }
 
+/* The snapshots of a program are most of what it needs besides its code, and are read when it is left or somebody asks where it is. Each is a fixed count of
+   numbers of 7 bits to a byte, whose last byte has its top bit clear, so that one is found by passing over those before it. */
+enum { JIT_SNAP_RUN = 8, JIT_SNAP_NUMS = 13 };
+
+static inline uint32_t jit_num(const uint8_t **p)
+{
+    const uint8_t *q = *p;
+    uint32_t v = *q & 127, sh = 7;
+
+    for (; unlikely(*q >= 128); sh += 7)
+        v |= (uint32_t)(*++q & 127) << sh;
+    *p = q + 1;
+    return v;
+}
+
+static JSJitSnap jit_snap(const JSJitCode *co, uint32_t i)
+{
+    const uint8_t *p = co->snaps + co->snap_at[i / JIT_SNAP_RUN];
+    uint32_t k = i % JIT_SNAP_RUN * JIT_SNAP_NUMS, v;
+    JSJitSnap s;
+
+    while (k != 0)
+        k -= *p++ < 128;
+    v = jit_num(&p);
+    s.parent = v == 0 ? JN_NONE : i - v;
+    s.fn = jit_num(&p);
+    s.pc = jit_num(&p);
+    v = jit_num(&p);
+    s.cur_pc = s.pc + (v >> 1 ^ -(v & 1));
+    s.first = jit_num(&p);
+    s.n = jit_num(&p);
+    s.vfirst = jit_num(&p);
+    s.nv = jit_num(&p);
+    v = jit_num(&p);
+    s.callee = v >> 8 | v << 24;
+    v = jit_num(&p);
+    s.thisv = v >> 8 | v << 24;
+    s.argc = (uint16_t)jit_num(&p);
+    s.dst = (uint16_t)(jit_num(&p) - 1);
+    s.flags = jit_num(&p);
+    return s;
+}
+
+/* Pack them: `to` is NULL to learn how many bytes it takes. `at` gets the places jit_snap starts from. */
+static uint32_t jit_pack_snaps(const JSJitSnap *s, uint32_t n, uint8_t *to, uint32_t *at)
+{
+    uint32_t i, k, len = 0;
+
+    for (i = 0; i < n; i++, s++) {
+        uint32_t d = s->cur_pc - s->pc;
+        const uint32_t v[JIT_SNAP_NUMS] = {
+            s->parent == JN_NONE ? 0 : i - s->parent, s->fn, s->pc, d << 1 ^ -(d >> 31), s->first, s->n, s->nv != 0 ? s->vfirst : 0, s->nv,
+            s->callee << 8 | s->callee >> 24, s->thisv << 8 | s->thisv >> 24, s->argc, (uint16_t)(s->dst + 1), s->flags,
+        };
+
+        if (to != NULL && i % JIT_SNAP_RUN == 0)
+            at[i / JIT_SNAP_RUN] = len;
+        for (k = 0; k < JIT_SNAP_NUMS; k++) {
+            uint32_t w = v[k];
+
+            for (; w >= 128; w >>= 7, len++)
+                if (to != NULL)
+                    to[len] = (uint8_t)(w | 128);
+            if (to != NULL)
+                to[len] = (uint8_t)w;
+            len++;
+        }
+    }
+    return len;
+}
+
 /* The value at a location of a snapshot. `regs` is NULL for a snapshot made for a call, which names no register. */
 static JSValue jit_loc(const JSJitCode *co, uint32_t l, void **fp, const JSJitRegs *regs, const uint32_t *vid, const JSValue *vv, uint32_t nv)
 {
@@ -861,16 +933,16 @@ static JSFunctionBytecode *js_jit_innermost(JSRuntime *rt, JSValue *pfunc)
     const JSJitAct *a = rt->jit_act;
     void **fp = a->ctx->jit_fp;
     const JSJitCode *co;
-    const JSJitSnap *s;
+    JSJitSnap s;
 
     /* anything the interpreter or a C function entered since then is further in */
     if (!jit_frame_ok(fp) || fp[-1] == NULL || rt->regvm_cur != a->cur || rt->current_stack_frame != a->sf)
         return NULL;
     co = (const JSJitCode *)fp[-1];
-    s = &co->snaps[co->sites[(uint32_t)(uintptr_t)fp[-2]].bt];
+    s = jit_snap(co, co->sites[(uint32_t)(uintptr_t)fp[-2]].bt);
     if (pfunc)
-        *pfunc = jit_loc(co, s->callee, fp, NULL, NULL, NULL, 0);
-    return co->fns[s->fn];
+        *pfunc = jit_loc(co, s.callee, fp, NULL, NULL, NULL, 0);
+    return co->fns[s.fn];
 }
 
 _Static_assert(OP_SPECIAL_OBJECT_THIS_FUNC == JJ_THIS_FUNC && OP_SPECIAL_OBJECT_MAPPED_ARGUMENTS == JJ_MAPPED_ARGUMENTS &&
@@ -990,14 +1062,17 @@ static int js_jit_bt_frames(JSRuntime *rt, JSJitAct *act, JSRegBtFrame *bt, uint
         ;
     for (fp = jit_act_top(act, inner); jit_frame_ok(fp); fp = (void **)fp[0]) {
         const JSJitCode *co = (const JSJitCode *)fp[-1];
+        JSJitSnap level;
         uint32_t sn;
 
         if (co == NULL)
             continue;                       /* its functions have interpreter frames by now */
-        for (sn = co->sites[(uint32_t)(uintptr_t)fp[-2]].bt; sn != JN_NONE; sn = co->snaps[sn].parent) {
-            const JSJitSnap *s = &co->snaps[sn];
-            JSFunctionBytecode *b = co->fns[s->fn];
+        for (sn = co->sites[(uint32_t)(uintptr_t)fp[-2]].bt; sn != JN_NONE; sn = level.parent) {
+            const JSJitSnap *s = &level;
+            JSFunctionBytecode *b;
 
+            level = jit_snap(co, sn);
+            b = co->fns[s->fn];
             if (s->parent == JN_NONE && co->framed) {
                 act->f->cap_ip = b->regvm_code + regvm_loop_place(b, s->cur_pc);     /* the interpreter's frame is the entry for this one */
                 break;
@@ -1074,6 +1149,7 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
 {
     const JSJitCode *co;
     const JSJitSnap *s;
+    JSJitSnap level;
     uint32_t pos, vals;
     int op;
 
@@ -1110,11 +1186,14 @@ static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
         co = (const JSJitCode *)w->fp[-1];
         pos = w->pos;
         vals = w->vals;
-        s = &co->snaps[pos];
+        level = jit_snap(co, pos);
+        s = &level;
         w->pos = s->parent;
         if (vals != JN_NONE) {
-            w->vals = co->snaps[vals].parent;
-            if (co->snaps[vals].fn != s->fn)
+            JSJitSnap shown = jit_snap(co, vals);
+
+            w->vals = shown.parent;
+            if (shown.fn != s->fn)
                 vals = JN_NONE;
         }
         memset(out, 0, sizeof(*out));
@@ -1143,12 +1222,12 @@ static bool js_jit_debug_builtin(const JSFunctionBytecode *b)
     return b->jit != NULL && b->jit->state == JIT_REFUSED && b->jit->sup == 4;
 }
 
-static int js_jit_debug_pc(const JSDebugFrame *f) { return regvm_loop_place(f->cb, ((const JSJitCode *)f->co)->snaps[f->pos].cur_pc); }
+static int js_jit_debug_pc(const JSDebugFrame *f) { return regvm_loop_place(f->cb, jit_snap((const JSJitCode *)f->co, f->pos).cur_pc); }
 
 static JSValue js_jit_debug_callee(const JSDebugFrame *f)
 {
     const JSJitCode *co = (const JSJitCode *)f->co;
-    JSValue v = jit_loc(co, co->snaps[f->pos].callee, f->fp, NULL, NULL, NULL, 0);
+    JSValue v = jit_loc(co, jit_snap(co, f->pos).callee, f->fp, NULL, NULL, NULL, 0);
 
     return jit_bc_of(v) == f->cb ? v : JS_UNDEFINED;
 }
@@ -1159,7 +1238,7 @@ static uint32_t jit_debug_level(const JSJitCode *co, uint32_t sn)
 {
     uint32_t n = 0;
 
-    while ((sn = co->snaps[sn].parent) != JN_NONE)
+    while ((sn = jit_snap(co, sn).parent) != JN_NONE)
         n++;
     return n;
 }
@@ -1188,8 +1267,9 @@ static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFu
     const JSJitCode *co = (const JSJitCode *)f->co;
     const uint32_t *w;
     uint32_t i, na = b->arg_count;
+    JSJitSnap s;
 
-    if (co->snaps[f->pos].parent == JN_NONE) {
+    if (jit_snap(co, f->pos).parent == JN_NONE) {
         for (i = 0; i < na; i++)
             if (b->vardefs[i].is_captured ? f->cb == NULL : !jit_debug_sets_arg(rt, b, i))
                 out[i] = (f->cb == NULL ? args : JIT_ARGS(f->fp))[i];
@@ -1199,8 +1279,9 @@ static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFu
     }
     if (f->vals == JN_NONE)
         return;
-    w = &co->words[co->snaps[f->vals].first];
-    for (i = 0; i < co->snaps[f->vals].n; i++, w += 2) {
+    s = jit_snap(co, f->vals);
+    w = &co->words[s.first];
+    for (i = 0; i < s.n; i++, w += 2) {
         uint32_t d = JD_IDX(w[0]);
         int kind = JLOC_KIND(w[1]);
         JSValue v;
@@ -1234,13 +1315,14 @@ static bool js_jit_debug_write(JSContext *ctx, const JSDebugFrame *f, const JSFu
     JSRuntime *rt = ctx->rt;
     JSJitCode *co = (JSJitCode *)f->co;
     uint32_t k, level = jit_debug_level(co, f->pos);
-    bool outer = co->snaps[f->pos].parent == JN_NONE, known = false;
+    bool outer = jit_snap(co, f->pos).parent == JN_NONE, known = false;
     JSJitWrite *d;
 
     if (f->vals != JN_NONE) {
-        const uint32_t *w = &co->words[co->snaps[f->vals].first];
+        const JSJitSnap s = jit_snap(co, f->vals);
+        const uint32_t *w = &co->words[s.first];
 
-        for (k = 0; k < co->snaps[f->vals].n; k++, w += 2) {
+        for (k = 0; k < s.n; k++, w += 2) {
             if (JD_KIND(w[0]) == JD_MORE) {
                 if (JD_IDX2(w[0]) == i && JD_KIND2(w[0]) == (is_arg ? JD_CELLA : JD_CELLV) && JLOC_KIND(w[1]) != JL_GPR && JLOC_KIND(w[1]) != JL_VOBJ) {
                     set_value(ctx, ((JSVarRef *)JS_VALUE_GET_PTR(jit_loc(co, w[1], f->fp, NULL, NULL, NULL, 0)))->pvalue, js_dup(value));
@@ -1287,11 +1369,11 @@ static bool js_debug_cleans_up(JSRuntime *rt, const JSFunctionBytecode *b, int p
 static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b)
 {
     const JSJitCode *co = (const JSJitCode *)f->co;
-    const JSJitSnap *s = &co->snaps[f->vals];
-    const uint32_t *w = &co->words[s->first];
+    const JSJitSnap s = jit_snap(co, f->vals);
+    const uint32_t *w = &co->words[s.first];
     uint32_t i;
 
-    for (i = 0; i < s->n; i++, w += 2)
+    for (i = 0; i < s.n; i++, w += 2)
         if (JD_KIND2(w[0]) == JD_CTL && (JD_IDX2(w[0]) & 3) == JDC_WHAT && JLOC_KIND(w[1]) == JL_CONST) {
             int32_t c = JS_VALUE_GET_INT(jit_loc(co, w[1], f->fp, NULL, NULL, NULL, 0));
 
@@ -2120,7 +2202,7 @@ typedef struct JitState {
     JSJitCode *co;
     void **fp;
     const JSJitRegs *regs;
-    uint32_t lv[JIT_LEVELS];
+    JSJitSnap lv[JIT_LEVELS];
     int n;
     int argc;                       /* what the outermost level was passed, when its arguments are not in `args` */
     uint8_t held;                   /* collections are held off for it */
@@ -2179,7 +2261,7 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
 
     x->nv = 0;
     for (k = 0; k < x->n; k++) {
-        const JSJitSnap *s = &x->co->snaps[x->lv[k]];
+        const JSJitSnap *s = &x->lv[k];
 
         for (i = 0; i < s->nv; i++) {
             const JSJitVObj *o = &x->co->vobjs[s->vfirst + i];
@@ -2319,7 +2401,7 @@ static inline JSValue jit_written(JSContext *ctx, const JitState *x, const JSJit
     if (unlikely(d != NULL)) {
         uint32_t level = 0;
 
-        while (&x->co->snaps[x->lv[x->n - 1 - (int)level]] != s)
+        while (&x->lv[x->n - 1 - (int)level] != s)
             level++;
         for (; d != NULL; d = d->next)
             if (d->fp == x->fp && d->level == level && d->is_arg == is_arg && d->i == i)
@@ -2474,10 +2556,10 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
     const uint8_t *ip;
     int k, m;
 
-    if (!js_jit_light(x->co->fns[x->co->snaps[x->lv[n - 1]].fn]))
+    if (!js_jit_light(x->co->fns[x->lv[n - 1].fn]))
         return jit_run_record(ctx, x, n, args, arg0);
     for (m = n; m > 0; m--) {
-        JSFunctionBytecode *b = x->co->fns[x->co->snaps[x->lv[m - 1]].fn];
+        JSFunctionBytecode *b = x->co->fns[x->lv[m - 1].fn];
 
         if (!js_jit_light(b))
             break;
@@ -2491,7 +2573,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
     if (up == NULL)
         up = &J->none;
     for (k = n - 1; k >= m; k--) {
-        const JSJitSnap *s = &x->co->snaps[x->lv[k]];
+        const JSJitSnap *s = &x->lv[k];
         JSFunctionBytecode *b = x->co->fns[s->fn];
         JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
         JSValue thisv = ST_VAL(x, s->thisv), *av;
@@ -2517,7 +2599,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
             nf->anchor = (uintptr_t)x->fp - 1;          /* further in than the frame it replaces */
             root = nf;
         } else {
-            regvm_light_fill(b->realm, nf, fn, b, f, jit_dst(f->b, s->dst), jit_code_at(f->b, x->co->snaps[x->lv[k + 1]].pc), av, (int)argc, thisv, &regs);
+            regvm_light_fill(b->realm, nf, fn, b, f, jit_dst(f->b, s->dst), jit_code_at(f->b, x->lv[k + 1].pc), av, (int)argc, thisv, &regs);
         }
         if (s->flags & JSF_CTOR) {
             nf->flags = (nf->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_LIGHT_CTOR;
@@ -2533,7 +2615,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         ret = jit_run_record(ctx, x, m, args, NULL);
         rt->regvm_cur = f;
         if (!JS_IsException(ret)) {
-            *(JSValue *)((uint8_t *)f->fr + jit_dst(f->b, x->co->snaps[x->lv[m - 1]].dst)) = ret;
+            *(JSValue *)((uint8_t *)f->fr + jit_dst(f->b, x->lv[m - 1].dst)) = ret;
             REG_ADOPT(rt, ret);
         }
     }
@@ -2543,7 +2625,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
         for (; f != root; f = f->caller)
             regvm_light_free(rt, f);
     } else {
-        ip = jit_code_at(f->b, x->co->snaps[x->lv[m]].pc);
+        ip = jit_code_at(f->b, x->lv[m].pc);
         REGVM_GO((uint8_t *)ip, f->fr, f, f->b->realm, f->jk);
         ret = root->ret;
     }
@@ -2569,7 +2651,7 @@ oom:
 static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args, JSValue *arg0)
 {
     JSRuntime *rt = ctx->rt;
-    const JSJitSnap *s = &x->co->snaps[x->lv[n - 1]];
+    const JSJitSnap *s = &x->lv[n - 1];
     JSFunctionBytecode *b = x->co->fns[s->fn];
     JSObject *fn = JS_VALUE_GET_OBJ(ST_VAL(x, s->callee));
     JSValue thisv = ST_VAL(x, s->thisv), ret = JS_UNDEFINED, *av = arg0;
@@ -2623,7 +2705,7 @@ static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args,
         if (JS_IsException(ret)) {
             thrown = 1;
         } else {
-            *(JSValue *)((uint8_t *)rec->fr + jit_dst(b, x->co->snaps[x->lv[n - 2]].dst)) = ret;
+            *(JSValue *)((uint8_t *)rec->fr + jit_dst(b, x->lv[n - 2].dst)) = ret;
             REG_ADOPT(rt, ret);
         }
     }
@@ -2667,13 +2749,15 @@ static uint32_t jit_state_levels(JitState *x, uint32_t sn)
     x->n = 0;
     x->nv = 0;
     x->held = x->thrown = 0;
-    for (; sn != JN_NONE; sn = x->co->snaps[sn].parent) {
-        const JSJitSnap *s = &x->co->snaps[sn];
-        uint32_t ac = x->co->fns[s->fn]->arg_count;
+    for (; sn != JN_NONE; sn = x->lv[x->n - 1].parent) {
+        const JSJitSnap *s;
+        uint32_t ac;
 
         if (x->n == JIT_LEVELS)
             abort();
-        x->lv[x->n++] = sn;
+        s = &x->lv[x->n++];
+        x->lv[x->n - 1] = jit_snap(x->co, sn);
+        ac = x->co->fns[s->fn]->arg_count;
         n += 2 + (s->argc > ac ? s->argc : ac);
     }
     return n;
@@ -2704,7 +2788,7 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
         co->pins--;
         if (co->framed) {
             rt->jit_act->how = ACT_THROW;
-            rt->jit_act->pc = co->snaps[x->lv[x->n - 1]].cur_pc;
+            rt->jit_act->pc = x->lv[x->n - 1].cur_pc;
         }
         return JS_EXCEPTION;
     }
@@ -2731,7 +2815,7 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
 
     if (co->framed) {
         JSJitAct *a = rt->jit_act;
-        const JSJitSnap *s = &co->snaps[x->lv[x->n - 1]];
+        const JSJitSnap *s = &x->lv[x->n - 1];
         JSRegRun *f = a->f;
 
         jit_state_regs(ctx, x, s, f, co->b->var_count, NULL);
@@ -2739,7 +2823,7 @@ static JSValue jit_state_run(JSContext *ctx, JitState *x, uint32_t nargs, JSJitE
         a->how = ACT_CONT;
         a->pc = s->pc;
         if (x->n > 1) {
-            uint32_t dst = jit_dst(co->b, co->snaps[x->lv[x->n - 2]].dst);
+            uint32_t dst = jit_dst(co->b, x->lv[x->n - 2].dst);
 
             ret = jit_run_levels(ctx, x, x->n - 1, args, NULL);
             if (JS_IsException(ret)) {
@@ -2827,15 +2911,15 @@ static JSValue JJ_CC js_jit_throw(JSContext *ctx, void **fp)
     if (JS_THROW_SEEN(rt))
         build_backtrace(ctx, rt->current_exception, JS_UNDEFINED, NULL, 0, 0, 0);
     js_debug_throw(ctx);
-    if (t->snap == JN_NONE || (co->snaps[t->snap].flags & JSF_SHOWN)) {
+    if (t->snap == JN_NONE || (jit_snap(co, t->snap).flags & JSF_SHOWN)) {
         jit_written_done(rt, fp);
         if (co->framed) {
-            uint32_t sn = t->bt;
+            JSJitSnap s = jit_snap(co, t->bt);
 
-            while (co->snaps[sn].parent != JN_NONE)
-                sn = co->snaps[sn].parent;
+            while (s.parent != JN_NONE)
+                s = jit_snap(co, s.parent);
             rt->jit_act->how = ACT_THROW;
-            rt->jit_act->pc = co->snaps[sn].cur_pc;
+            rt->jit_act->pc = s.cur_pc;
         }
         return JS_EXCEPTION;
     }
@@ -2843,9 +2927,9 @@ static JSValue JJ_CC js_jit_throw(JSContext *ctx, void **fp)
     x.fp = fp;
     x.regs = NULL;
     nargs = jit_state_levels(&x, t->snap);
-    for (k = 0; k < x.n - 1 && !jit_level_catches(co, &co->snaps[x.lv[k]]); k++)
+    for (k = 0; k < x.n - 1 && !jit_level_catches(co, &x.lv[k]); k++)
         ;
-    if (!co->framed && !jit_level_catches(co, &co->snaps[x.lv[k]])) {
+    if (!co->framed && !jit_level_catches(co, &x.lv[k])) {
         jit_written_done(rt, fp);
         return JS_EXCEPTION;
     }
@@ -3822,7 +3906,7 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
         if (own->nselfs == JIT_SELF_EXITS)
             own->nselfs--;
     } else if (!QJS_JIT_AHEAD && jf != NULL && jf->fb != NULL && pc < (uint32_t)b->regvm_len) {
-        const JSJitSnap *s = &co->snaps[x->lv[0]];
+        const JSJitSnap *s = &x->lv[0];
         int news = 0;
 
         if (e->reason == JX_COLD)

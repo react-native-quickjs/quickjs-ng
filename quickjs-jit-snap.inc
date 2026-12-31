@@ -2756,7 +2756,7 @@ static void jit_log_close(JSJit *J, JSJitJob *job, JSJitCode *co, const char *wh
         for (i = 0; i < o->nrelocs; i++)
             fprintf(to, "call %u %u\n", o->relocs[i].pos, o->relocs[i].helper & ~JRL_TAIL);
         for (i = 0; i < co->nsites; i++)
-            fprintf(to, "site %u %d\n", i, co->sites[i].bt == JN_NONE ? -1 : (int)co->snaps[co->sites[i].bt].cur_pc);
+            fprintf(to, "site %u %d\n", i, co->sites[i].bt == JN_NONE ? -1 : (int)jit_snap(co, co->sites[i].bt).cur_pc);
         for (i = 0; i < co->nexits; i++)
             fprintf(to, "exitno %u %u %u %u\n", i, co->exits[i].reason, co->exits[i].blame >> 16, co->exits[i].blame & 0xffff);
         snprintf(name, sizeof(name), "%s/%u.bin", J->log_dir, co->log_no);
@@ -2784,7 +2784,7 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     JSJit *J = rt->jit;
     JJOutput *o = &job->out;
     JSJitCode *co = job->co;
-    size_t n = 0, e, s, m, w, sn, v, c, p;
+    size_t n = 0, e, s, m, w, sn, sa, v, c, p;
     uint8_t *q, *code;
     uint32_t i;
     int ok = 1, own = o->mapped == NULL;
@@ -2793,7 +2793,8 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     s = block_part(&n, o->nsites * sizeof(o->sites[0]));
     m = block_part(&n, o->nmaps * sizeof(o->maps[0]));
     w = block_part(&n, o->nwords * sizeof(o->words[0]));
-    sn = block_part(&n, o->nsnaps * sizeof(o->snaps[0]));
+    sn = block_part(&n, jit_pack_snaps(o->snaps, o->nsnaps, NULL, NULL));
+    sa = block_part(&n, (o->nsnaps + JIT_SNAP_RUN - 1) / JIT_SNAP_RUN * sizeof(co->snap_at[0]));
     v = block_part(&n, o->nvobjs * sizeof(o->vobjs[0]));
     c = block_part(&n, o->nconsts * sizeof(o->consts[0]));
     p = block_part(&n, o->npatches * sizeof(o->patches[0]));
@@ -2806,11 +2807,13 @@ static int jit_place(JSRuntime *rt, JSJitJob *job)
     PART(sites, s, nsites);
     PART(maps, m, nmaps);
     PART(words, w, nwords);
-    PART(snaps, sn, nsnaps);
     PART(vobjs, v, nvobjs);
     PART(consts, c, nconsts);
     PART(patches, p, npatches);
 #undef PART
+    co->snaps = q + sn;
+    co->snap_at = (uint32_t *)(void *)(q + sa);
+    jit_pack_snaps(o->snaps, o->nsnaps, co->snaps, co->snap_at);
     co->nexits = o->nexits;
     co->nsites = o->nsites;
     co->npatches = o->npatches;
