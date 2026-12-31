@@ -1,80 +1,79 @@
-# Intl
+# Intl (`modules/intl`)
 
-`Intl` (ECMA-402) for a program with a QuickJS context.
+ECMA-402 (`Intl`) for any TurboJS `JSContext`, built on a single shared JavaScript rules layer backed by host OS locale APIs or bundled ICU4C.
+
+## Quick start
 
 ```c
 #include "IntlModuleC.h"
 
-qjs_intl_install_desktop_platform();   /* once, not on Apple's systems and Android */
-qjs_intl_install(ctx);                 /* for each context, before the program's scripts */
+/* Once at process startup on Linux, Windows, and desktop macOS (not on iOS/Android) */
+qjs_intl_install_desktop_platform();
+
+/* Once per JSContext, before running application JavaScript */
+qjs_intl_install(ctx);
 ```
 
-Build it with `-DQJS_INTL=…` and link `qjs_intl`.
+Configure with `-DQJS_INTL=<backend>` and link against `qjs_intl`:
 
-| `QJS_INTL` | Languages | Where they come from |
+| `QJS_INTL` | Locales | Backend |
 |---|---|---|
-| `none` | no `Intl` at all | |
-| `system` | those of the system | its ICU on Linux, Windows and macOS programs that install the desktop platform; Foundation on Apple's systems; `android.icu` on Android |
-| `mini` | those of `QJS_INTL_LOCALES`, 28 by default | in the program |
-| `compressed` | all | in the program, compressed; each is unpacked when it is first used |
+| `none` | Disabled | — |
+| `system` | Host OS locales | Dynamic system ICU on Linux/Windows/desktop macOS; Apple `Foundation` on iOS/macOS; `android.icu` via JNI on Android |
+| `mini` | `QJS_INTL_LOCALES` (28 default locales) | Compiled ICU4C embedded in the binary |
+| `compressed` | All ICU locales | Compiled ICU4C with zstd-compressed data unpacked lazily on first use; also supplies legacy decoders for `modules/text-encoding` |
+| `stub` | `en-US` only | Built-in minimal test stub |
 
-`mini` and `compressed` build ICU4C from its source. `icu/get-icu.sh FOLDER` fetches the version they are made for, and
-`QJS_INTL_ICU_DIR` names its `source` folder. The other options are described at the top of `CMakeLists.txt`.
+For `mini` and `compressed`, fetch the matching ICU4C sources with `icu/get-icu.sh <dir>` and pass `-DQJS_INTL_ICU_DIR=<dir>/source`. All CMake options (`QJS_INTL_LOCALES`, `QJS_INTL_DICTIONARIES`, `QJS_INTL_ENCODINGS`, `QJS_INTL_LEVEL`, `QJS_INTL_ZSTD`, `QJS_INTL_QJSC`) are documented in [CMakeLists.txt](CMakeLists.txt) and [docs/modules/intl.md](../../docs/modules/intl.md).
 
-## What is in it
+## Supported APIs
 
-`DateTimeFormat`, `NumberFormat`, `Collator`, `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter`, `Locale`,
-`DurationFormat`, `getCanonicalLocales` and `supportedValuesOf`, and the methods that need the same data: `toLocaleString` of numbers, big integers,
-dates, arrays and typed arrays, `localeCompare`, `toLocaleUpperCase` and `toLocaleLowerCase`.
+`DateTimeFormat`, `NumberFormat`, `Collator`, `PluralRules`, `RelativeTimeFormat`, `ListFormat`, `DisplayNames`, `Segmenter`, `Locale`, `DurationFormat`, `getCanonicalLocales`, `supportedValuesOf`, plus `toLocaleString` (Number, BigInt, Date, Array, TypedArray), `localeCompare`, `toLocaleUpperCase`, and `toLocaleLowerCase`.
 
-## How it works
+## Layout
 
-ECMA-402 is an algorithm and data. The algorithm (language tags, options, negotiation, `resolvedOptions`, the classes) is written once, in
-`js/intl.js`, and is the same everywhere. The data is reached through a narrow interface, `cpp/IntlPlatform.h`.
-
-```
-js/intl.js        the rules
-js/plural-data.js the plural rules of CLDR: Apple's systems do not offer them to programs
-cpp/              the module, the interface, and a stub that speaks US English
-desktop/          ICU's C interface, through a table that is filled from the system's library or with the functions in the program
-icu/              the build of ICU and the packing of its data
-ios/              Foundation, and a small Swift file for what only Swift's Foundation says
-android/          android.icu, through JNI
+```text
+js/intl.js        ECMA-402 specification rules (precompiled to bytecode when qjsc is available)
+js/plural-data.js CLDR plural rules (Apple Foundation does not expose them directly)
+cpp/              Public C API (IntlModuleC.h), IntlPlatform.h bridge, and US-English stub
+desktop/          Dynamic system ICU loader and bundled ICU4C adapter (+ legacy text decoders)
+icu/              ICU4C build integration and zstd data packer
+ios/              Apple Foundation bridge (ObjC++) + weak Swift helper for likely subtags
+android/          android.icu JNI bridge + IntlPlatform.kt (Android API 24+)
 ```
 
-- **Lazy.** Installing defines one accessor on `globalThis`. The implementation is loaded when `Intl` is first read.
-- **Bytecode.** `js/intl.js` is compiled when the program is built, by a compiler of the same engine. A build that crosses to another system names one in
-  `QJS_INTL_QJSC`; without one the source is in the program and is compiled at first use.
-- **Android** needs `android/IntlPlatform.kt` in the app, which attaches the native half. All it uses is in API 24; `scripts/android-api-levels.py`
-  checks that.
-- **Apple.** The functions of `ios/IntlLikelySubtags.swift` are weak: a build without Swift links, and has no opinion on likely subtags.
+## Key behaviors
 
-## Tests
+- **Lazy loading:** `qjs_intl_install(ctx)` only registers a getter on `globalThis.Intl`; nothing loads until `Intl` is first accessed.
+- **Bytecode precompilation:** `js/intl.js` is compiled to bytecode at build time using `qjsc` (or `QJS_INTL_QJSC` when cross-compiling). If no host `qjsc` is provided, it compiles from source on first access.
+- **External data packs:** In `mini` and `compressed` builds, `qjs_intl_set_data()` lets you attach an external 16-byte-aligned locale pack generated by `icu/pack.mjs` before first use.
+- **Android:** Include `android/IntlPlatform.kt` in your app and attach it during startup. `scripts/android-api-levels.py` verifies all calls remain within Android API 24.
+- **Apple:** `ios/IntlLikelySubtags.swift` is weakly linked, so builds without Swift still link cleanly (without likely-subtag expansion).
 
-```sh
-cmake -B build -DQJS_INTL=system -DQJS_BUILD_MODULE_TESTS=ON && cmake --build build
+## Tests and tools
+
+```bash
+cmake -B build -DQJS_INTL=system -DQJS_BUILD_MODULE_TESTS=ON
+cmake --build build
 ctest --test-dir build -R intl
 ```
 
-`test/invariants.js` asserts what holds for every language source, `test/zones.js` that an unknown time zone is refused. The conformance tests:
+To run the TC39 ECMA-402 conformance suite:
 
-```sh
+```bash
 git submodule update --init --checkout --depth 1 test262
-build/run-test262 -c test262.conf -c test262-intl.conf -d test262/test/intl402
+./build/run-test262 -c test262.conf -c test262-intl.conf -d test262/test/intl402
 ```
 
-`-DQJS_INTL_BUILD_TOOLS=ON` builds `intl-cli`, which runs a script and says with `--print-backend` where the languages come from, and `intl-bench`.
-`bench/README.md` describes the comparison with node.
+Pass `-DQJS_INTL_BUILD_TOOLS=ON` to build `intl-cli` (supports `--print-backend`) and `intl-bench` (see `bench/README.md`).
 
-Comments that name a file `docs/intl-….md` point at measurements that were never part of this repository.
+## Known backend differences
 
-## Deviations
-
-The answers follow the CLDR version of the language source. `formatToParts` returns one `literal` part where a source does not say where the parts
-are. Rounding for `notation: "standard"` is computed in JavaScript, so that a tie is the same everywhere. Foundation lacks some forms of
-`RelativeTimeFormat` and some units; `android.icu` lacks compound units.
+- Formatting follows the CLDR version of the active locale backend.
+- Where an OS backend does not expose field boundaries, `formatToParts()` returns a single `literal` part.
+- Rounding for `notation: "standard"` is performed in JavaScript so tie-breaking matches across platforms.
+- Apple Foundation lacks some `RelativeTimeFormat` forms and certain units; `android.icu` lacks compound units.
 
 ## Origin
 
-The idea, not to ship languages that the system has, and the behaviour aimed for on phones come from the
-[Hermes engine](https://github.com/facebook/hermes).
+The idea of leaning on host OS locale APIs instead of bundling ICU on mobile platforms takes inspiration from [Hermes](https://github.com/facebook/hermes).

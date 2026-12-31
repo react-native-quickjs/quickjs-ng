@@ -1,11 +1,11 @@
 # Security Policy
 
 We no longer accept private security reports nor issue CVEs. Please file bug
-reports in the [issue tracker](https://github.com/quickjs-ng/quickjs/issues).
+reports in the [issue tracker](https://github.com/streetwriters/turbojs/issues).
 
 ## Out of Scope
 
-**Bytecode hardening is out of scope.** QuickJS bytecode is not designed for
+**Bytecode hardening is out of scope.** TurboJS bytecode is not designed for
 adversarial input. Loading untrusted bytecode (e.g. via `JS_ReadObject` with
 `JS_READ_OBJ_BYTECODE`) is equivalent to executing untrusted native code, and
 crashes, memory corruption, or sandbox escapes resulting from malformed or
