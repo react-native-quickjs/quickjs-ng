@@ -69886,9 +69886,9 @@ static int update_var_htab(JSContext *ctx, JSFunctionDef *fd)
         return 0;
     k = fd->var_count - 1;
     m = fd->var_count + fd->var_count/5;
-    if (m & (m - 1)) // unless power of two
+    if ((m & (m - 1)) && fd->vars_htab != NULL) // unless power of two; there is none when there was no memory for it
         goto insert;
-    m *= 2;
+    m = (UINT32_MAX >> clz32(m)) + 1;
     p = js_realloc(ctx, fd->vars_htab, m * sizeof(*fd->vars_htab));
     if (!p)
         return -1;
@@ -69896,7 +69896,6 @@ static int update_var_htab(JSContext *ctx, JSFunctionDef *fd)
         p[i] = UINT32_MAX;
     fd->vars_htab = p;
     k = 0;
-    m--;
 insert:
     m = UINT32_MAX >> clz32(m);
     do {
