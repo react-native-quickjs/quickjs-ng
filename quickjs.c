@@ -133381,6 +133381,17 @@ static JSONShapeCache *json_obj_begin(JSContext *ctx, JSParseState *s, int depth
                 jsc->shapes[0] = js_dup_shape(jsobj->shape);
             else
                 jsc = NULL;
+        } else if (jsc->shapes[0] != jsobj->shape) {
+            /* the chain was made in another realm, whose objects start with another shape: it starts anew here */
+            int j;
+            for (j = 0; j < jsc->n; j++) {
+                js_free_shape(ctx->rt, jsc->shapes[j + 1]);
+                JS_FreeAtom(ctx, jsc->atoms[j]);
+            }
+            jsc->n = 0;
+            jsc->gen++;
+            js_free_shape(ctx->rt, jsc->shapes[0]);
+            jsc->shapes[0] = js_dup_shape(jsobj->shape);
         }
         if (jsc && jsc->n > 0 && jsc->shapes[0] == jsobj->shape)
             *matched = 1;
@@ -133402,6 +133413,7 @@ static int json_obj_add(JSContext *ctx, JSParseState *s, int depth, JSValue val,
 {
     /* fetched here: a nested object may have grown the cache array */
     JSONShapeCache *jsc = json_shape_cache_at(ctx, s, depth);
+    bool at_end;
     int ret;
 
     if (jsc && *matched && k < jsc->n &&
@@ -133430,10 +133442,12 @@ static int json_obj_add(JSContext *ctx, JSParseState *s, int depth, JSValue val,
             }
             *matched = 0;
         }
+        /* the chain is extended only by an object that has the shape it ends with: one that left it earlier, or did not start on it, can
+           have as many keys and another shape, and whoever followed the chain would get properties it has no room for */
+        at_end = jsc && jsc->shapes && jsc->n == k && jsc->shapes[k] == jsobj->shape;
         ret = JS_DefinePropertyValue(ctx, val, prop_name,
                                      prop_val, JS_PROP_C_W_E);
-        /* the chain is extended only where it ends (an earlier reservation failure, or an object that did not start on it, leaves it as it is) */
-        if (ret >= 0 && jsc && jsc->shapes && jsc->n == k && json_chain_grows(jsc, k)) {
+        if (ret >= 0 && at_end && json_chain_grows(jsc, k)) {
             if (json_shape_cache_reserve(ctx, jsc, k + 1) == 0) {
                 jsc->atoms[k] = JS_DupAtom(ctx, prop_name);
                 jsc->plain[k] = json_atom_plain(ctx, prop_name);
