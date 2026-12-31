@@ -741,6 +741,8 @@ function addItem() { \
     JS_FreeValue(ctx, ret_test);
     ret_test = eval(ctx, test_code);
     assert(!JS_IsException(ret_test));
+    /* twice: what the last call left can wait for the second collection */
+    JS_RunGC(rt);
     JS_RunGC(rt);
     JSMemoryUsage memory_usage;
     JS_ComputeMemoryUsage(rt, &memory_usage);
@@ -748,6 +750,7 @@ function addItem() { \
     for (int i = 0; i < 3; i++) {
         JSValue ret_test2 = eval(ctx, test_code);
         assert(!JS_IsException(ret_test2));
+        JS_RunGC(rt);
         JS_RunGC(rt);
         JSMemoryUsage memory_usage2;
         JS_ComputeMemoryUsage(rt, &memory_usage2);
