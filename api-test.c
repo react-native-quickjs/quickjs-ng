@@ -3786,6 +3786,63 @@ static void free_nursery_program(JSContext *ctx)
     JS_FreeRuntime(rt);
 }
 
+static void *counted_malloc(void *opaque, size_t size)
+{
+    size_t *b = malloc(size + 16);
+
+    if (!b)
+        return NULL;
+    *b = size;
+    *(size_t *)opaque += size;
+    return b + 16 / sizeof(*b);
+}
+
+static void *counted_calloc(void *opaque, size_t count, size_t size)
+{
+    void *b = counted_malloc(opaque, count * size);
+
+    return b ? memset(b, 0, count * size) : NULL;
+}
+
+static void counted_free(void *opaque, void *ptr)
+{
+    size_t *b = ptr;
+
+    if (!b)
+        return;
+    b -= 16 / sizeof(*b);
+    *(size_t *)opaque -= *b;
+    free(b);
+}
+
+static void *counted_realloc(void *opaque, void *ptr, size_t size)
+{
+    void *b = counted_malloc(opaque, size);
+
+    if (b && ptr) {
+        size_t old = ((size_t *)ptr)[-(int)(16 / sizeof(size_t))];
+
+        memcpy(b, ptr, old < size ? old : size);
+        counted_free(opaque, ptr);
+    }
+    return b;
+}
+
+/* The memory for a nursery is taken with the first context: a runtime without one never has it. */
+static void nursery_waits(void)
+{
+    static const JSMallocFunctions mf = { counted_calloc, counted_malloc, counted_free, counted_realloc, NULL };
+    size_t used = 0, before;
+    JSRuntime *rt = JS_NewRuntime2(&mf, &used);
+
+    before = used;
+    assert(JS_SetNursery(rt, false) == 0);
+    assert(used == before);
+    JS_FreeContext(JS_NewContext(rt));
+    JS_FreeRuntime(rt);
+    assert(used == 0);
+}
+
 /* A runtime does without a nursery when told so before its first context, and does the same then. */
 static void nursery_switch(void)
 {
@@ -4967,6 +5024,7 @@ int main(void)
     compiled_program_memory();
     fused_product_release();
     loop_constant_kept();
+    nursery_waits();
     nursery_switch();
     nursery_in_turn();
     nursery_first_ends();

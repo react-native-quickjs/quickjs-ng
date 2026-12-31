@@ -1421,6 +1421,7 @@ struct JSRuntime {
 #if QJS_REGVM
     JSRegRopInfo regvm_rop_info[ROP_COUNT];
 #endif
+    bool nursery_off; /* see JS_SetNursery */
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
     bool gc_bounded; /* see JS_SetGCBound */
@@ -6587,9 +6588,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->gc_yield_ok = true;
     rt->drc_pace.lim = js_drc_minlim;
     rt->drc_pace.next_wait = 16;
-#if QJS_DRC
-    y_nursery_new(rt);
-#endif
     init_list_head(&rt->gc_notrace_list);
     rt->gc_notrace_ok = 1;
     init_list_head(&rt->gc_zero_ref_count_list);
@@ -8021,7 +8019,7 @@ static void y_chunk_release(YChunk *c) {
     yn->rt->malloc_state.malloc_count--; yn->rt->malloc_state.malloc_size -= y_chunk_sz;
     y_marks_move(yn->rt, -(ptrdiff_t)y_chunk_sz);
 }
-/* The nursery of a new runtime. Without memory for it the runtime has none. The block is large enough that the system gives fresh pages, which are
+/* The nursery of a runtime that gets its first context. Without memory for it the runtime has none. The block is large enough that the system gives fresh pages, which are
    touched as sites are used. */
 static void y_nursery_new(JSRuntime *rt)
 {
@@ -8109,10 +8107,9 @@ int JS_SetNursery(JSRuntime *rt, bool on)
 {
     if (!list_empty(&rt->context_list))
         return -1;
+    rt->nursery_off = !on;
     if (!on)
         y_nursery_free(rt);
-    else if (rt->nursery == NULL)
-        y_nursery_new(rt);
     return 0;
 }
 /* So many of its cells are free that new objects are made in them. */
@@ -9206,6 +9203,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->regvm_ta_len_epoch = UINT32_MAX;
     if (!list_empty(&rt->context_list))
         js_gc_promote_all_code(rt);
+#if QJS_DRC
+    else if (rt->nursery == NULL && !rt->nursery_off)
+        y_nursery_new(rt);
+#endif
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = JS_NULL;
