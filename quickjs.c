@@ -14291,38 +14291,42 @@ static bool js_shape_wait(JSRuntime *rt, JSShape *sh)
     return true;
 }
 
-/* The nursery is empty: the shapes that waited for that lose the reference that kept them. */
+/* The shapes that waited for the nursery's collection lose the reference that kept them. Cells can have stayed in the nursery: a shape that has no other reference
+   waits again then. So what waits is taken away first, and all that comes meanwhile is for the next time. */
 static void js_shapes_waited(JSRuntime *rt, YNursery *yn)
 {
-    JSShape *sh = yn->shapes_plain, *next;
+    JSShape *sh = yn->shapes_plain, *next, **t = yn->shapes;
+    const uint32_t n = yn->shapes_n, cap = yn->shapes_cap;
+    bool lost = yn->shapes_lost;
     uint32_t i;
 
-    /* those that lose their last reference here do not wait again: the nursery is empty */
-    for (i = 0; i < yn->shapes_n; i++)
-        js_free_shape(rt, yn->shapes[i]);
-    yn->shapes_n = 0;
-    if (yn->shapes_cap > 64 || rt->nursery == NULL) {
-        js_free_rt(rt, yn->shapes);
-        yn->shapes = NULL;
-        yn->shapes_cap = 0;
-    }
     yn->shapes_plain = NULL;
+    yn->shapes = NULL;
+    yn->shapes_n = yn->shapes_cap = 0;
+    yn->shapes_lost = false;
+    for (i = 0; i < n; i++)
+        js_free_shape(rt, t[i]);
+    if (yn->shapes == NULL && cap <= 64 && rt->nursery != NULL) {
+        yn->shapes = t;
+        yn->shapes_cap = cap;
+    } else {
+        js_free_rt(rt, t);
+    }
     for (; sh != NULL; sh = next) {
         next = sh->shape_hash_next;
         js_free_shape(rt, sh);
     }
-    if (unlikely(yn->shapes_lost)) {
-        yn->shapes_lost = false;
-        for (i = 0; i < rt->shape_hash_size;) {
-            for (sh = rt->shape_hash[i]; sh != NULL && !sh->y_waits; sh = sh->shape_hash_next)
-                ;
-            if (sh == NULL) {
-                i++;
-            } else {                    /* others of its bucket may go with it: from the start again */
-                sh->y_waits = 0;
-                js_free_shape(rt, sh);
-            }
+    for (i = 0; unlikely(lost) && i < rt->shape_hash_size;) {
+        for (sh = rt->shape_hash[i]; sh != NULL && !sh->y_waits; sh = sh->shape_hash_next)
+            ;
+        if (sh == NULL) {
+            i++;
+            continue;
         }
+        if (yn->shapes_lost)
+            break;                      /* there is no memory still, and it is not known which of them were looked at */
+        sh->y_waits = 0;                /* others of its bucket may go with it: from the start again */
+        js_free_shape(rt, sh);
     }
 }
 
