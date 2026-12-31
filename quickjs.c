@@ -23405,6 +23405,11 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 
 static inline __exception int js_poll_interrupts(JSContext *ctx)
 {
+#if QJS_DRC && !QJS_REGVM
+    /* the register VM looks at every jump back whether what waits has to be freed; here nothing else does */
+    if (unlikely(ctx->rt->zct_len + ctx->rt->zct_nobj > ctx->rt->zct_limit))
+        js_drc_safepoint(ctx->rt);
+#endif
     if (unlikely(--ctx->interrupt_counter <= 0)) {
         return __js_poll_interrupts(ctx);
     } else {
