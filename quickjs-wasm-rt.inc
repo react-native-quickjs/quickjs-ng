@@ -5387,9 +5387,14 @@ static int jw_right_type(JSContext *ctx, JSValueConst response)
         if (s == NULL) {
             ok = -1;
         } else {
+            static const char type[] = "application/wasm";
             const char *p = s + strspn(s, " \t");
+            int i;
 
-            ok = !strncasecmp(p, "application/wasm", 16) && p[16 + strspn(p + 16, " \t")] == 0;
+            /* without regard to case: Windows has no strncasecmp */
+            for (i = 0; type[i] != 0 && (p[i] >= 'A' && p[i] <= 'Z' ? p[i] + 32 : p[i]) == type[i]; i++)
+                ;
+            ok = type[i] == 0 && p[i + strspn(p + i, " \t")] == 0;
             JS_FreeCString(ctx, s);
         }
     }
