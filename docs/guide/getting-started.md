@@ -10,7 +10,7 @@ This page builds the engine, runs a script, and calls the engine from C.
 - **Clang 19.1 or later**, on 64-bit x86-64 or arm64. On macOS, a recent Xcode is enough.
 - Git
 
-No Clang, or another CPU? Use the [portable build](#portable-build), which works with any C11 compiler.
+No Clang, or another CPU? Build the [interpreter only](#portable-build), which works with any C11 compiler.
 
 ## Build the engine
 
@@ -31,9 +31,9 @@ This gives you the register VM, the JIT compiler and WebAssembly. The folder `bu
 | `libqjs.a` | The engine, to link into your program |
 | `libqjs-libc.a` | The [standard library](../reference/stdlib) for `qjs:std`, `qjs:os` and `qjs:bjson` |
 
-### Portable build
+### Interpreter only {#portable-build}
 
-Leave out the options and use any C11 compiler:
+Leave out the options:
 
 ```bash
 cmake -B build-portable
@@ -42,7 +42,7 @@ cmake --build build-portable
 
 On Linux and macOS, plain `make` does the same in the folder `build/`.
 
-This build uses the stack VM: an interpreter without JIT or WebAssembly that runs on almost every platform. The JavaScript features and the C API are the same. See [Supported platforms](../reference/platforms) for what works where.
+This build has no JIT and no WebAssembly. With Clang 19 or later on 64-bit x86-64 or arm64 it uses the register VM, the fastest interpreter; with any other C11 compiler or CPU it uses the stack VM, which runs on almost every platform. The JavaScript features and the C API are the same. See [Supported platforms](../reference/platforms) for what works where.
 
 ::: tip One build folder per configuration
 CMake remembers the options of a folder, and `make` does not change the options of a `build/` that already exists. Give each kind of build a folder of its own.

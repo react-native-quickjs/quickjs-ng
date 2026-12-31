@@ -9,7 +9,7 @@ TurboJS is built with [CMake](https://cmake.org) 3.10 or later. On Linux and mac
 | Full speed on Linux, macOS, Android or Windows x86-64 | `-DQJS_JIT=ON -DQJS_WASM=ON` | Clang |
 | Full speed on iOS, or where code cannot be generated at run time | `-DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON` | Clang |
 | `quickjs-embed.h`, for a browser-like or server host | add `-DQJS_EMBED=ON` | Clang |
-| Any other compiler or CPU | none | any C11 compiler |
+| The interpreter only | none | Clang for the register VM, any C11 compiler for the stack VM |
 
 Without `CMAKE_BUILD_TYPE`, CMake makes a `Release` build.
 
@@ -33,14 +33,19 @@ This needs a 64-bit x86-64 or arm64 target and a compiler that knows the attribu
 
 `QJS_JIT=ON` also turns on the register VM (`QJS_REGVM`), values of 64 bits (`QJS_NAN_BOXING64`) and support for code compiled ahead of time (`QJS_AOT`). You don't set these yourself.
 
-### Portable interpreter build
+### Interpreter build {#portable-interpreter-build}
 
 ```bash
 cmake -B build
 cmake --build build
 ```
 
-On Linux and macOS, `make` does the same. This build uses the stack VM and has no JIT and no WebAssembly.
+On Linux and macOS, `make` does the same. This build has no JIT and no WebAssembly, and uses the fastest interpreter that your compiler and CPU allow:
+
+- **The register VM**, with values of 64 bits, with Clang 19 or later on 64-bit x86-64 or arm64. On Linux, CMake picks such a Clang by itself if it finds one and you did not name a compiler.
+- **The stack VM** with GCC, MSVC, `clang-cl`, an older Clang or another CPU. CMake prints a warning. Pass `-DQJS_REGVM=OFF` if you want the stack VM.
+
+Meson builds always use the stack VM.
 
 ### What a build contains
 
@@ -87,7 +92,7 @@ target_link_libraries(my_app PRIVATE qjs)
 
 ### Without CMake
 
-The target `qjs` gives your program the include path, the libraries to link, and definitions such as `QJS_NAN_BOXING64=1`. With another build system you have to pass the same definitions. A program that was compiled without them sees another [`JSValue`](../api/values#JSValue) and does not work. See [One layout of values](../api/#value-layout).
+The target `qjs` gives your program the include path, the libraries to link, and definitions such as `QJS_NAN_BOXING64=1`. With another build system you have to pass the same definitions. The installed `quickjs.h` has the right size of a value built in; the one in the source tree does not. A program that was compiled without the definitions sees another [`JSValue`](../api/values#JSValue) and does not work. See [One layout of values](../api/#value-layout).
 
 ### Ahead-of-time only builds (iOS and locked-down targets)
 
@@ -111,7 +116,9 @@ Pass options as `-DOPTION=VALUE`. Most `ON`/`OFF` options can also be set with a
 
 | Option | Default | Description |
 |---|---|---|
-| `QJS_JIT` | `OFF` | Enable the register VM and tiered JIT compiler (Clang 19.1 or later; x86-64 and arm64). |
+| `QJS_REGVM` | `ON` where the compiler and CPU allow it | The register VM (Clang 19 or later; x86-64 and arm64). `OFF`: the stack VM. |
+| `QJS_NAN_BOXING64` | `ON` with the register VM | A `JSValue` is one 64-bit word. `OFF`: two words. |
+| `QJS_JIT` | `OFF` | Enable the tiered JIT compiler (Clang 19.1 or later; x86-64 and arm64). Turns on the register VM. |
 | `QJS_JIT_BASELINE` | `ON` | Build the template-based baseline JIT tier (used when `QJS_JIT=ON`; disabled automatically on Apple platforms, cross-builds, and `QJS_JIT_AHEAD=ON`). |
 | `QJS_JIT_AHEAD` | `OFF` | Omit the runtime JIT compiler and execute only ahead-of-time compiled code plus the register interpreter. |
 | `QJS_JIT_BUILD_ID` | *(auto hash)* | Explicit build identifier embedded into the engine to match AOT units across training and `QJS_JIT_AHEAD` builds. |
@@ -300,7 +307,7 @@ make codegen
 make
 ```
 
-For register-VM builds, run `make codegen-regvm` using a register-VM `qjsc`.
+For register-VM builds, run `make codegen-regvm`. Each of the two targets builds a `qjsc` with the VM it writes for.
 
 ### Debug builds and test suites
 

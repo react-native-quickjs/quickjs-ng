@@ -11,7 +11,7 @@ TurboJS is a small, embeddable JavaScript engine written in C. It is built on [Q
 - **Ahead-of-time (AOT) compilation.** Compile JavaScript (from a training run) or WebAssembly modules into native assembly and link them straight into your binary. The code lives in the normal `.text` section, so it is code-signed and loaded like the rest of your app—even on platforms like iOS that forbid runtime code generation.
 - **WebAssembly.** Ships with a validating parser, an optimizing compiler for x86-64 and arm64, 128-bit SIMD, optional WasmGC, hardware guard-page bounds checks, persistent code caching, and an interpreter fallback.
 
-The portable stack interpreter compiles anywhere with a C11 compiler. The register VM, JIT, and WebAssembly are opt-in CMake options that require Clang.
+The register VM is the default interpreter and needs Clang 19 or later on 64-bit x86-64 or arm64. With any other C11 compiler or CPU, the build uses the portable stack interpreter. The JIT and WebAssembly are opt-in CMake options.
 
 ### Memory management
 
@@ -29,7 +29,7 @@ The portable stack interpreter compiles anywhere with a C11 compiler. The regist
 
 ## Getting started
 
-For a quick build of the portable interpreter (`qjs` and `qjsc`), any C11 compiler and CMake will do:
+For a quick build of the interpreter (`qjs` and `qjsc`), run `make`. It uses Clang 19 or later where it finds one, and builds the slower stack interpreter with any other C11 compiler:
 
 ```bash
 git clone https://github.com/streetwriters/turbojs.git
@@ -38,7 +38,7 @@ make
 ./build/qjs examples/hello.js
 ```
 
-To enable the register VM, JIT compiler, and WebAssembly, build with Clang:
+To enable the JIT compiler and WebAssembly, build with Clang:
 
 ```bash
 cmake -B build-jit -DCMAKE_C_COMPILER=clang -DQJS_JIT=ON -DQJS_WASM=ON

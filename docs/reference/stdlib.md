@@ -124,12 +124,7 @@ Reads a file and evaluates it as a classic script. Throws a `ReferenceError` if 
 Returns the content of a file as a string, or `null` if it cannot be read. With `{ binary: true }` it returns a `Uint8Array`.
 
 #### `writeFile(filename, data)`
-Creates or replaces a file. `data` is a string, an `ArrayBuffer` or a typed array. Throws an error if the file cannot be written.
-
-::: warning Two things to know
-- For a typed array it writes the **whole buffer** under it, not only the part that the array shows. Pass `array.slice()` if the array is a part of a larger buffer.
-- With empty data the file is created, but the function still throws an error.
-:::
+Creates or replaces a file. `data` is a string, an `ArrayBuffer`, a typed array or a `DataView`; of an array or view that shows a part of a buffer, only that part is written. Throws an error if the file cannot be written.
 
 ### Opening a stream
 

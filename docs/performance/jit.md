@@ -24,7 +24,7 @@ All functions are in the [JIT part of the API reference](../api/jit).
 
 ### 1. Register VM (`QJS_REGVM`)
 
-Enabling `QJS_JIT` turns on TurboJS's register-based bytecode VM and 64-bit NaN-boxed [`JSValue`](../api/values#JSValue) representation (`QJS_NAN_BOXING64`). Instead of pushing and popping operands on an operand stack inside a monolithic `switch`, each bytecode opcode is compiled as a dedicated handler dispatched via Clang's `musttail` tail calls and the `preserve_none` calling convention. That keeps key VM state in CPU registers across instructions, improves branch prediction, and gives the JIT a much cleaner, flatter instruction stream to analyze.
+TurboJS's register-based bytecode VM is the default interpreter where the compiler allows it, and `QJS_JIT` always turns it on, together with the 64-bit NaN-boxed [`JSValue`](../api/values#JSValue) representation (`QJS_NAN_BOXING64`). Instead of pushing and popping operands on an operand stack inside a monolithic `switch`, each bytecode opcode is compiled as a dedicated handler dispatched via Clang's `musttail` tail calls and the `preserve_none` calling convention. That keeps key VM state in CPU registers across instructions, improves branch prediction, and gives the JIT a much cleaner, flatter instruction stream to analyze.
 
 ### 2. Baseline tier (`QJS_JIT_BASELINE`)
 
