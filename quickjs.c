@@ -8783,6 +8783,7 @@ void JS_LeaveRuntime(JSRuntime *rt)
     while ((fs = rt->finalizers) != NULL) {
         rt->finalizers = fs->next;
         fs->finalizer(rt, fs->arg);
+        js_free_rt(rt, fs);
     }
 #ifdef JS_LEFT_REGION
     /* what the objects in the nursery's chunks hold, also in those with old ones, stays reachable through them */
