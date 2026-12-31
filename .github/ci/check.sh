@@ -44,7 +44,13 @@ build() { # CONFIGURATION
         stack-asan) flags="-O1 -g1"; set -- -DQJS_REGVM=OFF $asan;;
         # what a build has when nothing is said: the register VM, values of one word, no compilers
         register) flags=; set --;;
-        register-asan) flags="$regvm -O1 -g1"; set -- $asan;;
+        # the only one with sanitizers that keeps the arenas: it checks their own code, the others see a small block that is used after it was freed
+        register-asan) flags="$regvm -O1 -g1 -DQJS_ASAN_ARENAS"; set -- $asan;;
+        # every request for memory fails in turn (tests/alloc-fail)
+        alloc-fail) target=alloc-fail; flags="$regvm -O1 -g1"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_FAIL_ALLOC=ON -DQJS_ENV_VARS=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
+        alloc-fail-stack) target=alloc-fail; flags="-O1 -g1"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_FAIL_ALLOC=ON -DQJS_REGVM=OFF;;
+        alloc-fail-asan) target=alloc-fail; flags="$regvm -O1 -g1"; set -- $asan -DQJS_FAIL_ALLOC=ON;;
+        alloc-fail-embed) target=alloc-fail; flags="$regvm -O1 -g1"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_FAIL_ALLOC=ON -DQJS_EMBED=ON;;
         # the compilers and their code over checked memory; the locals are left out, clang cannot do that for the threaded interpreter
         jit-asan) flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # values of two words, with the debugger
@@ -63,7 +69,7 @@ build() { # CONFIGURATION
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         # with the statistics and the switches that the collector's own tests need, and with compiled code, which holds and stores objects too
         collector) target="all gc-run"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_GC_TRACE=ON;;
-        # the arenas stay, so a small block that is used after it was freed is not seen here
+        # what is in the nursery is not checked: its cells are not blocks of the allocator
         collector-asan) target="all gc-run"; flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- $asan -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_GC_TRACE=ON;;
         android) target=qjs; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DQJS_JIT=ON -DQJS_WASM=ON;;
         # the 32-bit phones: the stack VM

@@ -581,7 +581,14 @@ typedef struct JSMallocState {
 /* Upper bound on empty arenas kept for reuse, runtime-wide, so small
    allocations can reuse a block instead of asking the system allocator. */
 
-#if defined(__SANITIZE_ADDRESS__) || defined(FORCE_GC_AT_MALLOC)
+/* GCC defines this itself, and so does Clang from version 23 on. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1
+#endif
+#endif
+/* QJS_ASAN_ARENAS: a build with AddressSanitizer that keeps the arenas, to test the walk over them. */
+#if (defined(__SANITIZE_ADDRESS__) && !defined(QJS_ASAN_ARENAS)) || defined(FORCE_GC_AT_MALLOC)
 /* Route every allocation through the backing malloc so each block is seen
    individually: ASan can then poison a freed block, and a GC-stress build
    (FORCE_GC_AT_MALLOC) exposes prematurely-freed objects instead of the pool
@@ -6872,11 +6879,6 @@ static inline void js_job_queue(JSRuntime *rt, JSJobEntry *e)
 
 /* Entries come and go with every step of a program that waits, so the runtime keeps some of the usual size. */
 #define JS_JOB_ROOM 4
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
-#define __SANITIZE_ADDRESS__ 1
-#endif
-#endif
 #if defined(__SANITIZE_ADDRESS__) || defined(QJS_GC_STRESS)
 #define JS_JOB_POOL 0
 #else
