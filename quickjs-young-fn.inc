@@ -5,17 +5,21 @@
  * reference to each, until a collection of the nursery has seen which functions live; those count what they name then.
  */
 
-/* Room for one cell more on the list; false without memory for it. */
-static bool js_cells_room(JSRuntime *rt)
+/* So many places are free after the list has grown. Without memory for it they are what the cells take that cannot do without one. */
+#define JS_CELLS_SPARE 32
+static_assert(JS_CLOSURE_INLINE_REFS <= JS_CELLS_SPARE, "the variables of one function fit");
+
+/* Room for `n` cells more on the list, at most JS_CELLS_SPARE; false without memory for it. */
+static inline bool js_cells_room(JSRuntime *rt, uint32_t n)
 {
-    uint32_t cap = rt->cells.cap ? rt->cells.cap * 2 : 64;
+    uint32_t cap = rt->cells.cap ? rt->cells.cap * 2 : 128;
     JSVarRef **v;
 
-    if (likely(rt->cells.n < rt->cells.cap))
+    if (likely(rt->cells.n + JS_CELLS_SPARE < rt->cells.cap))
         return true;
     v = js_realloc_rt(rt, rt->cells.v, cap * sizeof(*v));
     if (v == NULL)
-        return false;
+        return rt->cells.n + n <= rt->cells.cap;
     rt->cells.v = v;
     rt->cells.cap = cap;
     return true;
@@ -69,7 +73,7 @@ static void js_cells_sweep(JSRuntime *rt)
 static void js_cell_listed(JSRuntime *rt, JSVarRef *c)
 {
     JS_REF_COUNT(c) = 1;
-    if (js_cells_room(rt))
+    if (js_cells_room(rt, 1))
         rt->cells.v[rt->cells.n++] = c;          /* without room it stays until the runtime goes */
 }
 
@@ -214,7 +218,7 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
         js_aot_closure_body(ctx, b);
 #endif
     if (b->func_kind != JS_FUNC_NORMAL || sf == NULL || sh == NULL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
-        (cls = js_young_fn_class(ctx, b, sh)) == 0)
+        (cls = js_young_fn_class(ctx, b, sh)) == 0 || !js_cells_room(ctx->rt, b->closure_var_count))
         return NULL;
     for (i = 0; i < b->closure_var_count; i++) {
         const JSClosureVar *cv = &b->closure_var[i];

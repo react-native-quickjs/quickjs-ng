@@ -642,7 +642,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
             return c;
         }
     }
-    if (!js_cells_room(ctx->rt)) {
+    if (!js_cells_room(ctx->rt, 1)) {
         JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
