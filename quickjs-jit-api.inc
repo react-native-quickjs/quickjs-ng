@@ -183,10 +183,18 @@ static int jit_env(const char *name)
 /* Called for every new runtime. When something is missing, executable memory above all, the runtime interprets. */
 static void js_jit_new(JSRuntime *rt)
 {
-    JSJit *J = js_mallocz_rt(rt, sizeof(*J));
+    JSJit *J;
     JSJitJob *jobs;
     int i;
 
+#if QJS_JIT_AHEAD
+    /* No code was linked in and none can come later, so this would be 300 KB for nothing. */
+    if (&qjs_jit_unit == NULL) {
+        rt->jit_none = JS_JIT_OFF;
+        return;
+    }
+#endif
+    J = js_mallocz_rt(rt, sizeof(*J));
     rt->jit_none = JS_JIT_NO_MEMORY;
     if (J == NULL)
         return;
