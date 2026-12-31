@@ -232,7 +232,7 @@ int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *ma
     if (gs->nkeys + need > gs->capkeys) {
         uint32_t cap = 2 * gs->capkeys + need + 64;
 
-        q = realloc(gs->keys, cap * sizeof(*q));
+        q = jw_realloc(gs->keys, cap * sizeof(*q));
         if (q == NULL)
             return -1;
         gs->keys = q;
@@ -242,7 +242,7 @@ int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *ma
         uint32_t cap = gs->cap * 2 + (gs->cap == 0) * 64;
         void *old = gs->tab;
 
-        gs->tab = calloc(cap, sizeof(*gs->tab));
+        gs->tab = jw_calloc(cap, sizeof(*gs->tab));
         if (gs->tab == NULL) {
             gs->tab = old;
             return -1;
@@ -255,7 +255,7 @@ int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *ma
             if (e->len != 0)
                 gs->tab[at] = *e;
         }
-        free(old);
+        jw_free(old);
         gs->cap = cap;
     }
     /* behind the others, where it stays if it is new */
@@ -295,8 +295,8 @@ int64_t jw_group(JWGroups *gs, const JWModule *m, uint32_t g, const uint32_t *ma
 }
 void jw_groups_free(JWGroups *gs)
 {
-    free(gs->tab);
-    free(gs->keys);
+    jw_free(gs->tab);
+    jw_free(gs->keys);
 }
 
 /* A number of things, each of at least one byte. */
@@ -366,7 +366,7 @@ static JWName name(JWRd *r)
 /* `n` zeroed things; an error when there is no memory. */
 static void *room(JWRd *r, uint32_t n, size_t size)
 {
-    void *p = calloc((size_t)n + 1, size);
+    void *p = jw_calloc((size_t)n + 1, size);
 
     if (p == NULL)
         jw_fail(r, "out of memory");
@@ -379,7 +379,7 @@ static int extend(JWRd *r, void *pv, uint32_t n, uint32_t more, size_t size)
     void *old, *p;
 
     memcpy(&old, pv, sizeof(old));
-    p = realloc(old, ((size_t)n + more + 1) * size);
+    p = jw_realloc(old, ((size_t)n + more + 1) * size);
     if (p == NULL) {
         jw_fail(r, "out of memory");
         return 0;
@@ -515,7 +515,7 @@ static JWExpr expr_in(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals, JWVal
             return e;
         }
         if (n == cap) {
-            JWVal *p = realloc(*more, 2 * cap * sizeof(*p));
+            JWVal *p = jw_realloc(*more, 2 * cap * sizeof(*p));
 
             if (p == NULL) {
                 jw_fail(r, "out of memory");
@@ -536,7 +536,7 @@ static JWExpr expr(JWModule *m, JWRd *r, JWVal type, uint32_t nglobals)
     JWVal *more = NULL;
     JWExpr e = expr_in(m, r, type, nglobals, &more);
 
-    free(more);
+    jw_free(more);
     return e;
 }
 int jw_defaults(const JWType *t)
@@ -645,7 +645,7 @@ static uint32_t type_list(JWModule *m, JWRd *r, uint32_t i, uint32_t max)
 {
     JWType *t = &m->types[i];
     uint32_t at = t->np, n = count(r, max), k;
-    JWVal *v = realloc(t->v, (at + n + 1) * sizeof(*v));
+    JWVal *v = jw_realloc(t->v, (at + n + 1) * sizeof(*v));
 
     if (v == NULL) {
         jw_fail(r, "out of memory");
@@ -665,8 +665,8 @@ static void fields(JWModule *m, JWRd *r, JWType *t, uint32_t n)
 {
     uint32_t i, at = JW_OBJ_FIELDS;
 
-    t->v = malloc((n + 1) * sizeof(*t->v));
-    t->off = malloc((n + 1) * sizeof(*t->off));
+    t->v = jw_malloc((n + 1) * sizeof(*t->v));
+    t->off = jw_malloc((n + 1) * sizeof(*t->off));
     if (t->v == NULL || t->off == NULL) {
         jw_fail(r, "out of memory");
         return;
@@ -1002,7 +1002,7 @@ static void sec_exports(JWModule *m, JWRd *r)
     if (r->err != NULL || n < 2)
         return;
     /* no two may have one name */
-    v = malloc(n * sizeof(*v));
+    v = jw_malloc(n * sizeof(*v));
     if (v == NULL) {
         jw_fail(r, "out of memory");
         return;
@@ -1018,7 +1018,7 @@ static void sec_exports(JWModule *m, JWRd *r)
             jw_fail(r, "duplicate export name");
             break;
         }
-    free(v);
+    jw_free(v);
 }
 
 static void sec_start(JWModule *m, JWRd *r)
@@ -1310,11 +1310,11 @@ static int layout(JWModule *m)
 
 JWModule *jw_parse(uint8_t *bytes, uint32_t len)
 {
-    JWModule *m = calloc(1, sizeof(*m));
+    JWModule *m = jw_calloc(1, sizeof(*m));
     JWRd r;
 
     if (m == NULL) {
-        free(bytes);
+        jw_free(bytes);
         return NULL;
     }
     m->refs = 1;
@@ -1323,8 +1323,8 @@ JWModule *jw_parse(uint8_t *bytes, uint32_t len)
     memset(&r, 0, sizeof(r));
     r.start = r.p = bytes;
     r.end = bytes + len;
-    m->tables = calloc(JW_MAX_TABLES + 1, sizeof(JWTableT));
-    m->mems = calloc(JW_MAX_MEMS + 1, sizeof(JWLimits));
+    m->tables = jw_calloc(JW_MAX_TABLES + 1, sizeof(JWTableT));
+    m->mems = jw_calloc(JW_MAX_MEMS + 1, sizeof(JWLimits));
     if (m->tables == NULL)
         jw_fail(&r, "out of memory");
     else if (len > JW_MAX_MODULE)
@@ -1344,29 +1344,29 @@ void jw_module_free(JWModule *m)
 
     if (m == NULL || --m->refs != 0)
         return;
-    free(m->consts);
+    jw_free(m->consts);
     for (i = 0; i < m->ntypes; i++) {
-        free(m->types[i].v);
-        free(m->types[i].off);
+        jw_free(m->types[i].v);
+        jw_free(m->types[i].off);
     }
     for (i = 0; i < m->nelems; i++)
-        free(m->elems[i].v);
-    free(m->types);
-    free(m->made);
-    free(m->sigs);
-    free(m->ftype);
-    free(m->body);
-    free(m->declared);
-    free(m->tables);
-    free(m->mems);
-    free(m->globals);
-    free(m->tags);
-    free(m->imports);
-    free(m->exports);
-    free(m->elems);
-    free(m->datas);
-    free(m->bytes);
-    free(m);
+        jw_free(m->elems[i].v);
+    jw_free(m->types);
+    jw_free(m->made);
+    jw_free(m->sigs);
+    jw_free(m->ftype);
+    jw_free(m->body);
+    jw_free(m->declared);
+    jw_free(m->tables);
+    jw_free(m->mems);
+    jw_free(m->globals);
+    jw_free(m->tags);
+    jw_free(m->imports);
+    jw_free(m->exports);
+    jw_free(m->elems);
+    jw_free(m->datas);
+    jw_free(m->bytes);
+    jw_free(m);
 }
 
 /* ---- BLAKE2b (RFC 7693), without a key ---- */

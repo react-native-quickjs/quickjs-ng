@@ -512,6 +512,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_SetWasmCache`](./wasm#JS_SetWasmCache) | Keeps the machine code of modules in a place of your own. |
 | [`JS_SetWasmCacheDir`](./wasm#JS_SetWasmCacheDir) | Keeps the machine code of modules in a folder, so that the next run of the program does not have to compile them. |
 | [`JS_SetWasmCodegenHook`](./embed/buffers#JS_SetWasmCodegenHook) | Sets a function that decides whether WebAssembly may be compiled. |
+| [`JS_SetWasmMemoryFunctions`](./wasm#JS_SetWasmMemoryFunctions) | Sets where the bytes of WebAssembly memories come from. |
 | [`JS_StartAllocationProfile`](./profiling#JS_StartAllocationProfile) | Starts recording where the program allocates memory. |
 | [`JS_StartCPUProfile`](./profiling#JS_StartCPUProfile) | Starts recording where the program spends its time. |
 | [`JS_StartJITTraining`](./jit#JS_StartJITTraining) | Makes a runtime learn everything that code compiled ahead of time needs. |
@@ -699,6 +700,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JSValue`](./values#JSValue) | Any JavaScript value. |
 | [`JSValueConst`](./values#JSValueConst) | The same type, for a value that is only borrowed. |
 | [`JSWasmCache`](./wasm#JSWasmCache) | Loads and stores machine code for `JS_SetWasmCache()`. |
+| [`JSWasmMemoryFunctions`](./wasm#JSWasmMemoryFunctions) | Gives, grows and takes back the bytes of WebAssembly memories. |
 | [`QJSBufferInfo`](./embed/buffers#QJSBufferInfo) | Describes a buffer. |
 | [`QJSCode`](./embed/scripts#QJSCode) | Stored code to give to a compile function. |
 | [`QJSCodegenHook`](./embed/scripts#QJSCodegenHook) | Decides whether a text may be compiled. |

@@ -110,7 +110,7 @@ struct JWIFn {
     uint32_t hdr, ntries;           /* the slot with the place to return to */
     const JWTry *tries;
     const JWClause *clauses;
-    JWMark *marks;                  /* by the cell; from malloc. NULL: not asked for yet, or the code has none */
+    JWMark *marks;                  /* by the cell; from jw_malloc. NULL: not asked for yet, or the code has none */
     uint32_t nmarks, index;         /* and its number, without the imported ones */
     JWCell code[];                  /* and then the tries and clauses */
 };
@@ -118,8 +118,8 @@ struct JWIFn {
 static void jw_ifn_free(JWIFn *f)
 {
     if (f != NULL)
-        free(f->marks);
-    free(f);
+        jw_free(f->marks);
+    jw_free(f);
 }
 
 #define JW_FRAMES_MIN   ((size_t)1 << 20)
@@ -226,7 +226,7 @@ typedef struct JWProbeVal { uint32_t slot; uint8_t type; } JWProbeVal;
 typedef struct JWProbe {
     uint32_t at, nlocals, nstack;
     uint8_t found, notes;           /* notes: only JWIFn.marks are wanted */
-    JWProbeVal *v;                  /* from malloc */
+    JWProbeVal *v;                  /* from jw_malloc */
 } JWProbe;
 
 static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe);
@@ -237,8 +237,9 @@ static const JWIFn *jw_ifn(JWInstance *in, uint32_t i)
     JWModule *m = in->own->m;
     JWCodes *c = m->code;
 
+    jw_memory_as(m);
     if (c->ifn == NULL)
-        c->ifn = calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->ifn));
+        c->ifn = jw_calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->ifn));
     if (c->ifn != NULL && c->ifn[i] == NULL)
         if ((c->ifn[i] = jw_translate(m, i, NULL)) != NULL) {
             c->ifn[i]->next = c->ifns;
@@ -1027,7 +1028,8 @@ static uint64_t jw_interp(JWFunc *f, JWRegs *r, const uint64_t *stk)
 
         /* the system gives memory for what is touched */
         size = size < JW_FRAMES_MIN ? JW_FRAMES_MIN : size > JW_FRAMES_MAX ? JW_FRAMES_MAX : size;
-        st->frames = st->ftop = malloc(size);
+        jw_memory_of(rt);
+        st->frames = st->ftop = jw_malloc(size);
         if (st->frames == NULL) {
             JS_ThrowOutOfMemory(in->own->ctx);
             jw_unwind(rt);

@@ -88,7 +88,7 @@ static int jt_room(JT *w, void *pp, uint32_t *cap, uint32_t need, size_t each)
     if (need <= *cap)
         return 1;
     memcpy(&old, pp, sizeof(old));
-    p = realloc(old, n * each);
+    p = jw_realloc(old, n * each);
     if (p == NULL) {
         w->oom = 1;
         return 0;
@@ -2056,7 +2056,7 @@ static void jt_stop(JT *w)
     if (w->probe != NULL && !w->probe->found && w->probe->at == (uint32_t)(w->p - w->m->bytes)) {
         JWProbe *k = w->probe;
 
-        k->v = malloc((w->nlocals + w->sp + 1) * sizeof(*k->v));
+        k->v = jw_malloc((w->nlocals + w->sp + 1) * sizeof(*k->v));
         if (k->v != NULL) {
             k->found = 1;
             k->nlocals = w->nlocals;
@@ -2300,6 +2300,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
     JT ws, *w = &ws;
     int wide;
 
+    jw_memory_as(m);
     for (wide = 0; wide < 2; wide++) {
         memset(w, 0, sizeof(*w));
         w->m = m;
@@ -2313,7 +2314,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
             n += jt_leb(w);
             jt_type(w);
         }
-        w->lslot = malloc((n + 1) * (2 * sizeof(uint32_t) + 1));
+        w->lslot = jw_malloc((n + 1) * (2 * sizeof(uint32_t) + 1));
         if (w->lslot == NULL || !jt_room(w, &w->c, &w->cap, 64 + b->len, sizeof(*w->c)) || !jt_room(w, &w->st, &w->capst, 32, sizeof(*w->st)) ||
             !jt_room(w, &w->ctl, &w->capctl, 8, sizeof(*w->ctl)))
             goto done;
@@ -2323,7 +2324,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
 #if JS_ENABLE_DEBUGGER
         w->nlocals = n;
         if (probe != NULL && probe->found) {    /* the frame is that of the wide code */
-            free(probe->v);
+            jw_free(probe->v);
             probe->v = NULL;
             probe->found = 0;
         }
@@ -2374,7 +2375,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
         if (!w->oom && !w->again) {
             size_t code = sizeof(*f) + w->n * sizeof(*w->c), tries = w->ntries * sizeof(*w->tries);
 
-            f = malloc(code + tries + w->nclauses * sizeof(*w->clauses));
+            f = jw_malloc(code + tries + w->nclauses * sizeof(*w->clauses));
 #if JW_TEST_ENV
             if (probe == NULL)
                 jw_test_code(m, i, w->c, w->n);
@@ -2402,13 +2403,13 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
             }
         }
 done:
-        free(w->lslot);
-        free(w->c);
-        free(w->st);
-        free(w->ctl);
-        free(w->tries);
-        free(w->clauses);
-        free(w->marks);
+        jw_free(w->lslot);
+        jw_free(w->c);
+        jw_free(w->st);
+        jw_free(w->ctl);
+        jw_free(w->tries);
+        jw_free(w->clauses);
+        jw_free(w->marks);
         if (!w->again)
             break;
     }

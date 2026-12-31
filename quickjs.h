@@ -840,6 +840,19 @@ typedef struct JSWasmCache {
     void (*store)(void *opaque, const char *name, const uint8_t *data, size_t len);    /* called on any thread */
 } JSWasmCache;
 JS_EXTERN int JS_SetWasmCache(JSRuntime *rt, const JSWasmCache *cache);
+
+/* Where the bytes of WebAssembly memories come from, in place of the system: for a host that counts them, or limits them. Call it before the runtime
+   has a memory. -1 when it has one, and in an engine with QJS_WASM_GUARD, whose memories need the pages around them.
+   A memory never moves: `reserve` gives an address, a multiple of 16, with `size` bytes of zeros and room to grow up to `max` bytes, or NULL. After a
+   NULL the engine collects garbage and asks once more. `grow` makes the bytes from `old` to `size` usable, also zeros: 0, or -1. `release` takes
+   back all of it. The memory of a shared WebAssembly.Memory can be grown and given back on any thread, also after the runtime is gone. */
+typedef struct JSWasmMemoryFunctions {
+    void *opaque;
+    void *(*reserve)(void *opaque, size_t size, size_t max);
+    int (*grow)(void *opaque, void *base, size_t old, size_t size);
+    void (*release)(void *opaque, void *base, size_t size);
+} JSWasmMemoryFunctions;
+JS_EXTERN int JS_SetWasmMemoryFunctions(JSRuntime *rt, const JSWasmMemoryFunctions *f);
 #endif
 /* The compile mode of source evaluated without JS_EVAL_FLAG_OPTIMIZE or
    JS_EVAL_FLAG_FAST_COMPILE, including eval() and new Function. The default is

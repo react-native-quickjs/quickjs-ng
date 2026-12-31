@@ -4887,6 +4887,89 @@ static void large_blocks_counted(void)
     JS_FreeRuntime(rt);
 }
 
+#if defined(QJS_WASM) && QJS_WASM
+typedef struct { size_t blocks, pages, held, most; int refused; } WasmHost;
+static void *wasm_host_malloc(void *opaque, size_t size) { WasmHost *h = opaque; void *p = malloc(size); h->blocks += p != NULL; return p; }
+static void *wasm_host_calloc(void *opaque, size_t count, size_t size) { WasmHost *h = opaque; void *p = calloc(count, size); h->blocks += p != NULL; return p; }
+static void wasm_host_free(void *opaque, void *ptr) { WasmHost *h = opaque; h->blocks -= ptr != NULL; free(ptr); }
+static void *wasm_host_realloc(void *opaque, void *ptr, size_t size)
+{
+    WasmHost *h = opaque;
+    void *p = realloc(ptr, size);
+
+    h->blocks += ptr == NULL && p != NULL;
+    return p;
+}
+static void *wasm_host_reserve(void *opaque, size_t size, size_t max)
+{
+    WasmHost *h = opaque;
+
+    if (h->held + size > h->most) {
+        h->refused++;
+        return NULL;
+    }
+    h->pages++;
+    h->held += size;
+    return calloc(1, max != 0 ? max : 1);
+}
+static int wasm_host_grow(void *opaque, void *base, size_t old, size_t size)
+{
+    WasmHost *h = opaque;
+
+    assert(((uint8_t *)base)[old] == 0);
+    if (h->held + size - old > h->most)
+        return -1;
+    h->held += size - old;
+    return 0;
+}
+static void wasm_host_release(void *opaque, void *base, size_t size)
+{
+    WasmHost *h = opaque;
+
+    h->pages--;
+    h->held -= size;
+    free(base);
+}
+
+/* What modules and memories take comes from the program's functions, and all of it goes back. */
+static void wasm_memory_of_the_host(void)
+{
+    static const char module[] =
+        "const bytes = new Uint8Array([0,97,115,109,1,0,0,0, 1,7,1,96,2,127,127,1,127, 3,2,1,0, 5,4,1,1,1,4, 7,11,2,1,109,2,0,3,97,100,100,0,0,"
+        " 10,9,1,7,0,32,0,32,1,106,11]);"
+        "const i = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports; let s = 0; for (let k = 0; k < 1000; k++) s = i.add(s, k);"
+        "if (s !== 499500) throw 1;";
+    static const char pages[] =
+        "new Uint8Array(i.m.buffer)[65535] = 7; if (i.m.grow(2) !== 1 || i.m.buffer.byteLength !== 196608) throw 2;"
+        "{ const u = new Uint8Array(i.m.buffer); if (u[65535] !== 7 || u[65536] !== 0) throw 3; u[196607] = 1; }"
+        "let full = false; try { i.m.grow(1) } catch { full = true } if (!full) throw 4;"
+        /* garbage makes room */
+        "i.m = null; for (let k = 0; k < 40; k++) { const m = new WebAssembly.Memory({ initial: 0, maximum: 4 }); m.self = m; if (m.grow(0) !== 0) throw 5; }"
+        "let none = false; try { new WebAssembly.Memory({ initial: 4 }) } catch (e) { none = e instanceof RangeError } if (!none) throw 6;";
+    static const JSMallocFunctions mf = { wasm_host_calloc, wasm_host_malloc, wasm_host_free, wasm_host_realloc, NULL };
+    WasmHost h = { .most = 3 * 65536 };
+    const JSWasmMemoryFunctions from = { &h, wasm_host_reserve, wasm_host_grow, wasm_host_release };
+    JSRuntime *rt = JS_NewRuntime2(&mf, &h);
+    JSContext *ctx = JS_NewContext(rt);
+    bool ours = JS_SetWasmMemoryFunctions(rt, &from) == 0;
+    JSValue v = JS_Eval(ctx, module, strlen(module), "<input>", JS_EVAL_TYPE_GLOBAL);
+
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    if (ours) {
+        assert(h.pages == 1 && h.held == 65536);
+        assert(JS_SetWasmMemoryFunctions(rt, NULL) == -1);
+        v = JS_Eval(ctx, pages, strlen(pages), "<input>", JS_EVAL_TYPE_GLOBAL);
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
+        assert(h.refused == 2 && h.held == 3 * 65536);
+    }
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(h.blocks == 0 && h.pages == 0 && h.held == 0);
+}
+#endif
+
 int main(void)
 {
     native_fields();
@@ -4979,5 +5062,8 @@ int main(void)
     collection_bound();
     deferred_collection();
     leave_runtime();
+#if defined(QJS_WASM) && QJS_WASM
+    wasm_memory_of_the_host();
+#endif
     return 0;
 }

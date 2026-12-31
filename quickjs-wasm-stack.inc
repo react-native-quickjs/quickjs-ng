@@ -12,14 +12,17 @@ struct JWFound { const void *at; const JWModule *m; uint32_t i, off, len; };
 
 /* The function whose code `at` is behind an instruction of, by its number without the imported ones; where in the code that is, and the length: of
    code in one block the room it has. */
-static const JWModule *jw_code_at(JWStore *st, const void *at, uint32_t *pi, uint32_t *poff, uint32_t *plen)
+static const JWModule *jw_code_at(JSRuntime *rt, const void *at, uint32_t *pi, uint32_t *poff, uint32_t *plen)
 {
+    JWStore *st = rt->wasm;
     const uintptr_t a = (uintptr_t)at - 1;
     struct JWFound *k, here = { 0 };
     struct list_head *el;
 
-    if (st->found == NULL)
-        st->found = calloc(JW_FOUND, sizeof(*st->found));
+    if (st->found == NULL) {
+        jw_memory_of(rt);
+        st->found = jw_calloc(JW_FOUND, sizeof(*st->found));
+    }
     k = st->found != NULL ? &st->found[(a ^ a >> 10) & (JW_FOUND - 1)] : &here;
     if (k->at == at)
         goto found;
@@ -139,7 +142,8 @@ static const uint32_t *jw_names(const JWModule *m)
     JWCodes *c = m->code;
     JWRd r = { .start = m->bytes, .p = m->bytes + 8, .end = m->bytes + m->len };
 
-    if (c->names != NULL || (c->names = calloc(m->nfuncs + 1, 2 * sizeof(*c->names))) == NULL)
+    jw_memory_as(m);
+    if (c->names != NULL || (c->names = jw_calloc(m->nfuncs + 1, 2 * sizeof(*c->names))) == NULL)
         return c->names;
     while (r.p < r.end && r.err == NULL) {
         const uint32_t id = jw_u8(&r), len = jw_u32(&r);
@@ -196,7 +200,8 @@ static const char *jw_url(const JWModule *m)
     if (c == NULL || c->url != NULL || (names = jw_names(m)) == NULL)
         return c != NULL ? c->url : NULL;
     n = names[2 * m->nfuncs + 1];
-    c->url = malloc((size_t)n + 32);
+    jw_memory_as(m);
+    c->url = jw_malloc((size_t)n + 32);
     if (c->url != NULL) {
         char *p = c->url;
 
@@ -220,7 +225,7 @@ static const JWPlaces *jw_places(JSRuntime *rt, const JWModule *m, uint32_t i, u
     JWCodes *c = m->code;
     JWPlaces *p = NULL;
 
-    if (c->places == NULL && (c->places = calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->places))) == NULL)
+    if (c->places == NULL && (c->places = jw_calloc(m->nfuncs - m->nimpf + 1, sizeof(*c->places))) == NULL)
         return NULL;
     if (c->places[i] == NULL) {
         if (js_check_stack_overflow(rt, JW_STACK_MARGIN + 32768))
@@ -240,7 +245,7 @@ static int jw_is_bare(JSRuntime *rt, const void *at)
 {
 #if JW_COMPILER
     uint32_t i, off, len;
-    const JWModule *m = jw_code_at(rt->wasm, at, &i, &off, &len);
+    const JWModule *m = jw_code_at(rt, at, &i, &off, &len);
     const JWPlaces *p = m != NULL ? jw_places(rt, m, i, len) : NULL;
 
     if (p != NULL)
@@ -373,13 +378,13 @@ static SS_NO_ASAN int js_wasm_bt_frames(JSRuntime *rt, const JWOut **po, const J
             } while (nb < max && jw_outer(&in, &fp, &pc));
             continue;
         }
-        if (o->bare != NULL && (m = jw_code_at(rt->wasm, o->bare, &i, &off, &len)) != NULL)
+        if (o->bare != NULL && (m = jw_code_at(rt, o->bare, &i, &off, &len)) != NULL)
             nb = jw_bt_compiled(rt, bt, nb, max, m, i, off, len);
         if (o->fp != NULL) {
             void **fp = o->fp;
             const void *ret = o->ret;
 
-            for (; nb < max && (m = jw_code_at(rt->wasm, ret, &i, &off, &len)) != NULL; ret = fp[1], fp = fp[0])
+            for (; nb < max && (m = jw_code_at(rt, ret, &i, &off, &len)) != NULL; ret = fp[1], fp = fp[0])
                 nb = jw_bt_compiled(rt, bt, nb, max, m, i, off, len);
         }
     }

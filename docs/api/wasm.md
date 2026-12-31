@@ -67,6 +67,47 @@ Loads and stores machine code for [`JS_SetWasmCache()`](#JS_SetWasmCache). The n
 | `load` | Returns the bytes stored under `name` in a block from `malloc()`, which the engine frees, or `NULL`. |
 | `store` | Stores the bytes under `name`. It is called on any thread. |
 
+## Memory
+
+In builds with `QJS_JIT_AHEAD`, what the engine keeps of a module comes from the runtime's own allocator. In other builds it comes from the C library, because the compiler works on threads of its own.
+
+### JS_SetWasmMemoryFunctions <Badge type="warning" text="QJS_WASM" /> {#JS_SetWasmMemoryFunctions}
+
+```c
+int JS_SetWasmMemoryFunctions(JSRuntime *rt, const JSWasmMemoryFunctions *f);
+```
+
+Sets where the bytes of WebAssembly memories come from, in place of the system. Use it to count or limit them.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `f` | The functions, which are copied, or `NULL` for the system. |
+
+**Returns** `0`, or `-1` when the runtime has a memory already, or in builds with `QJS_WASM_GUARD`.
+
+### JSWasmMemoryFunctions {#JSWasmMemoryFunctions}
+
+```c
+typedef struct JSWasmMemoryFunctions {
+    void *opaque;
+    void *(*reserve)(void *opaque, size_t size, size_t max);
+    int (*grow)(void *opaque, void *base, size_t old, size_t size);
+    void (*release)(void *opaque, void *base, size_t size);
+} JSWasmMemoryFunctions;
+```
+
+The functions for [`JS_SetWasmMemoryFunctions()`](#JS_SetWasmMemoryFunctions). A memory never moves.
+
+| Field | Description |
+|---|---|
+| `opaque` | Passed to all functions. |
+| `reserve` | Returns an address, a multiple of 16, with `size` bytes of zeros and room to grow up to `max` bytes, or `NULL`. After a `NULL` the engine collects garbage and asks once more. |
+| `grow` | Makes the bytes from `old` to `size` usable. They have to be zeros. Returns `0`, or `-1` to refuse. |
+| `release` | Takes back the memory, of which `size` bytes are in use. |
+
+The memory of a shared `WebAssembly.Memory` can be grown and given back on any thread, also after the runtime is gone.
+
 ## Code compiled ahead of time
 
 ### JS_GetWasmUnitState <Badge type="warning" text="QJS_WASM" /> {#JS_GetWasmUnitState}

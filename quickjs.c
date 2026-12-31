@@ -1105,6 +1105,7 @@ struct JSRuntime {
     uint8_t aot_gc_hold;
 #if QJS_WASM
     struct JWStore *wasm;           /* NULL until a context has WebAssembly */
+    JSWasmMemoryFunctions wasm_memory;  /* the program's, see JS_SetWasmMemoryFunctions */
 #endif
 #if QJS_REGVM
     /* Captured variables that nothing counts, but function objects in the nursery or compiled code may name: a reference is held for each. The first
