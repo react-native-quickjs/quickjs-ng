@@ -1,7 +1,7 @@
 // Large strings are replaced while garbage in cycles makes searches begin: the memory of the process stays below a few times what lives, however long the program runs.
 // gc-run tests/gc/large-replaced.js ROUNDS TIMES: TIMES: how many times as much is allowed with a sanitizer
 const rounds = +scriptArgs[1], blocks = 60, slots = 90000, big = [], live = [], MB = 1048576;
-const most = () => +/VmHWM:\s*(\d+)/.exec(std.loadFile("/proc/self/status"))[1] / 1024;
+const most = () => { const s = std.loadFile("/proc/self/status"); return s === null ? 0 : +/VmHWM:\s*(\d+)/.exec(s)[1] / 1024; };     // 0: this system does not say
 for (let i = 0; i < blocks; i++) big.push("x".repeat(2000000 + i));
 for (let i = 0; i < slots; i++) { const x = { i }; x.me = { x }; live.push(x); }
 let at = 0, n = 0;
