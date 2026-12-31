@@ -8,7 +8,7 @@
 #include "cutils.h"
 #include "quickjs-jit.h"
 
-#if QJS_JIT
+#if QJS_JIT || QJS_WASM
 #include <stdlib.h>
 #if defined(_WIN32)
 #include "quickjs-jit-win.h"
@@ -29,6 +29,7 @@
 #endif
 #include "quickjs-jit-ir.h"
 
+#if QJS_JIT
 #define MEM_RESERVE   ((size_t)64 << 20)
 #define MEM_REGION    ((size_t)64 << 10)
 #define MEM_ALIGN     32
@@ -416,7 +417,9 @@ int js_jit_link_call(JSJitMem *m, uint8_t *at, const void *target) { return mem_
 int js_jit_link_jump(JSJitMem *m, uint8_t *at, const void *target) { return mem_link(m, at, target, 0, VENEER_C); }
 int js_jit_link_helper(JSJitMem *m, uint8_t *at, const void *target, int tail) { return mem_link(m, at, target, !tail, VENEER_OPT); }
 
-/* ---- the optimizer's memory ---- */
+#endif /* QJS_JIT */
+
+/* ---- the optimizer's memory, which the reader of WebAssembly uses too ---- */
 
 int jj_arena_init(JJArena *a) { return jj_arena_init_cap(a, JJ_ARENA_CAP); }
 
@@ -508,4 +511,4 @@ int jj_grow(JJArena *a, void *vec, size_t elem, uint32_t need)
     w->cap = cap;
     return 1;
 }
-#endif /* QJS_JIT */
+#endif /* QJS_JIT || QJS_WASM */

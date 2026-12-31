@@ -36,8 +36,13 @@
 #undef QJS_WASM_SIMD                /* a build may define it with the rest of it switched off */
 #define QJS_WASM_SIMD 0
 #endif
-#if QJS_WASM && !QJS_JIT
-#error "QJS_WASM needs QJS_JIT, with or without QJS_JIT_AHEAD"
+/* Modules are compiled by the JIT, or all interpreted, as with QJS_JIT_AHEAD and no unit. For the second the engine needs no JIT, which would
+   cost each JavaScript function some memory. */
+#if QJS_WASM && !QJS_JIT && !QJS_JIT_AHEAD
+#error "QJS_WASM needs QJS_JIT or QJS_JIT_AHEAD"
+#endif
+#if QJS_WASM && (!defined(QJS_REGVM) || !QJS_REGVM || !defined(QJS_NAN_BOXING64) || !QJS_NAN_BOXING64)
+#error "QJS_WASM needs the register VM (QJS_REGVM) with one-word values (QJS_NAN_BOXING64)"
 #endif
 
 /* The processor code is made for. It is the one this runs on, except in a tool that compiles for another one. */

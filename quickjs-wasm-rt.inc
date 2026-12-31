@@ -251,7 +251,12 @@ enum { JF_NONE, JF_BUSY, JF_READY, JF_TAKEN, JF_FAILED };
 
 typedef struct JWRegs { uint64_t g[8], f[8][2]; } JWRegs;
 
+#if QJS_JIT
 extern const JWUnit qjs_wasm_unit __attribute__((weak));
+#else
+/* compiled modules call helpers that only an engine with the JIT has */
+#define qjs_wasm_unit (*(const JWUnit *)NULL)
+#endif
 
 static inline JWInstance *jw_home(const JWFunc *f)
 {

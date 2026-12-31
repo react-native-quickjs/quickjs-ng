@@ -431,7 +431,7 @@ static uint32_t js_script_id(const JSFunctionBytecode *b) { return b->script_id;
 
 static void prof_native(JSRuntime *rt, JSObject *p, ProfFrame *f)
 {
-#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+#if QJS_WASM && !QJS_JIT_TPL
     if (js_wasm_is_func(rt, p))
         strcpy(f->name, "js-to-wasm");
     else
@@ -468,7 +468,7 @@ static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
     int n = 0;
 
     js_debug_walk_init(rt, &w);
-#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+#if QJS_WASM && !QJS_JIT_TPL
     w.prof = natives;
     w.out = js_wasm_prof_outs(rt);
 #endif
@@ -479,7 +479,7 @@ static int prof_walk(JSContext *ctx, ProfFrame *out, int max, bool natives)
         if (b == NULL) {
             if (!natives)
                 continue;
-#if QJS_JIT && QJS_WASM && !QJS_JIT_TPL
+#if QJS_WASM && !QJS_JIT_TPL
             if (fr.wasm != NULL) {
                 f->file = JS_ATOM_NULL;
                 f->script = 0;
