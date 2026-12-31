@@ -93,6 +93,8 @@ for (let i = 0; i < 2; i++) {
     assert(n, 3001);
 }
 keep.length = 0;
-await step();
-std.gc();
+for (let i = 0; i < 2; i++) {       // a word that a call left on the native stack may name the last one once
+    await step();
+    std.gc();
+}
 assert(alive(held), 0, "keys that nothing names any more");
