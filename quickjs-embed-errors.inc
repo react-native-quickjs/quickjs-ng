@@ -2989,7 +2989,7 @@ static void js_throw_v8_regexp(JSContext *ctx, JSValueConst pattern, JSValueCons
     dbuf_printf(&d, ": %s", msg);
     v = js_dbuf_string(ctx, &d);
     JS_ThrowSyntaxError(ctx, "%s", msg);
-    if (JS_IsObject(ctx->rt->current_exception) && !JS_IsException(v)) {
+    if (JS_IsObject(ctx->rt->current_exception) && !js_memory_failed(ctx) && !JS_IsException(v)) {
         JSValue err = JS_GetException(ctx);
 
         JS_DefinePropertyValue(ctx, err, JS_ATOM_message, v, JS_PROP_WRITABLE | JS_PROP_CONFIGURABLE);
