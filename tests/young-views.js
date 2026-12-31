@@ -90,4 +90,4 @@ if (typeof structuredClone === 'function') {
         check(structuredClone(t.v)[3], 5, 'a clone of a view');
     }
 }
-console.log('ok');
+(typeof print === "function" ? print : console.log)('ok');

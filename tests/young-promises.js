@@ -65,4 +65,5 @@ async function main() {
     let s = 0; for await (const v of g(3000)) s += v.i; same(s, 4498500, "an async generator");
     return "done";
 }
-let end; main().then((x) => { end = x; console.log(x); }, (e) => { console.log(String(e), e.stack); throw e; });
+const say = typeof print === "function" ? print : console.log;
+let end; main().then((x) => { end = x; say(x); }, (e) => { say(String(e) + e.stack); throw e; });

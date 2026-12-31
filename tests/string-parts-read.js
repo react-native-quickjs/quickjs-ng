@@ -38,4 +38,4 @@ for (const wide of [false, true]) {
         check(s[s.length - 1] === String(i % 10) && s[0] === "p", `after ${i}`);
     }
 }
-console.log("ok");
+(typeof print === "function" ? print : console.log)("ok");

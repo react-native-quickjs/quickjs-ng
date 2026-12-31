@@ -21,4 +21,4 @@ const q = new Q(), fn = () => 1;
 for (let i = 0; i < 5000; i++) { q.add('x', fn); const e = q.reset(); if (e.x !== fn || q.events.x !== undefined) throw Error('events at ' + i); }
 check({ __proto__: null } instanceof Object, false, 'instanceof');
 check(typeof `${Object.prototype.toString.call(empty())}`, 'string', 'toString');
-console.log('ok');
+(typeof print === "function" ? print : console.log)('ok');
