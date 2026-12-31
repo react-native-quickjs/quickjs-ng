@@ -151,6 +151,8 @@ static JSModuleDef *load_module(JSContext *ctx, const char *file, void *opaque)
     return m;
 }
 
+static JSMemoryAction no_more(JSRuntime *rt, size_t used, size_t *limit, void *opaque) { return JS_MEMORY_STOP; }
+
 /* One run with request `at` failing. The count of requests, or 0 and the text of what is wrong. */
 static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, int all, char *want, size_t size, char *bad)
 {
@@ -165,6 +167,7 @@ static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, in
     rt = JS_NewRuntime2(&funcs, NULL);
     JS_SetModuleLoaderFunc(rt, NULL, load_module, NULL);
     ctx = JS_NewContext(rt);
+    JS_SetMemoryHandler(rt, no_more, NULL);         /* so there is a reserve, which goes when the first request fails */
     JS_FailAlloc(rt, at, all);
     r = run(ctx, src, len, module, err, sizeof(err));
     n = JS_CountAllocs(rt);

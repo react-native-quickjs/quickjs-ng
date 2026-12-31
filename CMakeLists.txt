@@ -654,6 +654,12 @@ if(NOT WIN32 AND NOT EMSCRIPTEN AND NOT QJS_BUILD_LIBC)
     target_link_libraries(gc-run PRIVATE qjs-libc qjs)
 endif()
 
+if(NOT QJS_BUILD_LIBC)
+    add_executable(memory-target-test tests/memory-target.c)
+    target_compile_definitions(memory-target-test PRIVATE ${qjs_defines})
+    target_link_libraries(memory-target-test PRIVATE qjs)
+endif()
+
 if(QJS_FAIL_ALLOC)
     add_executable(alloc-fail tests/alloc-fail/run.c)
     target_compile_definitions(alloc-fail PRIVATE ${qjs_defines})

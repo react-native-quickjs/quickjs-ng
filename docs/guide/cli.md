@@ -35,6 +35,7 @@ Files named `.mjs` run as ES modules. For other files `qjs` looks at the code: a
 | `--exe PATH` | The `qjs` program to copy for `-c`. Default: the running one |
 | `--seed N` | Start value for `Math.random()`, to get the same numbers in every run |
 | `--memory-limit N` | Memory limit in KB |
+| `--memory-target N` | [Memory target](../performance/memory#a-memory-target-js_setmemorytarget) in KB |
 | `--stack-size N` | Stack limit in KB |
 | `--cpu-prof FILE` | Record a CPU profile (`.cpuprofile`) |
 | `--cpu-prof-interval N` | Time between two samples in microseconds. Default: `1000` |

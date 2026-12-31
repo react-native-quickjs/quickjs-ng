@@ -749,6 +749,35 @@ JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
 JS_EXTERN void JS_SetJSONLazyEnabled(JSRuntime *rt, bool enabled);
 /* use 0 to disable memory limit */
 JS_EXTERN void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
+/* Memory use to stay under, in bytes; 0, the default: none. The nearer the
+   memory in use comes to it, the less the engine keeps that it can do without,
+   in stages: from 70% on garbage is bounded as with JS_SetGCBound and little
+   free memory is kept, from 85% on no machine code is compiled and all is
+   collected whenever half of what is left was used, from 95% on the same, and
+   when what lives does not fit, the handler of JS_SetMemoryHandler is asked.
+   Without one the script ends with an error that it cannot catch, as at the
+   limit. A stage ends 5% below where it began. A single large request
+   that does not fit (an ArrayBuffer) throws an error that can be caught.
+   The target can be passed for a moment, for nothing is collected inside of an
+   allocation; the limit holds above it. Collections that are put off
+   (JS_SetGCDeferred) run all the same from 95% on. A small target also means smaller steps
+   between collections, and below 4 MB no nursery.
+   It counts what JS_GetMallocSize says, machine code, the memories of
+   WebAssembly that no other thread shares, and what JS_AdjustExternalMemory was
+   told. It does not count memory of the host's own. */
+JS_EXTERN void JS_SetMemoryTarget(JSRuntime *rt, size_t bytes);
+/* 0 to 3 */
+JS_EXTERN int JS_GetMemoryStage(JSRuntime *rt);
+typedef enum JSMemoryAction {
+    JS_MEMORY_STOP,     /* the request fails: the script ends with an out of memory error */
+    JS_MEMORY_RETRY,    /* the host has freed something; if it has not, this is JS_MEMORY_STOP */
+    JS_MEMORY_RAISE,    /* *limit is higher now, or 0 for none */
+} JSMemoryAction;
+/* Asked when `used` bytes and what is requested do not fit under *limit, which is the limit or the target of the runtime. It may free memory with js_free_rt
+   and memory of the host's own, but not run JavaScript or free values: the engine can be in the middle of anything. It is not asked from within itself.
+   While there is a handler or a target the engine keeps 64 KB, which it gives back when the system has no more memory. */
+typedef JSMemoryAction JSMemoryHandler(JSRuntime *rt, size_t used, size_t *limit, void *opaque);
+JS_EXTERN void JS_SetMemoryHandler(JSRuntime *rt, JSMemoryHandler *handler, void *opaque);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);

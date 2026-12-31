@@ -3057,7 +3057,7 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
     JSJitCode *co;
     JSJitJob *job;
 
-    if (QJS_JIT_AHEAD || jf == NULL || jf->state != JIT_READY || J->mode < JS_JIT_FULL || (pc == 0 && jf->no_entry) || im_only(J))
+    if (QJS_JIT_AHEAD || jf == NULL || jf->state != JIT_READY || J->mode < JS_JIT_FULL || (pc == 0 && jf->no_entry) || J->tight || im_only(J))
         return;
     for (co = jf->code; co != NULL; co = co->next)
         if (co->pc == pc && co->framed == framed && !co->dead && co->early != JIT_AGAIN)

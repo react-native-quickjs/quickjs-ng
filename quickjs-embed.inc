@@ -803,7 +803,7 @@ static void js_embed_tell_collected(JSRuntime *rt)
         __atomic_or_fetch(&e->attention, JS_ATT_COLLECTED, __ATOMIC_RELEASE);
 }
 
-static __attribute__((noinline)) bool js_limit_moves(JSRuntime *rt, size_t size)
+static bool js_embed_limit_moves(JSRuntime *rt, size_t size)
 {
     JSEmbedRT *e = &rt->embed;
     size_t limit = rt->malloc_state.malloc_limit, next;

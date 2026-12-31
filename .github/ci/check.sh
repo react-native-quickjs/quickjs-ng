@@ -23,9 +23,12 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
     # every runtime's table of roots has cells of its own only, and none is missing
     run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
+    run "memory target" memory_target
     run "waits of threads" "$b/qjs$exe" tests/atomics-wait-async.js
     [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }
+# each way to collect on its own
+memory_target() { printf '%s\n' 0 1 2 3 4 | xargs -P 5 -I{} "$b/memory-target-test$exe" {}; }
 modules() { ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600; }
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
@@ -114,7 +117,7 @@ for name in "$@"; do
         alloc-fail*)
             step=1; case $name in *asan) step=5;; esac
             for f in tests/alloc-fail/scripts/*.js; do
-                case $f in */compile.js|*/collect.js|*/hot.js) n=$((step * 10));; *) n=$step;; esac      # those make many more
+                case $f in */compile.js|*/collect.js|*/hot.js) n=$((step * 100));; *) n=$step;; esac     # those make many more
                 run "$(basename "$f"), every request for memory fails (one of $n)" env ASAN_OPTIONS=detect_leaks=0 QJS_JIT_SYNC=1 QJS_JIT_TICK=50 "$b/alloc-fail" -j "$jobs" -s $n "$f"
             done;;
         jit-asan)

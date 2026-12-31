@@ -651,6 +651,18 @@ void JS_SetJITMemoryLimit(JSRuntime *rt, size_t bytes)
         js_jit_invalidate_kind(rt, JIT_USES_ALL);
 }
 
+/* The runtime is near its memory target (JS_SetMemoryTarget): nothing is compiled, and optimized code goes at the
+   next poll. Not now: this may be inside of an allocation, whose caller has chosen the code that it is about to enter. */
+static void js_jit_memory_tight(JSRuntime *rt, bool tight)
+{
+    JSJit *J = rt->jit;
+
+    if (J == NULL || J->tight == tight)
+        return;
+    J->tight = J->drop = tight;
+}
+static size_t js_jit_memory_used(JSRuntime *rt) { return rt->jit != NULL && rt->jit->mem != NULL ? js_jit_mem_used(rt->jit->mem) : 0; }
+
 /* ---- regexps ---- */
 
 /* The poll in a long match runs the embedder's handler, and that may run JS. No matcher is freed meanwhile. */
@@ -797,7 +809,7 @@ static void js_jit_regexp(JSContext *ctx, JSReReq *e, const JSString *str, int s
     int k = str->is_wide_char;
 
     if (r == NULL) {
-        if (J == NULL || J->mode < JS_JIT_FULL || e->jit_no || e->aot != NULL)
+        if (J == NULL || J->mode < JS_JIT_FULL || e->jit_no || e->aot != NULL || J->tight)
             return;
         r = e->bc->is_wide_char ? NULL : jit_rx_find(J, str8(e->bc), e->bc->len);
         if (r == NULL) {

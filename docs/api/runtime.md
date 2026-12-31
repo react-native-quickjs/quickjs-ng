@@ -174,6 +174,38 @@ Sets how much memory the runtime may allocate. An allocation past the limit fail
 | `rt` | The runtime. |
 | `limit` | The limit in bytes. `0` removes it. |
 
+### JS_SetMemoryTarget {#JS_SetMemoryTarget}
+
+```c
+void JS_SetMemoryTarget(JSRuntime *rt, size_t bytes);
+int JS_GetMemoryStage(JSRuntime *rt);
+```
+
+Sets the memory use that the engine tries to stay under. The nearer it comes, the less the engine keeps that it can do without; see [A memory target](../performance/memory#a-memory-target-js_setmemorytarget). `JS_GetMemoryStage()` says how near it is, from `0` to `3`.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `bytes` | The target in bytes, at least 64 KB. `0`, the default, removes it. |
+
+### JS_SetMemoryHandler {#JS_SetMemoryHandler}
+
+```c
+typedef enum JSMemoryAction { JS_MEMORY_STOP, JS_MEMORY_RETRY, JS_MEMORY_RAISE } JSMemoryAction;
+typedef JSMemoryAction JSMemoryHandler(JSRuntime *rt, size_t used, size_t *limit, void *opaque);
+void JS_SetMemoryHandler(JSRuntime *rt, JSMemoryHandler *handler, void *opaque);
+```
+
+Sets a function that is asked when what the script needs does not fit under the limit or the target. `*limit` is the one that is in the way, and `used` is what is in use. Its answer:
+
+| Answer | What happens |
+|---|---|
+| `JS_MEMORY_STOP` | The script ends with an out of memory error. This is also what happens without a handler. |
+| `JS_MEMORY_RETRY` | The host has freed something, and the engine looks again. If nothing was freed, this is `JS_MEMORY_STOP`. |
+| `JS_MEMORY_RAISE` | The host has written a higher value to `*limit`, or `0` for none. |
+
+The function may free memory with `js_free_rt()` and memory of the host. It may not run JavaScript or free values, because the engine can be in the middle of an operation. The runtime can be used again after the script has ended.
+
 ### JS_SetMaxStackSize {#JS_SetMaxStackSize}
 
 ```c

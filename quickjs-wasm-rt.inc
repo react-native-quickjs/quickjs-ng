@@ -2415,6 +2415,7 @@ static void jw_memory_put(JSRuntime *rt, JWMemory *m)
     if (--m->refs != 0)
         return;
     rt->wasm->nmems--;
+    rt->mem.wasm -= m->size;
     if (m->sh != NULL) {
         jw_shared_put(m->sh);
         js_free_rt(rt, m);
@@ -2535,6 +2536,7 @@ static JWMemory *jw_memory_new(JSContext *ctx, uint32_t min, uint32_t max, int h
     m->buffer = JS_UNDEFINED;
     init_list_head(&m->users);
     st->nmems++;
+    rt->mem.wasm += size;
     return m;
 }
 
@@ -2569,6 +2571,7 @@ static JWMemory *jw_memory_make(JSContext *ctx, const JWLimits *l)
     __atomic_store_n(&jw_shared_all, s, __ATOMIC_RELEASE);
     js_mutex_unlock(&jw_shared_lock);
     m->sh = s;
+    ctx->rt->mem.wasm -= m->size;
     m->size = 0;                    /* that of `s` counts */
     return m;
 }
@@ -2625,6 +2628,9 @@ static int64_t jw_memory_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
         return -1;
     jw_memory_detach(ctx, m);
     m->size += more;
+    ctx->rt->mem.wasm += more;
+    if (unlikely(ctx->rt->mem.target != 0))
+        js_memory_marks(ctx->rt);
     list_for_each(el, &m->users)
         jw_user_size(list_entry(el, JWMemUser, link), m->size);
     return old;

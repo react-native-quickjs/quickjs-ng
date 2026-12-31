@@ -443,6 +443,7 @@ void help(int exit_status)
                "    --exe          select the executable to use as the base, defaults to the current one\n");
     printf("    --seed n               the engine's random bytes are the same in every run with 'n'\n"
            "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
+           "    --memory-target n      keep less when the memory usage comes near 'n' Kbytes\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
            "    --cpu-prof FILE        write where the time went, for DevTools (.cpuprofile)\n"
            "    --cpu-prof-interval N  microseconds between its samples (1000)\n"
@@ -535,7 +536,7 @@ int main(int argc, char **argv)
     char *include_list[32];
     int i, include_count = 0;
     uint64_t seed;
-    int64_t memory_limit = -1;
+    int64_t memory_limit = -1, memory_target = 0;
     int64_t stack_size = -1;
 
     /* save for later */
@@ -652,6 +653,17 @@ int main(int argc, char **argv)
                 memory_limit = parse_limit(optarg);
                 break;
             }
+            if (!strcmp(longopt, "memory-target")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting memory target");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                memory_target = parse_limit(optarg);
+                break;
+            }
             if (!strcmp(longopt, "cpu-prof") || !strcmp(longopt, "heap-prof") || !strcmp(longopt, "heap-snapshot")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -761,6 +773,8 @@ start:
     }
     if (memory_limit >= 0)
         JS_SetMemoryLimit(rt, (size_t)memory_limit);
+    if (memory_target > 0)
+        JS_SetMemoryTarget(rt, (size_t)memory_target);
     if (stack_size >= 0)
         JS_SetMaxStackSize(rt, (size_t)stack_size);
     if (dump_flags != 0)

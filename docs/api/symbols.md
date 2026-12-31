@@ -475,7 +475,9 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_SetJSONLazyEnabled`](./runtime#JS_SetJSONLazyEnabled) | Does nothing. |
 | [`JS_SetLength`](./objects#JS_SetLength) | Assigns to the `length` property. |
 | [`JS_SetMaxStackSize`](./runtime#JS_SetMaxStackSize) | Sets how much of the C stack JavaScript may use. |
+| [`JS_SetMemoryHandler`](./runtime#JS_SetMemoryHandler) | Sets a function that is asked when memory runs out. |
 | [`JS_SetMemoryLimit`](./runtime#JS_SetMemoryLimit) | Sets how much memory the runtime may allocate. |
+| [`JS_SetMemoryTarget`](./runtime#JS_SetMemoryTarget) | Sets the memory use that the engine tries to stay under. |
 | [`JS_SetModuleExport`](./modules#JS_SetModuleExport) | Sets the value of an export. |
 | [`JS_SetModuleExportList`](./modules#JS_SetModuleExportList) | Sets the values of the exports of a property list. |
 | [`JS_SetModuleLoaderFunc`](./modules#JS_SetModuleLoaderFunc) | Sets how `import` finds and loads modules. |

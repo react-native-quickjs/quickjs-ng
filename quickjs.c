@@ -1426,6 +1426,7 @@ struct JSRuntime {
     /* What the collector has cost and found, for js_gc_admit: cycles spent in collections, the runtime's start, the heap size the last collection left,
        and whether the last collection found at least a sixteenth of the allocation it swept to be garbage (gc_yield_ok; true until one has run). */
     uint64_t gc_t0, gc_spent;
+    uint32_t gc_runs;           /* collections of everything in one stop */
     size_t gc_after_last;
     bool gc_yield_ok;
     /* Set by JS_FreeRuntime for its final collection: this runtime scans no native stack (every word on it is stale). A field of the runtime, not a
@@ -1437,7 +1438,27 @@ struct JSRuntime {
 #endif
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
-    bool gc_bounded; /* see JS_SetGCBound */
+    bool gc_bounded; /* see JS_SetGCBound; or near the memory target */
+    struct {                    /* quickjs-mem-target.inc */
+        size_t target;          /* JS_SetMemoryTarget; 0: none */
+        size_t step;            /* the least growth between two collections, */
+        size_t slack;           /* what js_gc_bound allows at least, */
+        uint32_t keep;          /* the empty arenas that are kept, */
+        uint32_t room;          /* and the most chunks for the nursery (0: as many as it takes): by the target and the stage */
+        uint8_t stage;          /* how near it is, 0 to 3 */
+        bool host_bounded;      /* JS_SetGCBound */
+        bool looking, crawls;
+        bool stopping;          /* the script is to end: malloc_limit is 1, and was limit_was */
+        bool asking;            /* the handler runs */
+        bool reserve_due;       /* the reserve was given back */
+        void *reserve;
+        size_t limit_was;
+        size_t last_at;         /* all is collected again when so much is in use */
+        size_t wasm;            /* bytes in memories of WebAssembly */
+        uint64_t look_t, look_spent;
+        JSMemoryHandler *handler;
+        void *opaque;
+    } mem;
     /* the tables of the stack scan, see ss_take_tables */
     JSValue *ss_vec;
     uintptr_t *ss_sw;
@@ -4875,12 +4896,23 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
     return js_dup(v);
 }
 
+static no_inline bool js_limit_moves(JSRuntime *rt, size_t size);
 #if QJS_EMBED
-/* Asks the host for a higher memory limit when `size` more bytes pass it. */
-static __attribute__((noinline)) bool js_limit_moves(JSRuntime *rt, size_t size);
-#define JS_LIMIT_MOVES1(rt, size) js_limit_moves(rt, size)
+static bool js_embed_limit_moves(JSRuntime *rt, size_t size);
+#endif
+static void js_memory_look(JSRuntime *rt, bool ended);
+static void js_memory_marks(JSRuntime *rt);
+static void js_memory_stopped(JSRuntime *rt);
+static void js_memory_reserve(JSRuntime *rt);
+static void js_memory_reserve_drop(JSRuntime *rt);
+static void *js_memory_none(JSRuntime *rt);
+static bool js_memory_room(JSRuntime *rt, size_t size);
+#if QJS_JIT
+static void js_jit_memory_tight(JSRuntime *rt, bool tight);
+static size_t js_jit_memory_used(JSRuntime *rt);
 #else
-#define JS_LIMIT_MOVES1(rt, size) false
+#define js_jit_memory_tight(rt, tight) ((void)0)
+#define js_jit_memory_used(rt) ((size_t)0)
 #endif
 #if JS_ENABLE_DEBUGGER
 static no_inline bool js_prof_alloc(JSRuntime *rt, size_t size);
@@ -4895,10 +4927,10 @@ static void js_prof_free(JSRuntime *rt);
 static void js_debug_forget_counts(JSRuntime *rt);
 static void js_quiet_free(JSRuntime *rt);
 static no_inline bool js_debug_memory(JSRuntime *rt, size_t size);
-#define JS_LIMIT_MOVES(rt, size) (((rt)->debug_memory != NULL && js_debug_memory(rt, size)) || ((rt)->prof_alloc && js_prof_alloc(rt, size)) || \
-                                  JS_LIMIT_MOVES1(rt, size))
+#define JS_LIMIT_MOVES(rt, size) (!(rt)->mem.stopping && (((rt)->debug_memory != NULL && js_debug_memory(rt, size)) || ((rt)->prof_alloc && js_prof_alloc(rt, size)) || \
+                                  js_limit_moves(rt, size)))
 #else
-#define JS_LIMIT_MOVES(rt, size) JS_LIMIT_MOVES1(rt, size)
+#define JS_LIMIT_MOVES(rt, size) (!(rt)->mem.stopping && js_limit_moves(rt, size))
 #define js_memory_limit(rt) ((rt)->malloc_state.malloc_limit)
 #endif
 
@@ -4921,6 +4953,8 @@ static int gc_stat_on = -1;
 /* The same after a collection that freed at least a quarter of the heap: the garbage of the next megabyte is still in the cache when it is
    collected, which makes visiting and freeing it much cheaper. */
 #define GC_MIN_STEP_DENSE ((size_t)1 << 20)
+/* What a runtime with a bound (JS_SetGCBound) may have in use besides twice what lived */
+#define JS_GC_BOUND_SLACK ((size_t)16 << 20)
 
 /* The next collection is due after at most this much growth (doubled for each consecutive collection that freed little): the set a young collection sweeps
    then stays small enough to be cache resident, which costs a fraction per object of a set that is a large share of the heap; a full collection is scheduled
@@ -4971,16 +5005,18 @@ static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
             rt->malloc_gc_threshold = after + cap;
     }
     js_gc_near_limit(rt, after);
+    if (unlikely(rt->mem.target != 0))
+        js_memory_marks(rt);
 }
 static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 {
     size_t step = after >> 1, maxstep;
     size_t freed = before > after ? before - after : 0;
-    size_t min_step = freed >= (before >> 2) ? GC_MIN_STEP_DENSE : GC_MIN_STEP;
+    size_t min_step = freed >= (before >> 2) ? min_int64(GC_MIN_STEP_DENSE, rt->mem.step) : rt->mem.step;
     int unproductive;
 
     if (rt->gc_pace_streak_cap == 0) {
-        rt->malloc_gc_threshold = after + (step < GC_MIN_STEP ? GC_MIN_STEP : step);   /* the unmodified rule */
+        rt->malloc_gc_threshold = after + (step < rt->mem.step ? rt->mem.step : step);   /* the unmodified rule */
         return;
     }
     unproductive = (freed * JS_GC_BARREN_FRACTION < before) ||
@@ -5007,7 +5043,7 @@ static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 static bool js_gc_admit(JSRuntime *rt);
 static bool gcp_able(JSRuntime *rt);
 
-static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t size)
+static inline __attribute__((always_inline)) void js_trigger_gc_now(JSRuntime *rt, size_t size)
 {
     bool force_gc;
     if (unlikely(rt->aot_gc_hold))
@@ -5028,7 +5064,7 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
     if (force_gc && rt->gcp.on && gcp_able(rt) && js_memory_limit(rt) == 0 && rt->malloc_state.malloc_size < rt->drc_malloc_mark) {
         /* gcp_due says when all is looked at, and the next safepoint reconciles once the heap reaches its mark. A reconcile here would come with the nursery half
            full, and again as soon as the heap has grown by the little that it gave back. This is only for what never comes to a safepoint. */
-        rt->malloc_gc_threshold = rt->drc_malloc_mark + max_int64(rt->malloc_state.malloc_size >> 3, GC_MIN_STEP);
+        rt->malloc_gc_threshold = rt->drc_malloc_mark + max_int64(rt->malloc_state.malloc_size >> 3, rt->mem.step);
         return;
     }
     if (force_gc) {
@@ -5087,6 +5123,15 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
             js_gc_rearm_pace(rt, before, rt->malloc_state.malloc_size);
         }
     }
+}
+
+static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t size)
+{
+    uint32_t runs = rt->gc_runs;
+
+    js_trigger_gc_now(rt, size);
+    if (unlikely(rt->mem.target != 0))
+        js_memory_look(rt, rt->gc_runs != runs);
 }
 
 /* The threshold test stays inline at every allocation site; the collection itself is out of line. */
@@ -5638,6 +5683,7 @@ static no_inline bool js_alloc_fails(JSRuntime *rt)
         return false;
     if (js_alloc_failed != NULL)
         js_alloc_failed();
+    js_memory_none(rt);
     return true;
 }
 #define JS_ALLOC_FAILS(rt) js_alloc_fails(rt)
@@ -5757,7 +5803,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
    JS_ARENA_KEEP_MAX of them. */
 static no_inline void js_arena_empty(JSRuntime *rt, JSArena *ar)
 {
-    if (rt->arena_state.n_empty < JS_ARENA_KEEP_MAX) {
+    if (rt->arena_state.n_empty < rt->mem.keep) {
         rt->arena_state.n_empty++;
     } else {
         list_del(&ar->link);
@@ -5845,7 +5891,7 @@ static void js_arena_trim(JSRuntime *rt)
 
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
         cached += (size_t)s->cache_n[i] * arena_block_sizes[i];
-    if (cached > GC_MIN_STEP / 2)
+    if (cached > rt->mem.step / 2)
         js_blk_cache_flush(rt);
 }
 
@@ -6081,7 +6127,7 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
 
     ptr = js_arena_calloc(rt, count, size);
     if (!ptr)
-        return NULL;
+        return js_memory_none(rt);
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -6143,7 +6189,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
         } else {
             ptr = js_arena_pop(rt, block_size_idx, block_size);
             if (!ptr)
-                return NULL;
+                return js_memory_none(rt);
         }
         s->malloc_count++;
         s->malloc_size += block_size - sizeof(JSMallocBlockHeader) +
@@ -6154,7 +6200,7 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     ptr = js_arena_malloc(rt, size);
     if (!ptr)
-        return NULL;
+        return js_memory_none(rt);
 
     s->malloc_count++;
     s->malloc_size += js_arena_usable_size(rt, ptr) + MALLOC_OVERHEAD;
@@ -6262,7 +6308,7 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
 #endif
     ptr = js_arena_realloc(rt, ptr, size);
     if (!ptr)
-        return NULL;
+        return js_memory_none(rt);
 
     s->malloc_size += js_arena_usable_size(rt, ptr) - old_size;
     js_drc_malloc_pressure(rt);
@@ -6600,7 +6646,9 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     js_embed_init(rt);
 #endif
     js_arena_init(rt);
-    rt->malloc_gc_threshold = GC_MIN_STEP;
+    rt->malloc_gc_threshold = rt->mem.step = GC_MIN_STEP;
+    rt->mem.slack = JS_GC_BOUND_SLACK;
+    rt->mem.keep = JS_ARENA_KEEP_MAX;
     rt->gc_pace_streak_cap = JS_GC_PACE_STREAK_DEFAULT;
     rt->gc_cyc_empty_streak = 0;
 
@@ -6789,6 +6837,7 @@ void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
     else
 #endif
         rt->malloc_state.malloc_limit = limit;
+    rt->mem.stopping = false;
     rt->gc_last_at = 0;
     js_gc_near_limit(rt, rt->malloc_state.malloc_size);
 }
@@ -7328,7 +7377,7 @@ static no_inline void js_throw_no_memory(JSContext *ctx, size_t size)
 {
     const JSMallocState *s = &ctx->rt->malloc_state;
 
-    if (size < JS_LARGE_REQUEST || s->malloc_size + JS_LARGE_REQUEST / 2 > s->malloc_limit - 1)
+    if (size < JS_LARGE_REQUEST || ctx->rt->mem.stopping || s->malloc_size + JS_LARGE_REQUEST / 2 > s->malloc_limit - 1)
         JS_ThrowOutOfMemory(ctx);
     else
         JS_ThrowRangeError(ctx, "out of memory");
@@ -7547,6 +7596,7 @@ typedef struct YNursery {
     uint32_t keep_wait, keep_off;   /* so many collections keep none, for too many of those kept lived on */
     bool may_keep;                  /* the reconcile that comes needs no empty nursery */
     bool still;                     /* nothing has run since the last collection */
+    bool off;                       /* it gets no chunks: the memory target is too small for one (js_memory_settings) */
     uint64_t took_t;                /* when y_room_try was called last */
     bool quick;                     /* as fast as it fills, the largest one is full in half a second (Y_NURSERY_FAST) */
     uint32_t own;                   /* the room that y_room_try gives without a trial */
@@ -7914,7 +7964,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     YNursery *yn = rt->nursery;
     YCls *k;
 
-    if (yn == NULL || JS_QUIET(rt) || JS_ALLOC_FAILS(rt))
+    if (yn == NULL || yn->off || JS_QUIET(rt) || JS_ALLOC_FAILS(rt))
         return 0;
     k = &yn->cls[idx];
     if (!k->ready) {
@@ -8993,6 +9043,7 @@ void JS_FreeRuntime(JSRuntime *rt)
         js_free_rt(rt, e);
     }
     y_nursery_free(rt);
+    js_memory_reserve_drop(rt);
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -19367,6 +19418,8 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     }
     if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
         js_gc_in_one(rt);
+    if (unlikely(rt->mem.target != 0))
+        js_memory_look(rt, false);
 }
 /* One that is due anyway: it does as much as three pieces, for it is a stop in any case and what it empties the nursery for is paid already. */
 static void js_drc_reconcile(JSRuntime *rt) { js_drc_reconcile_for(rt, rt->gcp.slice * 3); }
@@ -19393,9 +19446,11 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
         slack *= 2;         /* what waits beside the nursery must not empty it when it is half full */
     rt->zct_large = 0;
     if (slack < js_drc_slack_min)
-        slack = js_drc_slack_min;
+        slack = rt->mem.target == 0 ? js_drc_slack_min : min_int64(js_drc_slack_min, rt->mem.step);
     rt->drc_malloc_mark = m + slack;
     rt->drc_malloc_base = m;
+    if (unlikely(rt->mem.target != 0))
+        js_memory_marks(rt);
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
 
@@ -20998,6 +21053,7 @@ static void js_gc_empty_dead_regs(JSRuntime *rt);
 #endif
 static void js_run_gc(JSRuntime *rt, bool young)
 {
+    rt->gc_runs += !young;
 #if JS_ENABLE_DEBUGGER
     const uint64_t prof_from = unlikely(rt->prof_cpu) ? js__hrtime_ns() : 0;
 #endif
@@ -21197,9 +21253,11 @@ void JS_RunGC(JSRuntime *rt)
     /* The next one is due after as much growth as after any other. The threshold only comes down here: how well a collection that the program asked
        for did says nothing about the pace. */
     after = rt->malloc_state.malloc_size;
-    due = after + (after >> 1 > GC_MIN_STEP ? after >> 1 : GC_MIN_STEP);
+    due = after + (after >> 1 > rt->mem.step ? after >> 1 : rt->mem.step);
     if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
         rt->malloc_gc_threshold = due;
+    if (unlikely(rt->mem.target != 0))
+        js_memory_look(rt, true);
 }
 
 /* The collection an allocation threshold or a pending request asks for: a young one while the heap has not grown past what the last full one left,
@@ -21229,7 +21287,7 @@ static bool js_gc_pick_young(JSRuntime *rt);
 /* The memory in use that a runtime with a bound does not pass without a full collection. */
 static size_t js_gc_bound(JSRuntime *rt)
 {
-    return rt->gc_full_after * 2 + ((size_t)16 << 20);
+    return rt->gc_full_after * 2 + rt->mem.slack;
 }
 
 static bool js_gc_admit(JSRuntime *rt)
@@ -21247,7 +21305,7 @@ static bool js_gc_admit(JSRuntime *rt)
     if ((size > (rt->gc_after_last << 3) && size > GC_ADMIT_HEAP_FLOOR) ||
         (js_memory_limit(rt) != 0 && size > (js_memory_limit(rt) >> 1)))
         return true;
-    if (rt->gc_bounded && size > js_gc_bound(rt)) {
+    if (rt->mem.stage != 0 || (rt->gc_bounded && size > js_gc_bound(rt))) {
         rt->gc_need_full = true;
         return true;
     }
@@ -21268,7 +21326,8 @@ static bool js_gc_admit(JSRuntime *rt)
 
 void JS_SetGCBound(JSRuntime *rt, bool bounded)
 {
-    rt->gc_bounded = bounded;
+    rt->mem.host_bounded = bounded;
+    rt->gc_bounded = bounded || rt->mem.stage != 0;
     /* the threshold may already be far above the bound */
     if (bounded && rt->malloc_gc_threshold > js_gc_bound(rt))
         rt->malloc_gc_threshold = js_gc_bound(rt);
@@ -21296,6 +21355,8 @@ static no_inline void js_gc_in_one(JSRuntime *rt)
     rt->gc_last_at = js_memory_limit(rt) != 0 ? js_gc_limit_half(rt->malloc_state.malloc_size, js_memory_limit(rt)) : 0;
 }
 
+#include "quickjs-mem-target.inc"
+
 /* The collection at a safepoint, with the registers pinned and the parked values drained by the caller (js_drc_reconcile). */
 static void js_gc_auto_pinned(JSRuntime *rt)
 {
@@ -21310,7 +21371,7 @@ static void js_gc_auto_pinned(JSRuntime *rt)
         size_t size = rt->malloc_state.malloc_size;
 
         rt->gc_pending = false;
-        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, rt->mem.step);
         js_gc_near_limit(rt, size);
         return;
     }
@@ -21337,7 +21398,7 @@ static void js_gc_auto(JSRuntime *rt)
         size_t size = rt->malloc_state.malloc_size;
 
         rt->gc_pending = false;
-        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, rt->mem.step);
         js_gc_near_limit(rt, size);
         return;
     }
@@ -21967,6 +22028,8 @@ JSValue JS_GetException(JSContext *ctx)
     if (unlikely(rt->debug_run_end != NULL) && JS_GetStackDepth(ctx) == 0)
         rt->debug_run_end(ctx, rt->debug_run_end_opaque);
 #endif
+    if (unlikely(rt->mem.reserve_due) && rt->current_stack_frame == NULL && regvm_light_head(rt->regvm_cur) == NULL)
+        js_memory_reserve(rt);
     return val;
 }
 
@@ -23215,6 +23278,8 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 #endif
         rt->malloc_state.malloc_limit = limit;
         rt->in_out_of_memory = false;
+        if (unlikely(rt->mem.stopping))
+            js_memory_stopped(rt);
     }
     return JS_EXCEPTION;
 }
@@ -25888,6 +25953,14 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         uint32_t len = JS_VALUE_GET_INT(p->prop[0].u.value);
         if (len > new_size)
             new_size = min_uint32(len, max_uint32(new_size, new_len <= INT32_MAX / 4 ? new_len * 4 : new_len));
+    }
+    if (unlikely(ctx->rt->mem.target != 0) && new_size >= JS_LARGE_REQUEST / sizeof(JSValue) && !js_memory_room(ctx->rt, sizeof(JSValue) * new_size)) {
+        /* it grows by less then */
+        if (new_size <= new_len + new_len / 8)
+            goto no_memory;
+        new_size = new_len + new_len / 8;
+        if (!js_memory_room(ctx->rt, sizeof(JSValue) * new_size))
+            goto no_memory;
     }
     if (p->values_inline) {
         new_array_prop = js_malloc_rt(ctx->rt, sizeof(JSValue) * new_size);
@@ -144553,6 +144626,8 @@ static uint8_t *js_buffer_realloc(JSRuntime *rt, JSReallocArrayBufferDataFunc *r
     bool collected = false;
     uint8_t *p;
 
+    if (unlikely(rt->mem.target != 0) && size >= JS_LARGE_REQUEST && !js_memory_room(rt, size))
+        return NULL;
     do {
         p = realloc_func(rt, opaque, data, size);
     } while (unlikely(!p) && js_buffer_collect(rt, &collected));
@@ -144736,6 +144811,8 @@ static JSValue js_array_buffer_constructor3(JSContext *ctx,
     if (alloc_flag) {
         bool collected = false;
 
+        if (unlikely(rt->mem.target != 0) && len >= JS_LARGE_REQUEST && !js_memory_room(rt, len))
+            goto no_memory;
     again:
         if (class_id == JS_CLASS_SHARED_ARRAY_BUFFER &&
             rt->sab_funcs.sab_alloc) {
@@ -151238,6 +151315,10 @@ static bool js_new_bytes(JSContext *ctx, JSNewBytes *b, size_t size)
     b->size = size;
     if (size <= JS_NEW_BYTES_COPY)
         return (b->data = js_malloc(ctx, size)) != NULL;
+    if (unlikely(ctx->rt->mem.target != 0) && !js_memory_room(ctx->rt, size)) {
+        js_throw_no_buffer_memory(ctx);
+        return false;
+    }
     do {
 #if QJS_EMBED
         b->store = js_store_alloc(ctx->rt, size, NULL, false);

@@ -133,6 +133,35 @@ for (;;) {
 - Reference counting is unaffected: non-cyclic garbage is still freed normally.
 - Call [`JS_RunPendingGC(rt)`](../api/memory#JS_RunPendingGC) (and [`JS_SetGCDeferred(rt, false, 0)`](../api/memory#JS_SetGCDeferred), which flushes any pending collection immediately) only when no JS frames are on the stack.
 
+### A memory target (`JS_SetMemoryTarget`)
+
+A limit ends a script. A target makes the engine use less memory before that:
+
+```c
+JS_SetMemoryTarget(rt, 32 * 1024 * 1024);
+```
+
+| Stage | Memory in use | What the engine does |
+|---|---|---|
+| 0 | up to 70% | Nothing. |
+| 1 | from 70% | Bounds garbage as [`JS_SetGCBound`](../api/memory#JS_SetGCBound) does, and keeps less free memory. |
+| 2 | from 85% | Also compiles no machine code, drops optimized code, and collects everything whenever half of what is left has been used. |
+| 3 | from 95% | The same, also for a host that puts collections off. When what lives does not fit, it asks the [handler](../api/runtime#JS_SetMemoryHandler). Without one the script ends. |
+
+A stage ends 5% below where it began. The target also sets how much the heap grows between two collections (1/32 of the target, at most 4 MB) and how large the nursery gets (1/16; none below 4 MB). A large target changes neither.
+
+The target counts the memory of [`JS_GetMallocSize`](../api/memory#JS_GetMallocSize), machine code, WebAssembly memories that are not shared between threads, and what `JS_AdjustExternalMemory` reported. The process needs more than that: its own code, stacks and free parts of pages. Memory can pass the target for a moment, because nothing is collected inside of an allocation.
+
+What it costs, measured with fixed work of Octane programs (JIT build, x86-64, peak memory of the process, processor cycles):
+
+| Program | No target | With a target |
+|---|---|---|
+| Earley-Boyer | 110 MB | 64 MB: 66 MB, 1.26x the cycles<br>32 MB: 40 MB, 1.5x<br>16 MB: 26 MB, 1.7x |
+| TypeScript | 205 MB | 160 MB: 172 MB, 1.13x<br>128 MB: 153 MB, 1.04x<br>96 MB: 128 MB, 2.1x |
+| Splay | 114 MB | 96 MB: 110 MB, 2.4x (nearly all of it lives) |
+
+A target just above what lives costs the most: the engine then collects all the time. Without a target, nothing here costs anything.
+
 ## Hard limits and diagnostics
 
 ### Hard memory cap and GC threshold

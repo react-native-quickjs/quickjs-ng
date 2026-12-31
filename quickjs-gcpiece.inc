@@ -1431,7 +1431,7 @@ static bool gcp_leave_now(JSRuntime *rt)
     rt->gc_need_full = true;
     rt->gc_cyc_empty_streak = 0;
     if (rt->malloc_gc_threshold != SIZE_MAX)        /* else the host wants none */
-        rt->malloc_gc_threshold = size + max_int64(size >> 3, GC_MIN_STEP);
+        rt->malloc_gc_threshold = size + max_int64(size >> 3, rt->mem.step);
     return true;
 }
 

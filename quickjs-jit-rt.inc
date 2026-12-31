@@ -279,6 +279,7 @@ typedef struct JSJit {
     int mode;
     JSJitMem *mem;
     size_t mem_limit;
+    bool tight, drop;               /* js_jit_memory_tight; and all optimized code is to go at the next poll */
     JSValue (JJ_CC *thunk)(JSContext *ctx, JSValue callee, JSValue this_obj, JSValue *argv, uint64_t count, const void *entry);
     const void *call_stub, *ctor_stub;
     JSJitHelper helper[JH_COUNT];
@@ -3134,7 +3135,7 @@ static void jit_heat(JSContext *ctx, JSFunctionBytecode *b, JSRegRun *f)
             js_jit_set_tab(rt, b);
             return;
         }
-        if (!jf->base_tried) {
+        if (!jf->base_tried && !rt->jit->tight) {
             jf->base_tried = 1;
             js_jit_base_make(rt->jit, b);
         }
@@ -3333,6 +3334,10 @@ static int js_jit_on_poll(JSContext *ctx)
     }
 #endif
     ctx->interrupt_counter = tick - tick / 8 + (int)((J->rnd >> 16) % (tick / 4));
+    if (unlikely(J->drop)) {
+        J->drop = false;
+        js_jit_invalidate_kind(ctx->rt, JIT_USES_ALL);
+    }
     if (QJS_JIT_AHEAD ? J->ndead : JS_RELAXED_LOAD(J->ndone) != 0 || J->ndead || J->nold)
         js_jit_job_poll(J);
 #ifdef QJS_GC_STRESS
