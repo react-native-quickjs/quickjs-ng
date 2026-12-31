@@ -5008,8 +5008,37 @@ static void external_strings(void)
     JS_FreeRuntime(rt);
 }
 
+/* An object that grows to thousands of names, while places in the program add and read them: the caches of these places do not keep a shape for each name. */
+static void large_objects_growing(void)
+{
+    static const char *const program[] = {
+        "(function () { let t = 'return function (o) {'; for (let i = 0; i < 2000; i++) t += `o.name${i} = ${i}; if (${i} % 7 === 0) o.name${i >> 1};`;"
+        "const o = {}; new Function(t + '}')()(o); globalThis.o = o; return o.name1999; })()",
+        "(function () { const o = {}; let s = 0; function count(k) { if (!(k in o)) o[k] = 0; s += ++o[k] + o.name0; }"
+        "for (let i = 0; i < 4000; i++) count('name' + i % 2000); globalThis.o = o; return s; })()",
+    };
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSMemoryUsage before, after;
+        JSValue r;
+
+        JS_ComputeMemoryUsage(rt, &before);
+        r = JS_Eval(ctx, program[i], strlen(program[i]), "<input>", 0);
+        assert(JS_VALUE_GET_TAG(r) == JS_TAG_INT && JS_VALUE_GET_INT(r) >= 1999);
+        JS_ComputeMemoryUsage(rt, &after);
+        /* one shape for 2000 names takes 32 KB */
+        assert(after.shape_size - before.shape_size < 1 << 20);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 int main(void)
 {
+    large_objects_growing();
     external_strings();
     native_fields();
     optimized_loops();

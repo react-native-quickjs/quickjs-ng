@@ -3512,6 +3512,7 @@ struct JSShape {
     int prop_size; /* allocated properties */
     int prop_count; /* include deleted properties */
     int deleted_prop_count;
+    uint16_t looks; /* of a large shape: how often it was looked at since its last change (js_shape_settled) */
     JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
     JSShape *parent; /* strong reference to the shape this one was derived from */
     JSObject *proto;
@@ -4454,8 +4455,27 @@ static void js_tag_texts_release(JSRuntime *rt);
 static inline JSShapeProperty *find_own_property(JSProperty **ppr, JSObject *p,
                                                  JSAtom atom);
 /* The properties of `sh` are about to change where it stands, at the same address: the stub cache's entries that name it retire. */
+/* An object with more names than this is mostly one of a kind, such as what a bundle collects its exports in. A shape that a cache holds is copied at the next
+   change, so an object that grows while it is read would leave a copy for each of its names. */
+#define JS_SHAPE_LARGE 128
+
+static no_inline bool js_shape_settles(JSShape *sh)
+{
+    if (JS_REF_COUNT(sh) != 1 || (sh->looks >= sh->prop_count / 4 || sh->looks == UINT16_MAX))
+        return true;
+    sh->looks++;
+    return false;
+}
+
+/* May a cache hold the shape? A large one only when the object seems to be complete: the reads that are not cached until then cost about as much as a copy. */
+static inline bool js_shape_settled(JSShape *sh)
+{
+    return likely(sh->prop_count <= JS_SHAPE_LARGE) || js_shape_settles(sh);
+}
+
 static inline void js_shape_edit_in_place(JSRuntime *rt, JSShape *sh)
 {
+    sh->looks = 0;
     if (sh->is_hashed || sh->stub_named) {
         rt->shape_free_epoch++;
         sh->stub_named = 0;
@@ -14192,6 +14212,7 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->apart = 0;
     sh->stub_named = 0;
     sh->y_let_go = 0;
+    sh->looks = 0;
     sh->y_next = NULL;
     sh->y_site = 0;
     sh->noenum_gen = 0;
@@ -14288,8 +14309,10 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     sh->aot_held = 0;
     sh->y_site = 0;
     sh->y_let_go = 0;
+    sh->looks = 0;
     sh->y_next = NULL;
     sh->stub_named = 0;
+    sh->looks = 0;
     sh->parent = NULL;
     sh->ekeys = NULL;
     sh->ekeys_count = -1;
@@ -14873,7 +14896,7 @@ static void ic_read_update(JSRuntime *rt, JSFunctionBytecode *b, uint32_t ic_idx
 
     if (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC)
         return;
-    if (!rsh->is_hashed)
+    if (!rsh->is_hashed || !js_shape_settled(rsh))
         return; /* uncacheable shape — not counted as a polymorphism miss */
 
     for (k = 0; k < JS_IC_ENTRIES; k++) {
@@ -14914,7 +14937,7 @@ static void ic_read_update2(JSRuntime *rt, JSFunctionBytecode *b,
     QJS_ICSTAT_INC(qjs_ic_misses);
     QJS_ICSTAT_INC(qjs_ic_depth2);
     t = ic_table_ensure(rt, b);
-    if (unlikely(!t) || !recv->shape->is_hashed || !mid_sh->is_hashed)
+    if (unlikely(!t) || !recv->shape->is_hashed || !mid_sh->is_hashed || !js_shape_settled(recv->shape) || !js_shape_settled(mid_sh))
         return;
     ic = &t[(size_t)ic_idx * JS_IC_ENTRIES];
     if (ic[0].flags & JS_IC_FLAG_MEGAMORPHIC)
@@ -15136,7 +15159,7 @@ static void js_priv_fill(JSRuntime *rt, JSObject *p, JSAtom atom, JSProperty *pr
 {
     JSPrivEntry *e;
     JSShape *sh = p->shape, *old;
-    if (!sh->is_hashed)
+    if (!sh->is_hashed || !js_shape_settled(sh))
         return;
     if (!rt->priv_cache) {
         rt->priv_cache = js_calloc_rt(rt, 1u << JS_PRIV_BITS, sizeof(*rt->priv_cache));
@@ -25692,7 +25715,8 @@ static JSProperty *add_property(JSContext *ctx,
             new_sh = js_clone_shape(ctx, sh);
             if (!new_sh)
                 return NULL;
-            new_sh->parent = js_dup_shape(sh);
+            if (sh->prop_count <= JS_SHAPE_LARGE)
+                new_sh->parent = js_dup_shape(sh);
             /* hash the cloned shape */
             new_sh->is_hashed = true;
             js_shape_hash_link(ctx->rt, new_sh);
@@ -40321,8 +40345,8 @@ static __attribute__((noinline)) JSLookEntry *js_look_fill(JSRuntime *rt, JSObje
         if (!rt->look_cache)
             return NULL;
     }
-    if (!sh->is_hashed) {
-        /* The object has lost a property, and its layout is its own and edited in place: the answer holds for this read only. It is in the entry
+    if (!sh->is_hashed || !js_shape_settled(sh)) {
+        /* The object has lost a property, and its layout is its own and edited in place, or it is still growing: the answer holds for this read only. It is in the entry
            behind the table, which holds no references and is found by nobody. */
         e = &rt->look_cache[1u << JS_LOOK_BITS];
         e->holder = o == p ? NULL : o;
@@ -40479,6 +40503,8 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
         return;
 
     rsh = p->shape;
+    if (!js_shape_settled(rsh) || (depth != 0 && !js_shape_settled(holder->shape)) || (depth == 2 && !js_shape_settled(mid)))
+        return;
     /* A read two prototypes up is cached only by the global stub cache, never by the
        function's own cache entry, so the profile names it apart from a direct prototype. */
     AOT_PROF_PIC(b, site, rsh,
@@ -40975,6 +41001,8 @@ static void regvm_put_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
         return;                     /* the write is a no-op, not an overwrite */
     if (!p->shape->is_hashed)
         return;                     /* see regvm_pic_fill: only hashed is immutable */
+    if (!js_shape_settled(p->shape))
+        return;
 
     if (prof_was_own)
         AOT_PROF_PIC(b, site, p->shape, REG_PIC_OWN_W, (int)(pr - p->prop));
