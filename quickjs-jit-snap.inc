@@ -37,6 +37,7 @@ _Static_assert(JP_OWN == REG_PIC_OWN && JP_PROTO == REG_PIC_PROTO && JP_OWN_W ==
                JP_PROTO2 == REG_PIC_PROTO2 && JP_GLOBAL == REG_PIC_GLOBAL && REGVM_PIC_WAYS == 4, "inline cache kinds");
 _Static_assert(sizeof(JSProperty) == 8 && sizeof(JSRegCtl) == 32 && sizeof(JSValue) == 8, "sizes compiled code relies on");
 
+/* 0: something is not where it is expected; -1: there is no memory to look. */
 static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 {
     JSObject o;
@@ -146,7 +147,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         size_t i;
 
         if (c == NULL)
-            return 0;
+            return -1;
         c->std_array_prototype = 1;
         for (i = 0; i < sizeof(*c) && ((uint8_t *)c)[i] == 0; i++)
             ;

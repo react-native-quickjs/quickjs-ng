@@ -213,7 +213,14 @@ static void js_jit_new(JSRuntime *rt)
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
     J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
-    if (!js_jit_layout(rt, &J->lay, J->dec)) {
+    i = js_jit_layout(rt, &J->lay, J->dec);
+    if (i < 0) {
+        js_jit_mem_free_all(J->mem);
+        js_free_rt(rt, jobs);
+        js_free_rt(rt, J);
+        return;
+    }
+    if (i == 0) {
         rt->jit_none = JS_JIT_NO_LAYOUT;
 #if QJS_JIT_DEBUG
         fprintf(stderr, "jit: a flag or field is not where js_jit_layout expects it\n");
