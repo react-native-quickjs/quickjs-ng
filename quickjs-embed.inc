@@ -242,8 +242,8 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
     }
     JS_SET_CLASS(p, class_id);
     p->extensible = 1;
-    p->arr_kind = JS_ARR_KIND_GENERIC;
-    p->prop_inline_cap = sh->room;
+    JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
+    JS_SET_ROOM(p, sh->room);
     JS_SET_SHAPE(p, sh);
     JS_REF_COUNT(p) = 1;
     add_gc_object(ctx->rt, GC_HDR(p), JS_GC_OBJ_TYPE_JS_OBJECT);

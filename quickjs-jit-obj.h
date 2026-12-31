@@ -55,9 +55,27 @@ static inline void ob_props(L *l, int d, int o, uint32_t off)
 
 /* ---- the class, the flags and the kind of array ---- */
 
-static inline void ob_class(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_16, d, o, lay->off_class); }
+static inline void ob_class(L *l, int d, int o)
+{
+    OB(l);
+
+    if (lay->small_head) {
+        ja_ld(A, JSZ_32, d, o, lay->off_shape);
+        o = d;
+    }
+    ja_ld(A, JSZ_16, d, o, lay->off_class);
+}
 static inline void ob_flags(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_16, d, o, lay->off_flags); }
-static inline void ob_kind(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_8, d, o, lay->off_arr_kind); }
+static inline void ob_kind(L *l, int d, int o)
+{
+    OB(l);
+
+    if (lay->small_head)
+        ja_movi(A, d, 0);
+    else
+        ja_ld(A, JSZ_8, d, o, lay->off_arr_kind);
+}
+#define OB_IS_ARRAY 0x2000      /* JSObject.is_array */
 /* NE: the object has one of these flags */
 static inline void ob_test(L *l, int o, uint32_t flags) { OB(l); ja_testi(A, JSZ_16, o, lay->off_flags, flags); }
 static inline void ob_test_fast(L *l, int o) { OB(l); ja_testi(A, JSZ_8, o, lay->off_fast_byte, lay->fast_mask); }
@@ -67,6 +85,17 @@ static void ob_has_length(L *l, int o)
 {
     OB(l);
 
+    if (lay->small_head) {
+        /* the lowest bit of the place of the properties says that they are not inside */
+        ja_ld(A, JSZ_16, JR_S1, o, lay->off_flags);
+        ja_ld(A, JSZ_32, JR_S0, o, lay->off_shape);
+        ja_ld(A, JSZ_16, JR_S0, JR_S0, lay->off_shape_at);
+        ja_opi(A, JA_AND, 0, JR_S1, JR_S1, OB_IS_ARRAY);
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, 1);
+        ja_opi(A, JA_SHL, 0, JR_S0, JR_S0, __builtin_ctz(OB_IS_ARRAY));
+        ja_cmp(A, 0, JR_S0, JR_S1);
+        return;
+    }
     ja_ld(A, JSZ_32, JR_S0, o, lay->off_flags);
     ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, (int32_t)((uint32_t)lay->cls_array << 16 | lay->flags_watched * 2));
     ja_cmpi(A, 0, JR_S0, (int32_t)(0x10000 - lay->flags_watched * 2));
@@ -79,6 +108,12 @@ static void ob_is_array(L *l, int o)
     OB(l);
     int up = 8 * (lay->off_class - lay->off_flags);
 
+    if (lay->small_head) {
+        ja_ld(A, JSZ_16, JR_S0, o, lay->off_flags);
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)(OB_IS_ARRAY | lay->fast_mask));
+        ja_cmpi(A, 0, JR_S0, (int32_t)(OB_IS_ARRAY | lay->fast_mask));
+        return;
+    }
     ja_ld(A, JSZ_64, JR_S0, o, lay->off_flags);
     ja_movi(A, JR_S1, (uint64_t)0xffff << up | (uint64_t)0x3f << (8 * (lay->off_arr_kind - lay->off_flags)) | lay->fast_mask);
     ja_op(A, JA_AND, 1, JR_S0, JR_S0, JR_S1);
@@ -101,6 +136,22 @@ static inline void ob_test_parked(L *l, int o) { OB(l); ja_testi(A, JSZ_8, o, la
 
 /* ---- a new object ---- */
 
-static inline void cell_word(L *l, int c, int v) { OB(l); ja_st(A, JSZ_64, v, c, OB_BLOCK + lay->off_flagword); }
+/* What is in front of the shape of an object in a new cell `c`, or the like of a variable: `word` and the nursery's epoch, which is at `ep` from the register
+   `from` in the upper 16 bits of a word. Takes the register t, which may be `from`. */
+static void cell_word(L *l, int c, int t, int from, int32_t ep, uint64_t word, int var)
+{
+    OB(l);
+    int size = lay->small_head && !var ? JSZ_32 : JSZ_64;
+
+    if (lay->small_head)
+        ja_ld(A, JSZ_32, t, from, ep + 4);      /* 16 bits up */
+    else
+        ja_ld(A, JSZ_64, t, from, ep);
+    ja_movi(A, JR_S1, word);
+    ja_op(A, JA_OR, 1, JR_S1, JR_S1, t);
+    ja_st(A, size, JR_S1, c, OB_BLOCK + lay->off_flagword);
+}
+/* The word of an ordinary object with room for `cap` fields */
+static inline uint64_t plain_word(const JJLayout *lay, uint32_t cap) { return lay->y_word + (lay->y_room_shift < 0 ? 0 : (uint64_t)cap << lay->y_room_shift); }
 static inline void cell_shape(L *l, int c, int s) { OB(l); ja_st(A, OB_SHAPE_SIZE, s, c, OB_BLOCK + lay->off_shape); }
 #undef OB

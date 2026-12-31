@@ -978,10 +978,7 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
         ja_movi(A, val, lay->y_head[cls] + no);
     }
     ja_st(A, JSZ_64, val, t[1], 0);
-    ja_ld(A, JSZ_64, t[0], t[0], (int32_t)ep);
-    ja_movi(A, val, lay->y_word + ((uint64_t)cap << lay->y_room_shift));
-    ja_op(A, JA_OR, 1, val, val, t[0]);
-    cell_word(l, t[1], val);
+    cell_word(l, t[1], t[0], t[0], (int32_t)ep, plain_word(lay, cap), 0);
     load_const(l, val, sh, 1);
     cell_shape(l, t[1], val);
     for (k = 0; k < s->nprops; k++) {
@@ -1048,10 +1045,7 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     young_cell(l, cls, t, slow);
     ja_movi(A, JR_S1, lay->y_head[cls]);
     ja_st(A, JSZ_64, JR_S1, t[1], 0);
-    ja_ld(A, JSZ_64, t[0], t[0], (int32_t)ep);
-    ja_movi(A, JR_S1, lay->y_arr_word);
-    ja_op(A, JA_OR, 1, JR_S1, JR_S1, t[0]);
-    cell_word(l, t[1], JR_S1);
+    cell_word(l, t[1], t[0], t[0], (int32_t)ep, lay->y_arr_word, 0);
     ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
     cell_shape(l, t[1], JR_S1);
     ja_opi(A, JA_ADD, 1, JR_S1, t[1], body + 8);
@@ -1086,10 +1080,7 @@ static int emit_new_cell(L *l, uint32_t n, uint32_t slow)
     young_cell(l, cls, t, slow);
     ja_movi(A, JR_S1, lay->y_head[cls]);
     ja_st(A, JSZ_64, JR_S1, t[1], 0);
-    ja_ld(A, JSZ_64, t[0], t[0], (int32_t)ep);
-    ja_movi(A, JR_S1, (uint64_t)1 | (uint64_t)0x80 << 40);
-    ja_op(A, JA_OR, 1, JR_S1, JR_S1, t[0]);
-    ja_st(A, JSZ_64, JR_S1, t[1], 8);
+    cell_word(l, t[1], t[0], t[0], (int32_t)ep, lay->y_var_word, 1);
     ja_opi(A, JA_ADD, 1, JR_S1, t[1], 8 + lay->off_varref_value);
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_varref_pvalue);
     ja_st(A, JSZ_64, gp(l, in[0], JR_S1), t[1], 8 + lay->off_varref_value);
@@ -1131,10 +1122,7 @@ static int emit_new_func(L *l, uint32_t n, uint32_t slow)
     ja_addm32(A, t[0], (int32_t)site + (int32_t)lay->off_y_made, 1);
     ja_movi(A, JR_S1, lay->y_head[cls] + c->y.site);
     ja_st(A, JSZ_64, JR_S1, t[1], 0);
-    ja_ld(A, JSZ_64, t[0], t[0], (int32_t)ep);
-    ja_movi(A, JR_S1, c->y.word);
-    ja_op(A, JA_OR, 1, JR_S1, JR_S1, t[0]);
-    cell_word(l, t[1], JR_S1);
+    cell_word(l, t[1], t[0], t[0], (int32_t)ep, c->y.word, 0);
     load_addr(l, JR_S1, c->y.shape);
     cell_shape(l, t[1], JR_S1);
     load_const(l, JR_S1, b, 1);
@@ -4798,8 +4786,13 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     case J_CHECK_PLAIN:
         a = gp(l, x->in[0], JR_S0);
+        if (x->aux != 0 && l->lay->small_head) {        /* a block of this size or a larger one */
+            ja_ld(A, JSZ_8, JR_S1, a, l->lay->off_bsi);
+            ja_cmpi(A, 0, JR_S1, l->lay->plain_bsi[x->aux]);
+            ja_jcc(A, JCC_B, ex);
+        }
         ob_flags(l, JR_S0, a);
-        if (x->aux != 0) {                      /* the room is what lies above the flags in their word */
+        if (x->aux != 0 && !l->lay->small_head) {       /* the room is what lies above the flags in their word */
             ja_cmpi(A, 0, JR_S0, (int32_t)(x->aux * lay->flags_watched * 2));
             ja_jcc(A, JCC_B, ex);
         }
@@ -7072,7 +7065,7 @@ static void shared_cell(L *l, uint32_t cls, int tab, int t, uint32_t slow)
 }
 
 /* The two words every cell starts with. The register `no` has the number of its site, -1: it has none. */
-static void shared_head(L *l, uint32_t cls, int tab, int t, uint64_t word, int no)
+static void shared_head(L *l, uint32_t cls, int tab, int t, uint64_t word, int no, int var)
 {
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
@@ -7081,10 +7074,7 @@ static void shared_head(L *l, uint32_t cls, int tab, int t, uint64_t word, int n
     if (no >= 0)
         ja_op(A, JA_ADD, 1, JR_S1, JR_S1, no);
     ja_st(A, JSZ_64, JR_S1, t, 0);
-    ja_ld(A, JSZ_64, JR_S0, tab, (int32_t)((const char *)lay->y_epoch - (const char *)lay->y_cls));
-    ja_movi(A, JR_S1, word);
-    ja_op(A, JA_OR, 1, JR_S1, JR_S1, JR_S0);
-    ja_st(A, JSZ_64, JR_S1, t, 8 + lay->off_flagword);
+    cell_word(l, t, JR_S0, tab, (int32_t)((const char *)lay->y_epoch - (const char *)lay->y_cls), word, var);
 }
 
 /* The arguments a call passes in memory, from the routine it calls. */
@@ -7109,7 +7099,7 @@ static void shared_make(L *l, int kind, uint32_t num)
         cnt = num;
         body = 8 + lay->off_arr_body;
         shared_cell(l, cls, tab, t, slow);
-        shared_head(l, cls, tab, t, lay->y_arr_word, -1);
+        shared_head(l, cls, tab, t, lay->y_arr_word, -1, 0);
         ja_movi(A, JR_S1, 0);
         ja_st(A, JSZ_32, JR_S1, t, 8 + lay->off_arr_holes);
         ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
@@ -7136,11 +7126,11 @@ static void shared_make(L *l, int kind, uint32_t num)
         shared_cell(l, cls, tab, t, slow);
         ja_addm32(A, s, site + (int32_t)lay->off_y_made, 1);
         sh_ld(l, JSZ_16, s, arg_regs[1], l->lay->off_shape_ysite);
-        shared_head(l, cls, tab, t, lay->y_word + ((uint64_t)cap << lay->y_room_shift), s);
+        shared_head(l, cls, tab, t, plain_word(lay, cap), s, 0);
         cell_shape(l, t, arg_regs[1]);
     } else {
         shared_cell(l, cls, tab, t, slow);
-        shared_head(l, cls, tab, t, (uint64_t)1 | (uint64_t)0x80 << 40, -1);
+        shared_head(l, cls, tab, t, lay->y_var_word, -1, 1);
         ja_opi(A, JA_ADD, 1, JR_S1, t, 8 + lay->off_varref_value);
         ja_st(A, JSZ_64, JR_S1, t, 8 + lay->off_varref_pvalue);
         ja_st(A, JSZ_64, arg_regs[1], t, 8 + lay->off_varref_value);

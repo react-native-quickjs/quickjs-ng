@@ -157,7 +157,7 @@ static inline bool gco_kind(const JSGCObjectHeader *gp)
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
         return true;
     case JS_GC_OBJ_TYPE_JS_OBJECT:
-        return JS_SHAPE(p) != NULL && JS_CLASS(p) != JS_CLASS_C_FUNCTION && JS_CLASS(p) != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
+        return !JS_IS_GONE(p) && JS_CLASS(p) != JS_CLASS_C_FUNCTION && JS_CLASS(p) != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
     default:
         return false;
     }

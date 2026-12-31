@@ -410,7 +410,7 @@ typedef struct JJLayout {
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
-    int32_t off_shape, shape32, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
+    int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
@@ -464,7 +464,8 @@ typedef struct JJLayout {
     const uint16_t *objsite;                    /* the records of the places that make an empty object, by the number of the place */
     uint32_t nobjsite;
     uint32_t y_stride[JJ_NURSERY_CLASSES];      /* 0: the class was not used yet */
-    uint64_t y_head[JJ_NURSERY_CLASSES];
+    uint64_t y_head[JJ_NURSERY_CLASSES], y_var_word;
+    uint8_t plain_bsi[JJ_PLAIN_ROOM_MAX + 1];   /* the size class of the block of an object with this room */
     uint64_t y_arr_word;                        /* the same word of an array of up to 8 elements that is not longer than its room */
     int32_t off_arr_holes, off_arr_body;        /* and its count of holes; where its length and then its elements lie */
     uint64_t y_word;                            /* the flags, class and kind of a plain object, without its room and the epoch */

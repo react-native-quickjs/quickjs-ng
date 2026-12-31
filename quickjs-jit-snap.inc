@@ -59,7 +59,16 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     jj_decode_init(l, dec);
     l->off_shape = offsetof(JSObject, shape_);
     l->shape32 = sizeof(((JSObject *)0)->shape_) == 4;
+    l->small_head = QJS_SMALL_HEAD;
+#if QJS_SMALL_HEAD
+    l->off_class = offsetof(JSShape, class_id);
+    l->off_bsi = (int32_t)offsetof(JSMallocBlockHeader, block_size_idx) - (int32_t)sizeof(JSMallocBlockHeader);
+    static_assert(countof(l->plain_bsi) == countof(js_plain_obj_bsi), "a size class for each room");
+    for (unsigned int k = 0; k < countof(l->plain_bsi); k++)
+        l->plain_bsi[k] = JS_RELAXED_LOAD(js_plain_obj_bsi[k]);
+#else
     l->off_class = offsetof(JSObject, class_id_);
+#endif
     l->off_opaque = offsetof(JSObject, u.opaque);
     /* the flags are bit fields: find their word by setting them */
     l->off_flags = 0;
@@ -81,11 +90,15 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     o.gv_watched = 0;
     o.is_exotic = 1;
     o.extensible = 1;
-    if (raw[0] != l->flags_plain || offsetof(JSObject, class_id_) != 2 || offsetof(JSObject, arr_kind) != 5)
+    if (raw[0] != l->flags_plain)
         return 0;
+#if !QJS_SMALL_HEAD
+    if (offsetof(JSObject, class_id_) != 2 || offsetof(JSObject, arr_kind) != 5)
+        return 0;
+#endif
     o.extensible = o.is_exotic = o.is_prototype = 0;
-    o.prop_inline_cap = 1;
-    l->flags_watched = (raw[0] | raw[1] << 8) == 0x400 ? 0x200 : 0;
+    JS_SET_ROOM(&o, 1);
+    l->flags_watched = QJS_SMALL_HEAD || (raw[0] | raw[1] << 8) == 0x400 ? 0x200 : 0;
     assert(l->flags_watched != 0);      /* without it no field is added in place */
     l->off_rc = (int32_t)((char *)&JS_REF_COUNT((void *)any) - any);
     {
@@ -103,7 +116,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->rc_noted = y_formless ? 0 : (int32_t)(Y_RCB + 2);
     l->off_arr_values = offsetof(JSObject, u.array.u.values);
     l->off_arr_count = offsetof(JSObject, u.array.count);
+#if !QJS_SMALL_HEAD
     l->off_arr_kind = offsetof(JSObject, arr_kind);
+#endif
     l->off_arr_size = offsetof(JSObject, u.array.u1.size);
     l->off_func_props = sizeof(JSObject);
     l->off_home = offsetof(JSObject, u.func.home_object);
@@ -831,21 +846,30 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     {
         /* the flags lie in one word with the class, in bit-fields: read off an object */
         JSObject o, z;
-        uint64_t a, b;
+        uint64_t a = 0, b = 0;
 
         memset(&o, 0, sizeof(o));
         o.extensible = true;
         JS_SET_CLASS(&o, JS_CLASS_OBJECT);
-        o.arr_kind = 0x80;
+        JS_SET_ARR_KIND(&o, 0x80);
         z = o;
-        z.prop_inline_cap = 1;
-        memcpy(&a, (uint8_t *)&o + offsetof(JSObject, class_id_) - 2, 8);
-        memcpy(&b, (uint8_t *)&z + offsetof(JSObject, class_id_) - 2, 8);
+        JS_SET_ROOM(&z, 1);
+        memcpy(&a, &o, offsetof(JSObject, shape_));
+        memcpy(&b, &z, offsetof(JSObject, shape_));
         l->y_word = a;
-        l->y_room_shift = ctz64(a ^ b);
-        l->off_flagword = offsetof(JSObject, class_id_) - 2;
+        l->y_room_shift = QJS_SMALL_HEAD ? -1 : ctz64(a ^ b);
+        l->off_flagword = 0;
+        l->y_arr_word = 0;
+        {
+            JSVarRef r;
+
+            memset(&r, 0, sizeof(r));
+            r.is_detached = 1;
+            r.y_kind = 0x80;
+            memcpy(&l->y_var_word, &r, 8);
+        }
         js_young_array_flags(&o, 1);
-        memcpy(&l->y_arr_word, (uint8_t *)&o + offsetof(JSObject, class_id_) - 2, 8);
+        memcpy(&l->y_arr_word, &o, offsetof(JSObject, shape_));
         l->off_arr_holes = offsetof(JSObject, u.array.hole_count);
         l->off_arr_body = sizeof(JSObject);
         l->off_fields = offsetof(JSObject, u);
@@ -2016,11 +2040,12 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     memset(&p, 0, sizeof(p));
     p.extensible = true;
     p.is_constructor = c->has_prototype;
-    p.prop_inline_cap = sh->room;
+    JS_SET_ROOM(&p, sh->room);
     JS_SET_CLASS(&p, JS_CLASS_BYTECODE_FUNCTION);
     p.values_inline = c->closure_var_count != 0;
-    p.arr_kind = 0x80;
-    memcpy(&o->y.word, (uint8_t *)&p + offsetof(JSObject, class_id_) - 2, 8);
+    JS_SET_ARR_KIND(&p, 0x80);
+    o->y.word = 0;
+    memcpy(&o->y.word, &p, offsetof(JSObject, shape_));
     o->y.name = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
     o->y.realm = (uint64_t)(uintptr_t)ctx;
     o->y.shape = sh;

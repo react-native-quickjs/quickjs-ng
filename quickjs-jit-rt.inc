@@ -639,7 +639,7 @@ static JSVarRef *jit_cell_new(JSContext *ctx, JSValue v)
             yk->bump += yk->stride;
             cell[0] = yk->hdrw - ((uint64_t)1 << 32);
             c = (JSVarRef *)(cell + 1);
-            cell[1] = (uint64_t)1 | (uint64_t)0x80 << 40 | yn->ep48;        /* is_detached, in the nursery, since when */
+            cell[1] = QJS_SMALL_HEAD ? (uint64_t)1 << 32 | (uint64_t)0x80 << 8 | yn->ep48 >> 32 : (uint64_t)1 | (uint64_t)0x80 << 40 | yn->ep48;        /* is_detached, in the nursery, since when */
             c->pvalue = &c->value;
             c->value = v;
             return c;
