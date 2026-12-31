@@ -1127,8 +1127,12 @@ static void large_allocation_accounting(void)
     JS_ComputeMemoryUsage(rt, &after);
     assert(after.malloc_size - before.malloc_size < (int64_t)(8 * block_size));
 
-    // other memory is not a program's to catch
-    ret = eval(ctx, "try { 'x'.repeat(16 * 1024 * 1024) } catch (e) { throw 'unexpected exception' }");
+    // nor is one long string the end of it
+    ret = eval(ctx, "try { 'x'.repeat(16 * 1024 * 1024); false } catch (e) { e instanceof RangeError && e.message === 'out of memory' }");
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+
+    // where nothing is left it is not a program's to catch
+    ret = eval(ctx, "try { for (;;) a.push({ a: [1] }) } catch (e) { throw 'unexpected exception' }");
     assert(JS_IsException(ret));
     JS_SetMemoryLimit(rt, 0);
     exception = JS_GetException(ctx);

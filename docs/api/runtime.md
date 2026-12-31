@@ -167,7 +167,7 @@ Gives the runtime a name, which is shown in memory dumps.
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
 ```
 
-Sets how much memory the runtime may allocate. An allocation past the limit fails with an out of memory error.
+Sets how much memory the runtime may allocate. An allocation past the limit fails with an out of memory error, which the script cannot catch. When it is a single large one (a string, an array or an `ArrayBuffer`) and a little memory is left, the error is a `RangeError` that can be caught.
 
 | Parameter | Description |
 |---|---|

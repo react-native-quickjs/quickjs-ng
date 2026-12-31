@@ -7322,12 +7322,24 @@ static JSString *js_alloc_string_rt(JSRuntime *rt, int max_len, int is_wide_char
     return str;
 }
 
+/* There is no memory for `size` bytes in one piece. Where that is much and a little is left, the script can catch it and go on, unlike when nothing is left. */
+#define JS_LARGE_REQUEST 65536
+static no_inline void js_throw_no_memory(JSContext *ctx, size_t size)
+{
+    const JSMallocState *s = &ctx->rt->malloc_state;
+
+    if (size < JS_LARGE_REQUEST || s->malloc_size + JS_LARGE_REQUEST / 2 > s->malloc_limit - 1)
+        JS_ThrowOutOfMemory(ctx);
+    else
+        JS_ThrowRangeError(ctx, "out of memory");
+}
+
 static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
 {
     JSString *p;
     p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
     if (unlikely(!p)) {
-        JS_ThrowOutOfMemory(ctx);
+        js_throw_no_memory(ctx, (size_t)max_len << is_wide_char);
         return NULL;
     }
     return p;
@@ -12497,9 +12509,12 @@ static no_inline int string_buffer_widen(StringBuffer *s, int size)
         if (!str)
             return string_buffer_set_error(s);
     } else {
-        str = js_realloc(s->ctx, s->str, sizeof(JSString) + (size << 1));
-        if (!str)
-            return string_buffer_set_error(s);
+        str = js_realloc_rt(s->ctx->rt, s->str, sizeof(JSString) + ((size_t)size << 1));
+        if (!str) {
+            string_buffer_set_error(s);     /* first: what it has is memory for the error */
+            js_throw_no_memory(s->ctx, (size_t)size << 1);
+            return -1;
+        }
         for(i = s->len; i-- > 0;) {
             str16(str)[i] = str8(str)[i];
         }
@@ -12527,10 +12542,16 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
     if (!s->is_wide_char && c >= 0x100) {
         return string_buffer_widen(s, new_size);
     }
-    new_size_bytes = sizeof(JSString) + (new_size << s->is_wide_char) + 1 - s->is_wide_char;
-    new_str = s->spare ? string_buffer_move(s, new_size, false) : js_realloc(s->ctx, s->str, new_size_bytes);
-    if (!new_str)
-        return string_buffer_set_error(s);
+    new_size_bytes = sizeof(JSString) + ((size_t)new_size << s->is_wide_char) + 1 - s->is_wide_char;
+    new_str = s->spare ? string_buffer_move(s, new_size, false) : js_realloc_rt(s->ctx->rt, s->str, new_size_bytes);
+    if (!new_str) {
+        bool thrown = s->spare != NULL;
+
+        string_buffer_set_error(s);
+        if (!thrown)
+            js_throw_no_memory(s->ctx, new_size_bytes);
+        return -1;
+    }
     s->size = new_size;
     s->str = new_str;
     return 0;
@@ -25869,20 +25890,23 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
             new_size = min_uint32(len, max_uint32(new_size, new_len <= INT32_MAX / 4 ? new_len * 4 : new_len));
     }
     if (p->values_inline) {
-        new_array_prop = js_malloc(ctx, sizeof(JSValue) * new_size);
+        new_array_prop = js_malloc_rt(ctx->rt, sizeof(JSValue) * new_size);
         if (!new_array_prop)
-            return -1;
+            goto no_memory;
         memcpy(new_array_prop, JS_ARR_VALS(p),
                sizeof(JSValue) * p->u.array.count);
         p->values_inline = 0;
     } else {
-        new_array_prop = js_realloc(ctx, JS_ARR_VALS(p), sizeof(JSValue) * new_size);
+        new_array_prop = js_realloc_rt(ctx->rt, JS_ARR_VALS(p), sizeof(JSValue) * new_size);
         if (!new_array_prop)
-            return -1;
+            goto no_memory;
     }
     JS_ARR_VALS(p) = new_array_prop;
     p->u.array.u1.size = new_size;
     return 0;
+ no_memory:
+    js_throw_no_memory(ctx, sizeof(JSValue) * new_size);
+    return -1;
 }
 
 /* Preconditions: 'p' must be of class JS_CLASS_ARRAY, p->fast_array =

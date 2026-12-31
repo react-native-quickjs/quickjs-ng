@@ -151,7 +151,7 @@ size_t used = JS_GetMallocSize(rt);
 JS_RunGC(rt);
 ```
 
-When the memory limit is reached, the allocation fails and the script gets an out-of-memory error. [`JS_GetGCThreshold()`](../api/memory#JS_GetGCThreshold) returns the current trigger.
+When the memory limit is reached, the allocation fails and the script ends with an out-of-memory error. A single large request (a long string, a large array or an `ArrayBuffer`) throws a `RangeError` that the script can catch, as long as a little memory is left. [`JS_GetGCThreshold()`](../api/memory#JS_GetGCThreshold) returns the current trigger.
 
 ### Where does the memory go?
 
