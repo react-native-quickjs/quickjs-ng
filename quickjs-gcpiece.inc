@@ -1152,6 +1152,8 @@ static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
     case JS_TAG_STRING_ROPE: {
         JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
 
+        if (unlikely(p->listed))
+            js_large_gone(rt, p);
         JS_FreeValueRT(rt, p->left);
         JS_FreeValueRT(rt, p->right);
         js_free_rt(rt, p);

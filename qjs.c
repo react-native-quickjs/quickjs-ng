@@ -477,6 +477,7 @@ void help(int exit_status)
     printf("    --seed n               the engine's random bytes are the same in every run with 'n'\n"
            "    --memory-limit n       limit the memory usage to 'n' Kbytes\n"
            "    --memory-target n      keep less when the memory usage comes near 'n' Kbytes\n"
+           "    --large-store n        with a memory target: strings of 'n' bytes and more leave the engine's memory (for tests: to memory of the shell)\n"
            "    --stack-size n         limit the stack size to 'n' Kbytes\n"
            "    --cpu-prof FILE        write where the time went, for DevTools (.cpuprofile)\n"
            "    --cpu-prof-interval N  microseconds between its samples (1000)\n"
@@ -543,6 +544,24 @@ static void seeded_bytes(void *opaque, void *buf, size_t len)
     }
 }
 
+/* --large-store: what the engine moves out is in memory that it does not count */
+static int large_put(void *opaque, const void *data, size_t size, uint64_t *id)
+{
+    void *p = malloc(size);
+
+    if (p == NULL)
+        return -1;
+    memcpy(p, data, size);
+    *id = (uintptr_t)p;
+    return 0;
+}
+static int large_get(void *opaque, uint64_t id, size_t offset, void *data, size_t size)
+{
+    memcpy(data, (const char *)(uintptr_t)id + offset, size);
+    return 0;
+}
+static void large_drop(void *opaque, uint64_t id) { free((void *)(uintptr_t)id); }
+
 int main(int argc, char **argv)
 {
     JSRuntime *rt;
@@ -569,7 +588,7 @@ int main(int argc, char **argv)
     char *include_list[32];
     int i, include_count = 0;
     uint64_t seed;
-    int64_t memory_limit = -1, memory_target = 0;
+    int64_t memory_limit = -1, memory_target = 0, large_store = 0;
     int64_t stack_size = -1;
 
     /* save for later */
@@ -697,6 +716,17 @@ int main(int argc, char **argv)
                 memory_target = parse_limit(optarg);
                 break;
             }
+            if (!strcmp(longopt, "large-store")) {
+                if (!optarg) {
+                    if (optind >= argc) {
+                        fprintf(stderr, "expecting the size of large strings");
+                        exit(1);
+                    }
+                    optarg = argv[optind++];
+                }
+                large_store = strtoll(optarg, NULL, 10);
+                break;
+            }
             if (!strcmp(longopt, "cpu-prof") || !strcmp(longopt, "heap-prof") || !strcmp(longopt, "heap-snapshot")) {
                 if (!optarg) {
                     if (optind >= argc) {
@@ -808,6 +838,14 @@ start:
         JS_SetMemoryLimit(rt, (size_t)memory_limit);
     if (memory_target > 0)
         JS_SetMemoryTarget(rt, (size_t)memory_target);
+    if (large_store > 0) {
+        static const JSLargeStore store = { large_put, large_get, large_drop, NULL };
+
+        if (JS_SetLargeStore(rt, &store, (size_t)large_store) < 0) {
+            fprintf(stderr, "qjs: no memory for the store\n");
+            exit(2);
+        }
+    }
     if (stack_size >= 0)
         JS_SetMaxStackSize(rt, (size_t)stack_size);
     if (dump_flags != 0)

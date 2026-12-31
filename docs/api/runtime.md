@@ -206,6 +206,38 @@ Sets a function that is asked when what the script needs does not fit under the 
 
 The function may free memory with `js_free_rt()` and memory of the host. It may not run JavaScript or free values, because the engine can be in the middle of an operation. The runtime can be used again after the script has ended.
 
+### JS_SetLargeStore {#JS_SetLargeStore}
+
+```c
+typedef struct JSLargeStore {
+    int (*put)(void *opaque, const void *data, size_t size, uint64_t *id);
+    int (*get)(void *opaque, uint64_t id, size_t offset, void *data, size_t size);
+    void (*drop)(void *opaque, uint64_t id);
+    void *opaque;
+} JSLargeStore;
+int JS_SetLargeStore(JSRuntime *rt, const JSLargeStore *store, size_t min_size);
+```
+
+Gives the engine a place outside of its memory for the characters of large strings, for when the memory in use comes near the [target](#JS_SetMemoryTarget). See [A store for large strings](../performance/memory#a-store-for-large-strings-js_setlargestore).
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `store` | The functions of the host. They are copied. `NULL` removes the store. |
+| `min_size` | The size in bytes from which on a string may go, at least `4096`. |
+
+| Function | What it does |
+|---|---|
+| `put` | Keeps a copy of `size` bytes and writes a number to `*id` that it is found by. Returns `0`, or another value when it has no room. |
+| `get` | Reads `size` bytes from `offset` on. Returns `0`. If it returns another value, the script ends with an out of memory error. |
+| `drop` | The bytes are needed no more. |
+
+Returns `0`, or `-1` when there is no memory for the blocks or the present store has something in it. Set the target first: the size of the blocks follows it. The functions may not call the engine.
+
+::: warning
+The engine does not encrypt what it gives to the store. A host that writes it to a disk should do that. A random key that is only in memory is enough.
+:::
+
 ### JS_SetMaxStackSize {#JS_SetMaxStackSize}
 
 ```c

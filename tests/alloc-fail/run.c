@@ -6,7 +6,8 @@
  * - the script has ended with the error for a lack of memory, or `out` is what it is without a failure;
  * - the same context runs the script again, with the right `out` (a module: another context);
  * - nothing is left when the runtime is freed.
- * A script whose name starts with "module" is a module. -s: only every STEP-th request; -at: only request N, in this process, for a debugger: break at
+ * A script whose name starts with "module" is a module. With "store" the runtime has a store for large strings (JS_SetLargeStore), and all of them are moved
+ * there whenever another one is made or read; needs QJS_ENV_VARS=ON. -s: only every STEP-th request; -at: only request N, in this process, for a debugger: break at
  * alloc_failed_here. -v: where the request was made. Needs a build with QJS_FAIL_ALLOC=ON.
  */
 #include <errno.h>
@@ -153,6 +154,18 @@ static JSModuleDef *load_module(JSContext *ctx, const char *file, void *opaque)
 
 static JSMemoryAction no_more(JSRuntime *rt, size_t used, size_t *limit, void *opaque) { return JS_MEMORY_STOP; }
 
+static int store_put(void *o, const void *data, size_t size, uint64_t *id)
+{
+    void *p = malloc(size);
+
+    memcpy(p, data, size);
+    *id = (uintptr_t)p;
+    held++;
+    return 0;
+}
+static int store_get(void *o, uint64_t id, size_t offset, void *data, size_t size) { memcpy(data, (char *)(uintptr_t)id + offset, size); return 0; }
+static void store_drop(void *o, uint64_t id) { free((void *)(uintptr_t)id); held--; }
+
 /* One run with request `at` failing. The count of requests, or 0 and the text of what is wrong. */
 static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, int all, char *want, size_t size, char *bad)
 {
@@ -168,6 +181,13 @@ static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, in
     JS_SetModuleLoaderFunc(rt, NULL, load_module, NULL);
     ctx = JS_NewContext(rt);
     JS_SetMemoryHandler(rt, no_more, NULL);         /* so there is a reserve, which goes when the first request fails */
+    if (strncmp(name, "store", 5) == 0) {
+        static const JSLargeStore store = { store_put, store_get, store_drop, NULL };
+
+        setenv("QJS_LARGE_ALL", "1", 1);
+        JS_SetMemoryTarget(rt, 3 << 20);
+        JS_SetLargeStore(rt, &store, 4096);
+    }
     JS_FailAlloc(rt, at, all);
     r = run(ctx, src, len, module, err, sizeof(err));
     n = JS_CountAllocs(rt);

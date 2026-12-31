@@ -737,8 +737,8 @@ static uint64_t JJ_CC jh_flat(JSContext *ctx, JSValue v, uint64_t cheap)
     uint64_t u;
 
     /* an element read does not flatten a rope in the interpreter: a loop that appends and looks at the end must not copy it every time */
-    if (cheap && r->len > 512 && r->depth != 0)
-        return 0;
+    if ((cheap && r->len > 512 && r->depth != 0) || r->listed)
+        return 0;                               /* the characters of one that is on the list of large ones can go while the code runs */
     s = js_linearize_string_rope(ctx, v);
     if (JS_IsException(s)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
@@ -1306,7 +1306,7 @@ static JSValue JJ_CC jh_substr(JSContext *ctx, JSValue callee, JSValue this_obj,
         js_text_seal(q, (uint32_t)n);
         return jit_out_text(ctx, q);
     }
-    return jit_out(ctx, js_sub_string(ctx, p, a, b));
+    return jit_out(ctx, js_large_text(ctx, js_sub_string(ctx, p, a, b)));
 }
 
 /* The same for a result that is only appended to a string, by the very next thing that runs (short_cuts): no string is made. The slice that stands for
@@ -1874,7 +1874,7 @@ static __attribute__((noinline)) JSValue jit_str_append(JSContext *ctx, JSString
     } else if (!js_prim_short_text(b, tmp, &s8, &n)) {
         return JS_UNINITIALIZED;
     }
-    if (n == 0 || n > len || len + n > JS_STRING_LEN_MAX / 2)
+    if (n == 0 || n > len || len + n > JS_STRING_LEN_MAX / 2 || js_large_is(ctx->rt, (len + n) << wide))
         return JS_UNINITIALIZED;
     if (a->kind == JS_STRING_KIND_SLICE && a->is_wide_char == wide) {
         sl = (JSStringSlice *)&a[1];

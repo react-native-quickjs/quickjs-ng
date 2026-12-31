@@ -326,9 +326,15 @@ static no_inline void js_memory_look(JSRuntime *rt, bool ended)
         fprintf(stderr, "memory: %zu in use of %zu, stage %d, next %zu, mark %zu, all is collected at %zu, collections %u\n", js_memory_used(rt), rt->mem.target,
                 stage, rt->malloc_gc_threshold, rt->drc_malloc_mark, rt->mem.last_at, rt->gc_runs);
 #endif
+    js_large_tight(rt, js_memory_used(rt), stage);
     if (stage >= 2 && rt->malloc_state.malloc_size >= rt->mem.last_at && js_memory_collect(rt, ended, stage == 3)) {
         size_t used = js_memory_used(rt), target = rt->mem.target;
 
+        if (used >= target && js_large_tight(rt, used, 3) != 0) {
+            /* texts that only parts of others kept can go now */
+            js_memory_collect(rt, false, true);
+            used = js_memory_used(rt);
+        }
         stage = js_memory_stage_of(rt, used);
         if (rt->mem.crawls && stage < 3)
             stage++;
@@ -357,7 +363,7 @@ static no_inline bool js_memory_room(JSRuntime *rt, size_t size)
     if (js_memory_used(rt) + size < target || js_memory_look_off(rt))
         return true;
     rt->mem.looking = true;
-    if (rt->malloc_state.malloc_size >= rt->mem.last_at)
+    if (js_large_make(rt, js_memory_used(rt) + size - target, true, NULL) != 0 || rt->malloc_state.malloc_size >= rt->mem.last_at)
         js_memory_collect(rt, false, true);
     if (js_memory_used(rt) + size < target) {
         target = 0;

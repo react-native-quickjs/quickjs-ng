@@ -778,6 +778,21 @@ typedef enum JSMemoryAction {
    While there is a handler or a target the engine keeps 64 KB, which it gives back when the system has no more memory. */
 typedef JSMemoryAction JSMemoryHandler(JSRuntime *rt, size_t used, size_t *limit, void *opaque);
 JS_EXTERN void JS_SetMemoryHandler(JSRuntime *rt, JSMemoryHandler *handler, void *opaque);
+/* Where the characters of large strings go when the memory in use comes near the target of JS_SetMemoryTarget, those that were not used for longest first.
+   The script sees no difference, but reading such a string is slow. `min_size` is the size in bytes from which on a string may go, at least 4096. The
+   characters are cut into blocks of 64 KB, or of 16 KB with a target below 4 MB, of which four are kept in memory; so set the target first.
+   put: keeps a copy of `size` bytes and writes what it is to be found by to *id. It returns 0, or another value when it has no room: then they stay in memory.
+   get: reads `size` bytes of it from `offset` on. It must not fail; if it does (another value than 0), the script ends as without memory.
+   drop: the block is needed no more. Also called while the runtime is freed.
+   They may not call the engine, and nothing encrypts what they get: a host that writes it to a disk should, a key that is only in memory is enough.
+   The struct is copied. A `store` of NULL ends it. Returns -1 when there is no memory for the blocks, or a store has something in it. */
+typedef struct JSLargeStore {
+    int (*put)(void *opaque, const void *data, size_t size, uint64_t *id);
+    int (*get)(void *opaque, uint64_t id, size_t offset, void *data, size_t size);
+    void (*drop)(void *opaque, uint64_t id);
+    void *opaque;
+} JSLargeStore;
+JS_EXTERN int JS_SetLargeStore(JSRuntime *rt, const JSLargeStore *store, size_t min_size);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);

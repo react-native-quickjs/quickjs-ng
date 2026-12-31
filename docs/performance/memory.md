@@ -162,6 +162,26 @@ What it costs, measured with fixed work of Octane programs (JIT build, x86-64, p
 
 A target just above what lives costs the most: the engine then collects all the time. Without a target, nothing here costs anything.
 
+### A store for large strings (`JS_SetLargeStore`)
+
+A script can hold more text than its target allows. With a store it keeps running: when the memory in use comes near the target, the engine hands the characters of large strings to the host and frees them, those that were not used for longest first.
+
+```c
+static const JSLargeStore store = { my_put, my_get, my_drop, my_file };
+
+JS_SetMemoryTarget(rt, 4 << 20);                /* first the target */
+JS_SetLargeStore(rt, &store, 64 << 10);         /* strings of 64 KB and more may go */
+```
+
+- The script sees no difference. While there is enough memory nothing is written, and strings are read as fast as without a store, except in code of the JIT, which leaves them to slower functions.
+- The characters are cut into blocks, and four blocks stay in memory. `length`, `charCodeAt()`, `[i]`, `slice()`, `indexOf()`, comparing and joining read one block at a time.
+- Regular expressions, `split()`, `JSON.parse()`, `JS_ToCString()` and other functions need the whole string. It comes back for them, and can go again after that.
+- `put` may refuse when the host has no room left. Then the string stays, and the memory handler is asked as without a store.
+- A string whose characters the host has a pointer to from `JS_FlatString()` stays in memory.
+- Strings are all that moves. Array buffers and the source text of functions stay.
+
+See [`JS_SetLargeStore()`](../api/runtime#JS_SetLargeStore) for the functions of the host.
+
 ### Fixed memory for a runtime
 
 On a small device the host can hand over one region, and the runtime never asks for more. Give [`JS_NewRuntime2()`](../api/runtime#JS_NewRuntime2) the functions of an allocator over that region:

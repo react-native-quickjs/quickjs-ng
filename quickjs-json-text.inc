@@ -269,6 +269,7 @@ static int JSON_NAME(value)(JSParseState *s, const JSON_CHAR **pp, const JSON_CH
         *out = JSON_NAME(string)(s, &p, end);
         if (JS_IsException(*out))
             return -1;
+        *out = js_large_text(ctx, *out);
         break;
     case '-': case '0': case '1': case '2': case '3': case '4':
     case '5': case '6': case '7': case '8': case '9':

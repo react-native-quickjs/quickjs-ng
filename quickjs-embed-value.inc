@@ -636,6 +636,8 @@ const void *JS_FlatString(JSContext *ctx, JSValueConst str, uint32_t *len, bool 
 
         if (JS_IsException(flat))
             return NULL;
+        if (JS_VALUE_GET_STRING_ROPE(str)->listed)
+            js_large_entry(JS_VALUE_GET_STRING_ROPE(str))->fixed = true;       /* its characters stay where the host has seen them */
         p = JS_VALUE_GET_STRING(flat);
         JS_FreeValue(ctx, flat); /* the rope has it */
     } else {
@@ -667,7 +669,7 @@ JSValue JS_NewStringLatin1(JSContext *ctx, const uint8_t *chars, size_t len)
 {
     if (len > JS_STRING_LEN_MAX)
         return JS_ThrowRangeError(ctx, "Invalid string length");
-    return js_new_string8_len(ctx, (const char *)chars, (int)len);
+    return js_large_text(ctx, js_new_string8_len(ctx, (const char *)chars, (int)len));
 }
 
 JSValue JS_ConcatStrings(JSContext *ctx, JSValueConst a, JSValueConst b)

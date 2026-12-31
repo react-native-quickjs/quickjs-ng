@@ -538,6 +538,23 @@ extern int qjs_aot_unit_head(uint32_t head) __attribute__((weak));
 typedef struct JSString JSString;
 typedef struct JSString JSAtomStruct;
 typedef struct JSStringRope JSStringRope;
+
+/* quickjs-large.inc: the texts whose characters can go to the host's store */
+typedef struct JSLargeEntry {
+    JSStringRope *r;
+    uint64_t *ids; /* what the store calls its blocks; NULL: they were not written */
+    uint32_t used;
+    bool fixed;    /* the host has a pointer to the characters */
+} JSLargeEntry;
+
+#define JS_LARGE_BLOCKS 4
+#define JS_LARGE_LEAST 4096                      /* bytes of a text that is worth it */
+#define JS_LARGE_BLOCK_SMALL_BELOW ((size_t)4 << 20)     /* the memory target below which blocks have 16 KB and not 64 KB */
+typedef struct JSLargeBlock {
+    JSStringRope *r; /* the text it is a part of; NULL: it is free */
+    uint8_t *data;
+    uint32_t no, used, pins;
+} JSLargeBlock;
 typedef struct JSMegaEntry JSMegaEntry;
 typedef struct JSPutAddEntry JSPutAddEntry;
 typedef struct JSPrivEntry JSPrivEntry;
@@ -1463,6 +1480,19 @@ struct JSRuntime {
         JSMemoryHandler *handler;
         void *opaque;
     } mem;
+    struct {                    /* quickjs-large.inc */
+        bool on;
+        bool all;               /* see QJS_LARGE_ALL */
+        bool full;              /* the store took no more */
+        uint8_t shift;          /* of the size of a block */
+        uint32_t count, size;
+        uint32_t clock;
+        size_t min;             /* the bytes from which on a text is on the list */
+        size_t leaving;         /* bytes that went, and may not be freed yet */
+        JSLargeEntry *tab;
+        JSLargeBlock blk[JS_LARGE_BLOCKS];
+        JSLargeStore store;
+    } large;
     /* the tables of the stack scan, see ss_take_tables */
     JSValue *ss_vec;
     uintptr_t *ss_sw;
@@ -2415,12 +2445,38 @@ typedef struct JSStringAway {
 
 struct JSStringRope {
     uint32_t len;
-    uint8_t is_wide_char; /* 0 = 8 bits, 1 = 16 bits characters */
+    uint8_t is_wide_char : 1; /* 0 = 8 bits, 1 = 16 bits characters */
+    uint8_t large : 1;        /* it is a JSLargeText */
+    uint8_t listed : 1;       /* and on the list of the texts that can go to the store */
+    uint8_t away : 1;         /* its characters are in the host's store, and left and right are undefined */
     uint8_t depth;        /* max depth of the rope tree; 0: it was made flat, and its characters are all on the left */
     uint16_t reads;       /* of single characters since it was made, see js_rope_char */
     JSValue left;
     JSValue right;        /* might be the empty string */
 };
+
+/* quickjs-large.inc: a joined string whose characters can go to the host's store */
+typedef struct JSLargeText {
+    JSStringRope r;
+    uint32_t slot; /* in the list of them */
+    JSRuntime *rt;
+} JSLargeText;
+
+/* The characters in one block, as a string */
+typedef struct JSLargePiece {
+    JSString s;
+    JSStringAway a;
+    JSLargeBlock *b;
+} JSLargePiece;
+
+static int js_large_char(JSStringRope *r, uint32_t idx);
+static JSString *js_large_piece(JSStringRope *r, uint32_t at, JSLargePiece *t);
+static inline void js_large_piece_end(JSLargePiece *t)
+{
+    if (t->b != NULL)
+        t->b->pins--;
+    t->b = NULL;
+}
 
 static __attribute__((noinline)) void *strv_other(JSString *p)
 {
@@ -4950,6 +5006,27 @@ static void js_memory_reserve_drop(JSRuntime *rt);
 static void *js_memory_none(JSRuntime *rt);
 static bool js_memory_gives(JSRuntime *rt);
 static bool js_memory_room(JSRuntime *rt, size_t size);
+static void js_large_enter(JSRuntime *rt, JSStringRope *r);
+static void js_large_gone(JSRuntime *rt, JSStringRope *r);
+static void js_large_inner(JSRuntime *rt, JSValueConst v);
+static inline bool js_large_is_flat(const JSStringRope *r);
+static inline void js_large_used(const JSStringRope *r);
+static JSValue js_large_flat(JSContext *ctx, JSStringRope *r);
+static size_t js_large_make(JSRuntime *rt, size_t want, bool parts, const JSStringRope *except);
+static size_t js_large_tight(JSRuntime *rt, size_t used, int stage);
+static void js_large_end(JSRuntime *rt);
+static JSValue js_large_sub(JSContext *ctx, JSValueConst str, uint32_t start, uint32_t end);
+static JSValue js_large_index_of(JSContext *ctx, JSValueConst str, int argc, JSValueConst *argv, bool includes);
+static JSValue js_large_text_new(JSContext *ctx, JSValue v);
+static int string_indexof(JSString *p1, JSString *p2, int from);
+static int JS_ToInt32Clamp(JSContext *ctx, int *pres, JSValueConst val, int min, int max, int min_offset);
+static JSValue js_new_string_utf8(JSContext *ctx, const char *buf, size_t buf_len);
+/* A new text on its way to the script: with a store for large ones it may become one of those. */
+static inline JSValue js_large_text(JSContext *ctx, JSValue v) { return likely(!ctx->rt->large.on) ? v : js_large_text_new(ctx, v); }
+/* Whether a text of `size` bytes is one for the store. */
+static inline bool js_large_is(const JSRuntime *rt, size_t size) { return unlikely(rt->large.on) && size >= rt->large.min; }
+static inline bool js_large_listed(JSValueConst v) { return JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE && unlikely(JS_VALUE_GET_STRING_ROPE(v)->listed); }
+static inline bool js_large_away(JSValueConst v) { return JS_VALUE_GET_TAG(v) == JS_TAG_STRING_ROPE && unlikely(JS_VALUE_GET_STRING_ROPE(v)->away); }
 #if QJS_JIT
 static void js_jit_memory_tight(JSRuntime *rt, bool tight);
 static size_t js_jit_memory_used(JSRuntime *rt);
@@ -9123,6 +9200,7 @@ void JS_FreeRuntime(JSRuntime *rt)
     }
     y_nursery_free(rt);
     js_memory_reserve_drop(rt);
+    js_large_end(rt);
 
     /* free the classes */
     for(i = 0; i < rt->class_count; i++) {
@@ -11115,6 +11193,17 @@ static bool js_rope_all_low(JSValueConst val)
         return !p->is_wide_char || js_all_low(str16(p), p->len);
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        if (unlikely(r->away)) {
+            JSLargePiece t;
+            bool low = true;
+            uint32_t at;
+
+            t.b = NULL;
+            for (at = 0; low && r->is_wide_char && at < r->len; at += t.s.len)
+                low = js_all_low(str16(js_large_piece(r, at, &t)), t.s.len);
+            js_large_piece_end(&t);
+            return low;
+        }
         return js_rope_all_low(r->left) && js_rope_all_low(r->right);
     }
 }
@@ -11159,6 +11248,16 @@ static void js_rope_hash_add(JSRopeHash *t, JSValueConst val)
         }
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        if (unlikely(r->away)) {
+            JSLargePiece piece;
+            uint32_t at;
+
+            piece.b = NULL;
+            for (at = 0; at < r->len; at += piece.s.len)
+                js_rope_hash_add(t, JS_MKPTR(JS_TAG_STRING, js_large_piece(r, at, &piece)));
+            js_large_piece_end(&piece);
+            return;
+        }
         js_rope_hash_add(t, r->left);
         js_rope_hash_add(t, r->right);
     }
@@ -11724,7 +11823,7 @@ JSAtom JS_NewAtomLen(JSContext *ctx, const char *str, size_t len)
                 return atom;
         }
     }
-    val = JS_NewStringLen(ctx, str, len);
+    val = js_new_string_utf8(ctx, str, len);
     if (JS_IsException(val))
         return JS_ATOM_NULL;
     return JS_NewAtomStr(ctx, JS_VALUE_GET_STRING(val));
@@ -12495,6 +12594,9 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
     if (len == 1)
         return js_new_string_char(ctx, string_get(p, start));
     if (len > (JS_STRING_SLICE_LEN_MAX >> p->is_wide_char)) {
+        /* a small part of a text that may go to the store must not keep it here */
+        if (js_large_is(ctx->rt, (size_t)p->len << p->is_wide_char) && len <= p->len / 4)
+            return p->is_wide_char ? js_new_string16_len(ctx, str16(p) + start, len) : js_new_string8_len(ctx, (const char *)str8(p) + start, len);
         if (p->kind == JS_STRING_KIND_SLICE) {
             slice = (void *)&p[1];
             p = slice->parent;
@@ -12890,6 +12992,17 @@ static int string_buffer_concat_value(StringBuffer *s, JSValueConst v)
     if (tag == JS_TAG_STRING_ROPE) {
         /* recursively concatenate rope children */
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
+        if (unlikely(r->away)) {
+            JSLargePiece t;
+            uint32_t at;
+
+            t.b = NULL;
+            res = 0;
+            for (at = 0; res == 0 && at < r->len; at += t.s.len)
+                res = string_buffer_concat(s, js_large_piece(r, at, &t), 0, t.s.len);
+            js_large_piece_end(&t);
+            return res;
+        }
         if (string_buffer_concat_value(s, r->left))
             return -1;
         return string_buffer_concat_value(s, r->right);
@@ -13010,6 +13123,11 @@ static JSValue string_buffer_end(StringBuffer *s)
 /* create a string from a UTF-8 buffer */
 JSValue JS_NewStringLen(JSContext *ctx, const char *buf, size_t buf_len)
 {
+    return js_large_text(ctx, js_new_string_utf8(ctx, buf, buf_len));
+}
+
+static JSValue js_new_string_utf8(JSContext *ctx, const char *buf, size_t buf_len)
+{
     JSString *str;
     size_t len;
     int kind;
@@ -13063,7 +13181,7 @@ JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
     if (unlikely(!str))
         return JS_EXCEPTION;
     memcpy(str16(str), buf, len * sizeof(*buf));
-    return JS_MKPTR(JS_TAG_STRING, str);
+    return js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, str));
 }
 
 JSValue JS_NewStringExternal(JSContext *ctx, const char *buf, size_t len, JSFreeStringDataFunc *free_func, void *opaque)
@@ -13456,6 +13574,8 @@ static int string_rope_get(JSValueConst val, uint32_t idx)
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
         uint32_t len;
+        if (unlikely(r->away))
+            return js_large_char(r, idx);
         if (JS_VALUE_GET_TAG(r->left) == JS_TAG_STRING)
             len = JS_VALUE_GET_STRING(r->left)->len;
         else
@@ -13470,20 +13590,38 @@ static int string_rope_get(JSValueConst val, uint32_t idx)
 typedef struct {
     JSValueConst stack[JS_STRING_ROPE_MAX_DEPTH];
     int stack_len;
+    JSStringRope *away; /* the part that is read from the store, and how far */
+    uint32_t away_at;
+    JSLargePiece piece;
 } JSStringRopeIter;
 
 static void string_rope_iter_init(JSStringRopeIter *s, JSValueConst val)
 {
     s->stack_len = 0;
     s->stack[s->stack_len++] = val;
+    s->away = NULL;
+    s->piece.b = NULL;
 }
+/* to be called unless the last string was returned already */
+static inline void string_rope_iter_end(JSStringRopeIter *s) { js_large_piece_end(&s->piece); }
 
-/* iterate thru a rope and return the strings in order */
+/* iterate thru a rope and return the strings in order. A string that comes from the store is valid until the next call. */
 static JSString *string_rope_iter_next(JSStringRopeIter *s)
 {
     JSValueConst val;
     JSStringRope *r;
 
+    if (unlikely(s->away != NULL)) {
+ away:
+        if (s->away_at < s->away->len) {
+            JSString *p = js_large_piece(s->away, s->away_at, &s->piece);
+
+            s->away_at += p->len;
+            return p;
+        }
+        js_large_piece_end(&s->piece);
+        s->away = NULL;
+    }
     if (s->stack_len == 0)
         return NULL;
     val = s->stack[--s->stack_len];
@@ -13491,6 +13629,11 @@ static JSString *string_rope_iter_next(JSStringRopeIter *s)
         if (JS_VALUE_GET_TAG(val) == JS_TAG_STRING)
             return JS_VALUE_GET_STRING(val);
         r = JS_VALUE_GET_STRING_ROPE(val);
+        if (unlikely(r->away)) {
+            s->away = r;
+            s->away_at = 0;
+            goto away;
+        }
         assert(s->stack_len < JS_STRING_ROPE_MAX_DEPTH);
         s->stack[s->stack_len++] = r->right;
         val = r->left;
@@ -13542,7 +13685,7 @@ static int js_string_rope_compare(JSValueConst op1,
         l = min_uint32(l, len);
         res = js_string_memcmp_pos(p1, pos1, p2, pos2, l);
         if (res != 0)
-            return res;
+            goto done;
         len -= l;
         pos1 += l;
         if (pos1 >= p1->len) {
@@ -13562,6 +13705,9 @@ static int js_string_rope_compare(JSValueConst op1,
         res = -1;
     else
         res = 1;
+ done:
+    string_rope_iter_end(&it1);
+    string_rope_iter_end(&it2);
     return res;
 }
 
@@ -13574,6 +13720,7 @@ static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
 {
     uint32_t len;
     int is_wide_char, depth;
+    bool large;
     JSStringRope *r;
     JSValue res;
     if (JS_VALUE_GET_TAG(op1) == JS_TAG_STRING) {
@@ -13602,16 +13749,24 @@ static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
         JS_ThrowRangeError(ctx, "invalid string length");
         goto fail;
     }
-    r = js_malloc(ctx, sizeof(*r));
+    large = js_large_is(ctx->rt, (size_t)len << is_wide_char);
+    r = js_malloc(ctx, large ? sizeof(JSLargeText) : sizeof(*r));
     if (!r)
         goto fail;
     JS_REF_COUNT(r) = 1;
     r->len = len;
     r->is_wide_char = is_wide_char;
+    r->large = large;
+    r->listed = r->away = 0;
     r->depth = depth + 1;
     r->reads = 0;
     r->left = op1;
     r->right = op2;
+    if (large) {
+        js_large_inner(ctx->rt, op1);
+        js_large_inner(ctx->rt, op2);
+        js_large_enter(ctx->rt, r);
+    }
     res = JS_MKPTR(JS_TAG_STRING_ROPE, r);
     if (r->depth > JS_STRING_ROPE_MAX_DEPTH) {
         JSValue res2;
@@ -13664,11 +13819,10 @@ typedef struct JSRopePieces {
 /* Puts a string into the buckets. */
 static int js_rope_add_piece(JSContext *ctx, JSValue *buckets, JSValueConst val)
 {
-    JSString *p = JS_VALUE_GET_STRING(val);
     uint32_t len, i;
     JSValue a, b;
 
-    len = p->len;
+    len = string_rope_get_len(val);
     if (len == 0)
         return 0; /* nothing to do */
     /* find the bucket i so that rope_bucket_len[i] <= len <
@@ -13752,6 +13906,8 @@ static int js_rebalance_string_rope_rec(JSContext *ctx, JSRopePieces *s, JSValue
         s->len += len;
     } else {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(val);
+        if (unlikely(r->away || (r->listed && js_large_is_flat(r))))
+            return js_rope_flush(ctx, s) || js_rope_add_piece(ctx, s->buckets, val) ? -1 : 0;     /* it can go to the store by itself: one piece */
         if (js_rebalance_string_rope_rec(ctx, s, r->left))
             return -1;
         if (js_rebalance_string_rope_rec(ctx, s, r->right))
@@ -13809,6 +13965,11 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
     JSValue ret;
 
     r = JS_VALUE_GET_STRING_ROPE(rope);
+    if (unlikely(r->listed)) {
+        ret = js_large_flat(ctx, r);
+        if (!JS_IsUninitialized(ret))
+            return ret;
+    }
     /* check whether it is already linearized */
     if (JS_VALUE_GET_TAG(r->right) == JS_TAG_STRING &&
         JS_VALUE_GET_STRING(r->right)->len == 0) {
@@ -13829,7 +13990,9 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
         JS_FreeValue(ctx, r->right);
         r->left = js_dup(ret);
         r->right = JS_AtomToString(ctx, JS_ATOM_empty_string);
-        r->depth = 0;
+        if (unlikely(r->large) && !r->listed && ctx->rt->large.on)
+            js_large_enter(ctx->rt, r);
+        r->depth = r->listed;   /* the characters of one that is on the list can go: whoever reads them without a count may not take them from here */
     }
     return ret;
  fail:
@@ -13842,6 +14005,13 @@ static int js_rope_char(JSContext *ctx, JSValueConst rope, uint32_t idx)
 {
     JSStringRope *r = JS_VALUE_GET_STRING_ROPE(rope);
 
+    if (unlikely(r->listed)) {
+        js_large_used(r);
+        if (r->away)
+            return js_large_char(r, idx);
+        if (js_large_is_flat(r))
+            return string_get(JS_VALUE_GET_STRING(r->left), idx);
+    }
     if (r->depth != 0) {
         if (r->reads != UINT16_MAX)
             r->reads++;
@@ -14007,7 +14177,8 @@ static JSValue JS_ConcatStringTo(JSContext *ctx, JSValue op1, JSValue op2, JSStr
                 JSStringRope *r1;
                 r1 = JS_VALUE_GET_STRING_ROPE(op1);
                 if (JS_VALUE_GET_TAG(r1->right) == JS_TAG_STRING &&
-                    JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN) {
+                    JS_VALUE_GET_STRING(r1->right)->len <= JS_STRING_ROPE_SHORT_LEN &&
+                    likely(!r1->listed || !js_large_is_flat(r1))) {     /* two would have its characters, and none could give them up */
                     JSValue val, ret;
                     val = JS_ConcatString2(ctx, js_dup(r1->right), op2, NULL);
                     if (JS_IsException(val)) {
@@ -19757,6 +19928,8 @@ static void js_free_value_rt_slow(JSRuntime *rt, JSValue v)
     case JS_TAG_STRING_ROPE:
         {
             JSStringRope *p = JS_VALUE_GET_STRING_ROPE(v);
+            if (unlikely(p->listed))
+                js_large_gone(rt, p);
             JS_FreeValueRT(rt, p->left);
             JS_FreeValueRT(rt, p->right);
             js_free_rt(rt, p);
@@ -21491,6 +21664,7 @@ static no_inline void js_gc_in_one(JSRuntime *rt)
 }
 
 #include "quickjs-mem-target.inc"
+#include "quickjs-large.inc"
 
 /* The collection at a safepoint, with the registers pinned and the parked values drained by the caller (js_drc_reconcile). */
 static void js_gc_auto_pinned(JSRuntime *rt)
@@ -34277,6 +34451,8 @@ static int js_accum_append(JSContext *ctx, JSValue *pslot,
     nlen = p1->len + p2->len;
     need = sizeof(*p1) + ((size_t)nlen << p1->is_wide_char) + 1 -
            p1->is_wide_char;
+    if (js_large_is(ctx->rt, need))
+        return 0;                       /* a joined string can go to the store */
     if (js_malloc_usable_size(ctx, p1) >= need) {
         p1->hash_next = 0; /* the cached Map hash (map_hash_string) */
         if (p1->is_wide_char) {
@@ -41621,6 +41797,10 @@ static int regvm_accum_append_u(JSContext *ctx, struct JSRegRun *f, JSFunctionBy
     }
     nlen = p1->len + (uint32_t)l2;
     need = ((size_t)nlen << p1->is_wide_char) + 1 - p1->is_wide_char;
+    if (js_large_is(ctx->rt, need)) {
+        ACC_WHY(AC_TOOLONG);
+        return 0;                       /* a joined string can go to the store */
+    }
     if (regvm_accum_room(ctx, p1) >= need) {   /* drops a cached Map hash */
         /* p1 is a normal string: its characters follow the header */
         if (p1->is_wide_char) {
@@ -121635,7 +121815,7 @@ static JSValue js_array_join_strings(JSContext *ctx, JSObject *ap, int64_t n, JS
     }
     if (!wide)
         str8(str)[pos] = '\0';
-    return JS_MKPTR(JS_TAG_STRING, str);
+    return js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, str));
 }
 
 typedef struct JSJoining {
@@ -121698,7 +121878,7 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
             }
             JS_FreeValue(ctx, sep);
             JS_FreeValue(ctx, obj);
-            return string_buffer_end(b);
+            return js_large_text(ctx, string_buffer_end(b));
         }
     }
 #endif
@@ -121733,7 +121913,7 @@ static JSValue js_array_join(JSContext *ctx, JSValueConst this_val,
     ctx->rt->joining = self.prev;
     JS_FreeValue(ctx, sep);
     JS_FreeValue(ctx, obj);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail_joining:
     ctx->rt->joining = self.prev;
@@ -124518,7 +124698,7 @@ static JSValue js_iterator_proto_join(JSContext *ctx, JSValueConst this_val,
     }
     JS_FreeValue(ctx, method);
     JS_FreeValue(ctx, sep);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 close:
     JS_IteratorClose(ctx, this_val, /*is_exception_pending*/true);
@@ -125609,6 +125789,8 @@ static JSValue js_string_constructor(JSContext *ctx, JSValueConst new_target,
             JSAtomStruct *p = JS_VALUE_GET_PTR(argv[0]);
             val = JS_ConcatString3(ctx, "Symbol(", JS_AtomToString(ctx, js_get_atom_index(ctx->rt, p)), ")");
         } else {
+            if (JS_IsUndefined(new_target) && js_large_listed(argv[0]))
+                return js_dup(argv[0]);
             val = JS_ToString(ctx, argv[0]);
         }
         if (JS_IsException(val))
@@ -125669,7 +125851,7 @@ static JSValue js_string_fromCharCode(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
     }
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 }
 
 static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
@@ -125712,7 +125894,7 @@ static JSValue js_string_fromCodePoint(JSContext *ctx, JSValueConst this_val,
         if (string_buffer_putc(b, c))
             goto fail;
     }
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
  range_error:
     JS_THROW_V8(ctx, RANGE, "invalid code point", "Invalid code point {a}", JS_IsNumber(argv[i]) ? argv[i] : safe_const(js_float64(d)), JS_UNDEFINED);
@@ -125752,7 +125934,7 @@ static JSValue js_string_raw(JSContext *ctx, JSValueConst this_val,
     }
     JS_FreeValue(ctx, cooked);
     JS_FreeValue(ctx, raw);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 exception:
     JS_FreeValue(ctx, cooked);
@@ -125785,30 +125967,45 @@ JSValue js_string_codePointRange(JSContext *ctx, JSValueConst this_val,
     for(i = start; i < end; i++) {
         string_buffer_putc(b, i);
     }
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
+}
+
+/* The text of `this`, for functions that read a few characters or a part: one that can be in the store stays as it is. */
+static JSValue js_this_text(JSContext *ctx, JSValueConst this_val)
+{
+    return js_large_listed(this_val) ? js_dup(this_val) : JS_ToStringCheckObject(ctx, this_val);
+}
+static int js_text_char(JSContext *ctx, JSValueConst str, uint32_t idx)
+{
+    return likely(JS_VALUE_GET_TAG(str) == JS_TAG_STRING) ? string_get(JS_VALUE_GET_STRING(str), idx) : js_rope_char(ctx, str, idx);
+}
+static JSValue js_sub_text(JSContext *ctx, JSValueConst str, int start, int end)
+{
+    if (unlikely(JS_VALUE_GET_TAG(str) != JS_TAG_STRING))
+        return js_large_sub(ctx, str, start, max_int(end, start));
+    return js_large_text(ctx, js_sub_string(ctx, JS_VALUE_GET_STRING(str), start, end));
 }
 
 static JSValue js_string_at(JSContext *ctx, JSValueConst this_val,
                             int argc, JSValueConst *argv)
 {
     JSValue val, ret;
-    JSString *p;
-    int idx, c;
+    int idx, c, len;
 
-    val = JS_ToStringCheckObject(ctx, this_val);
+    val = js_this_text(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    p = JS_VALUE_GET_STRING(val);
+    len = (int)string_rope_get_len(val);
     if (JS_ToInt32Sat(ctx, &idx, argv[0])) {
         JS_FreeValue(ctx, val);
         return JS_EXCEPTION;
     }
     if (idx < 0)
-        idx = p->len + idx;
-    if (idx < 0 || idx >= p->len) {
+        idx = len + idx;
+    if (idx < 0 || idx >= len) {
         ret = JS_UNDEFINED;
     } else {
-        c = string_get(p, idx);
+        c = js_text_char(ctx, val, idx);
         ret = js_new_string_char(ctx, c);
     }
     JS_FreeValue(ctx, val);
@@ -125820,7 +126017,7 @@ static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val,
 {
     JSValue val, ret;
     JSString *p;
-    int idx, c;
+    int idx, c, len;
 
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_STRING &&
         JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT) {
@@ -125830,18 +126027,18 @@ static JSValue js_string_charCodeAt(JSContext *ctx, JSValueConst this_val,
         return JS_NAN;
     }
 
-    val = JS_ToStringCheckObject(ctx, this_val);
+    val = js_this_text(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    p = JS_VALUE_GET_STRING(val);
+    len = (int)string_rope_get_len(val);
     if (JS_ToInt32Sat(ctx, &idx, argv[0])) {
         JS_FreeValue(ctx, val);
         return JS_EXCEPTION;
     }
-    if (idx < 0 || idx >= p->len) {
+    if (idx < 0 || idx >= len) {
         ret = JS_NAN;
     } else {
-        c = string_get(p, idx);
+        c = js_text_char(ctx, val, idx);
         ret = js_int32(c);
     }
     JS_FreeValue(ctx, val);
@@ -125853,7 +126050,7 @@ static JSValue js_string_charAt(JSContext *ctx, JSValueConst this_val,
 {
     JSValue val, ret;
     JSString *p;
-    int idx, c;
+    int idx, c, len;
 
     if (JS_VALUE_GET_TAG(this_val) == JS_TAG_STRING &&
         JS_VALUE_GET_TAG(argv[0]) == JS_TAG_INT) {
@@ -125864,18 +126061,18 @@ static JSValue js_string_charAt(JSContext *ctx, JSValueConst this_val,
         return js_empty_string(ctx->rt);
     }
 
-    val = JS_ToStringCheckObject(ctx, this_val);
+    val = js_this_text(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    p = JS_VALUE_GET_STRING(val);
+    len = (int)string_rope_get_len(val);
     if (JS_ToInt32Sat(ctx, &idx, argv[0])) {
         JS_FreeValue(ctx, val);
         return JS_EXCEPTION;
     }
-    if (idx < 0 || idx >= p->len) {
+    if (idx < 0 || idx >= len) {
         ret = js_empty_string(ctx->rt);
     } else {
-        c = string_get(p, idx);
+        c = js_text_char(ctx, val, idx);
         ret = js_new_string_char(ctx, c);
     }
     JS_FreeValue(ctx, val);
@@ -125886,21 +126083,26 @@ static JSValue js_string_codePointAt(JSContext *ctx, JSValueConst this_val,
                                      int argc, JSValueConst *argv)
 {
     JSValue val, ret;
-    JSString *p;
-    int idx, c;
+    int idx, c, len;
 
-    val = JS_ToStringCheckObject(ctx, this_val);
+    val = js_this_text(ctx, this_val);
     if (JS_IsException(val))
         return val;
-    p = JS_VALUE_GET_STRING(val);
+    len = (int)string_rope_get_len(val);
     if (JS_ToInt32Sat(ctx, &idx, argv[0])) {
         JS_FreeValue(ctx, val);
         return JS_EXCEPTION;
     }
-    if (idx < 0 || idx >= p->len) {
+    if (idx < 0 || idx >= len) {
         ret = JS_UNDEFINED;
     } else {
-        c = string_getc(p, &idx);
+        c = js_text_char(ctx, val, idx);
+        if (is_hi_surrogate(c) && idx + 1 < len) {
+            int c1 = js_text_char(ctx, val, idx + 1);
+
+            if (is_lo_surrogate(c1))
+                c = from_surrogate(c, c1);
+        }
         ret = js_int32(c);
     }
     JS_FreeValue(ctx, val);
@@ -126117,6 +126319,8 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
             return js_int32(string_indexof_char(p, string_get(p1, 0), pos));
         return js_int32(p1->len <= p->len - pos ? string_indexof(p, p1, pos) : -1);
     }
+    if (!lastIndexOf && js_large_away(this_val))
+        return js_large_index_of(ctx, this_val, argc, argv, false);
     str = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
         return str;
@@ -126207,7 +126411,7 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
             return js_bool(string_indexof(p, p1, 0) >= 0);
         return js_bool(!string_cmp(p, p1, magic == 2 ? p->len - p1->len : 0, 0, p1->len));
     }
-    str = JS_ToStringCheckObject(ctx, this_val);
+    str = js_large_away(this_val) && magic == 0 ? js_dup(this_val) : JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
         return str;
     ret = js_is_regexp(ctx, argv[0]);
@@ -126215,6 +126419,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
         if (ret > 0)
             JS_THROW_V8(ctx, TYPE, "regexp not supported", "First argument to {m} must not be a regular expression", JS_UNDEFINED, JS_UNDEFINED);
         goto fail;
+    }
+    if (magic == 0 && js_large_away(this_val)) {
+        JS_FreeValue(ctx, str);
+        return js_large_index_of(ctx, this_val, argc, argv, true);
     }
     v = JS_ToString(ctx, argv[0]);
     if (JS_IsException(v))
@@ -127006,7 +127214,7 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, search_str);
             JS_FreeValue(ctx, replaceValue_str);
             JS_FreeValue(ctx, str);
-            return repl_str;
+            return js_large_text(ctx, repl_str);
         }
     }
     string_buffer_init(ctx, b, 0);
@@ -127061,7 +127269,7 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
     JS_FreeValue(ctx, search_str);
     JS_FreeValue(ctx, replaceValue_str);
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 exception:
     string_buffer_free(b);
@@ -127334,20 +127542,19 @@ static JSValue js_string_substring(JSContext *ctx, JSValueConst this_val,
                                    int argc, JSValueConst *argv)
 {
     JSValue str, ret;
-    int a, b, start, end;
-    JSString *p;
+    int a, b, start, end, len;
 
-    str = JS_ToStringCheckObject(ctx, this_val);
+    str = js_this_text(ctx, this_val);
     if (JS_IsException(str))
         return str;
-    p = JS_VALUE_GET_STRING(str);
-    if (JS_ToInt32Clamp(ctx, &a, argv[0], 0, p->len, 0)) {
+    len = (int)string_rope_get_len(str);
+    if (JS_ToInt32Clamp(ctx, &a, argv[0], 0, len, 0)) {
         JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
     }
-    b = p->len;
+    b = len;
     if (!JS_IsUndefined(argv[1])) {
-        if (JS_ToInt32Clamp(ctx, &b, argv[1], 0, p->len, 0)) {
+        if (JS_ToInt32Clamp(ctx, &b, argv[1], 0, len, 0)) {
             JS_FreeValue(ctx, str);
             return JS_EXCEPTION;
         }
@@ -127359,7 +127566,7 @@ static JSValue js_string_substring(JSContext *ctx, JSValueConst this_val,
         start = b;
         end = a;
     }
-    ret = js_sub_string(ctx, p, start, end);
+    ret = js_sub_text(ctx, str, start, end);
     JS_FreeValue(ctx, str);
     return ret;
 }
@@ -127369,13 +127576,11 @@ static JSValue js_string_substr(JSContext *ctx, JSValueConst this_val,
 {
     JSValue str, ret;
     int a, len, n;
-    JSString *p;
 
-    str = JS_ToStringCheckObject(ctx, this_val);
+    str = js_this_text(ctx, this_val);
     if (JS_IsException(str))
         return str;
-    p = JS_VALUE_GET_STRING(str);
-    len = p->len;
+    len = (int)string_rope_get_len(str);
     if (JS_ToInt32Clamp(ctx, &a, argv[0], 0, len, len)) {
         JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
@@ -127387,7 +127592,7 @@ static JSValue js_string_substr(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
     }
-    ret = js_sub_string(ctx, p, a, a + n);
+    ret = js_sub_text(ctx, str, a, a + n);
     JS_FreeValue(ctx, str);
     return ret;
 }
@@ -127397,13 +127602,11 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
 {
     JSValue str, ret;
     int len, start, end;
-    JSString *p;
 
-    str = JS_ToStringCheckObject(ctx, this_val);
+    str = js_this_text(ctx, this_val);
     if (JS_IsException(str))
         return str;
-    p = JS_VALUE_GET_STRING(str);
-    len = p->len;
+    len = (int)string_rope_get_len(str);
     if (JS_ToInt32Clamp(ctx, &start, argv[0], 0, len, len)) {
         JS_FreeValue(ctx, str);
         return JS_EXCEPTION;
@@ -127415,7 +127618,7 @@ static JSValue js_string_slice(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
     }
-    ret = js_sub_string(ctx, p, start, max_int(end, start));
+    ret = js_sub_text(ctx, str, start, max_int(end, start));
     JS_FreeValue(ctx, str);
     return ret;
 }
@@ -127501,7 +127704,7 @@ static JSValue js_string_pad(JSContext *ctx, JSValueConst this_val,
     }
     JS_FreeValue(ctx, v);
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail:
     string_buffer_free(b);
@@ -127562,7 +127765,7 @@ static JSValue js_string_repeat(JSContext *ctx, JSValueConst this_val,
         string_buffer_repeat(b, p, n * len);
     }
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail:
     JS_FreeValue(ctx, str);
@@ -127590,7 +127793,7 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
         while (b > a && lre_is_space(string_get(p, b - 1)))
             b--;
     }
-    ret = js_sub_string(ctx, p, a, b);
+    ret = js_large_text(ctx, js_sub_string(ctx, p, a, b));
     JS_FreeValue(ctx, str);
     return ret;
 }
@@ -127795,7 +127998,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
         }
     }
     JS_FreeValue(ctx, val);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
  fail:
     JS_FreeValue(ctx, val);
     string_buffer_free(b);
@@ -127826,7 +128029,7 @@ static JSValue JS_NewUTF32String(JSContext *ctx, const uint32_t *buf, int len)
         if (string_buffer_putc(b, buf[i]))
             goto fail;
     }
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
  fail:
     string_buffer_free(b);
     return JS_EXCEPTION;
@@ -131511,7 +131714,7 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         js_copy_short(w, str8(sp) + next, (size_t)(sp->len - next));
         w[sp->len - next] = 0;
         js_re_matches_free(&m);
-        return JS_MKPTR(JS_TAG_STRING, out);
+        return js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, out));
     }
     js_site_init(&site, rep, JS_UNDEFINED, ncap + 2);
     /* the pieces that stay are most of the result as a rule, and what is put in is somewhat longer than what it stands for */
@@ -131570,7 +131773,7 @@ static JSValue js_regexp_replace_fast(JSContext *ctx, JSObject *rxo,
         }
     }
     string_buffer_concat(b, sp, next, sp->len);
-    res = string_buffer_end(b);
+    res = js_large_text(ctx, string_buffer_end(b));
     goto done;
 fail:
     string_buffer_free(b);
@@ -132734,7 +132937,7 @@ static JSValue js_regexp_Symbol_replace_body(JSContext *ctx, JSValueConst this_v
         }
     }
     string_buffer_concat(b, sp, nextSourcePosition, sp->len);
-    res = string_buffer_end(b);
+    res = js_large_text(ctx, string_buffer_end(b));
     goto done1;
 
 exception:
@@ -134093,7 +134296,7 @@ static int json_fast_value(JSParseState *s, const uint8_t **pp, int depth, JSVal
         if (json_parse_string(s, &p))
             return -1;
         /* the string moves out of the token */
-        *out = s->token.u.str.str;
+        *out = js_large_text(s->ctx, s->token.u.str.str);
         s->token.val = ' ';
         *pp = p;
         return 0;
@@ -134206,7 +134409,7 @@ static int json_fast_value(JSParseState *s, const uint8_t **pp, int depth, JSVal
                                     q++;
                                     if (json_parse_string(s, &q))
                                         goto obj_fail;
-                                    prop_val = s->token.u.str.str;
+                                    prop_val = js_large_text(s->ctx, s->token.u.str.str);
                                     s->token.val = ' ';
                                     break;
                                 case '-': case '0': case '1': case '2': case '3': case '4':
@@ -135654,7 +135857,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     if (js_json_to_str(ctx, jsc, wrapper, val, jsc->empty))
         goto exception;
 
-    ret = string_buffer_end(jsc->b);
+    ret = js_large_text(ctx, string_buffer_end(jsc->b));
     goto done;
 
 exception:
@@ -142740,7 +142943,7 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
         string_buffer_putc(b, c);
     }
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail:
     JS_FreeValue(ctx, str);
@@ -142840,7 +143043,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
         }
     }
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail:
     JS_FreeValue(ctx, str);
@@ -142871,7 +143074,7 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
         }
     }
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 }
 
 static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
@@ -142906,7 +143109,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
         string_buffer_putc16(b, c);
     }
     JS_FreeValue(ctx, str);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 }
 
 /* global object */
@@ -147238,7 +147441,7 @@ static JSValue js_typed_array_join(JSContext *ctx, JSValueConst this_val,
     }
 
     JS_FreeValue(ctx, sep);
-    return string_buffer_end(b);
+    return js_large_text(ctx, string_buffer_end(b));
 
 fail:
     string_buffer_free(b);
@@ -151043,7 +151246,7 @@ static JSValue js_btoa(JSContext *ctx, JSValueConst this_val,
     written = b64_encode(in8, len, (char *)outp, b64_enc);
     outp[written] = '\0';
     ostr->len = out_len;
-    ret = JS_MKPTR(JS_TAG_STRING, ostr);
+    ret = js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, ostr));
 fail:
     if (tmp)
         js_free(ctx, tmp);
@@ -151120,7 +151323,7 @@ static JSValue js_atob(JSContext *ctx, JSValueConst this_val,
     }
     outp[out_len] = '\0';
     ostr->len = out_len;
-    ret = JS_MKPTR(JS_TAG_STRING, ostr);
+    ret = js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, ostr));
 fail:
     if (tmp)
         js_free(ctx, tmp);
@@ -151545,7 +151748,7 @@ static JSValue js_uint8array_to_base64(JSContext *ctx, JSValueConst this_val,
     dst[written] = '\0';
 
     ostr->len = written;
-    return JS_MKPTR(JS_TAG_STRING, ostr);
+    return js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, ostr));
 }
 
 /* Uint8Array.prototype.toHex() */
@@ -151573,7 +151776,7 @@ static JSValue js_uint8array_to_hex(JSContext *ctx, JSValueConst this_val,
 
     u8a_hex_encode(data, len, (char *)str8(ostr));
     str8(ostr)[out_len] = '\0';
-    return JS_MKPTR(JS_TAG_STRING, ostr);
+    return js_large_text(ctx, JS_MKPTR(JS_TAG_STRING, ostr));
 }
 
 /* Memory for bytes whose number is known only once they are written. A large one becomes the array's own, a small one is copied into it. */

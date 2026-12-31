@@ -36,6 +36,7 @@ Files named `.mjs` run as ES modules. For other files `qjs` looks at the code: a
 | `--seed N` | Start value for `Math.random()`, to get the same numbers in every run |
 | `--memory-limit N` | Memory limit in KB |
 | `--memory-target N` | [Memory target](../performance/memory#a-memory-target-js_setmemorytarget) in KB |
+| `--large-store N` | Near the memory target, strings of `N` bytes and more leave the engine's memory for memory of the shell. This is for tests of [a store for large strings](../performance/memory#a-store-for-large-strings-js_setlargestore) |
 | `--stack-size N` | Stack limit in KB |
 | `--cpu-prof FILE` | Record a CPU profile (`.cpuprofile`) |
 | `--cpu-prof-interval N` | Time between two samples in microseconds. Default: `1000` |

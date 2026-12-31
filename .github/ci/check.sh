@@ -26,6 +26,8 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
     run "memory target" memory_target
     # in one region, and no request to the system from the VM for small devices
     case $name in stack|stack-options) run "fixed memory" "$b/fixed-memory-test$exe" 1024 none;; *) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; esac
+    # texts that are moved to a store and back: under pressure, and with QJS_ENV_VARS each at every occasion
+    run "large strings in a store" env QJS_LARGE_ALL=1 "$b/qjs$exe" --memory-target 3000000 --large-store 4096 tests/large-strings.js
     run "waits of threads" "$b/qjs$exe" tests/atomics-wait-async.js
     [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }

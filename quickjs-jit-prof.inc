@@ -134,7 +134,7 @@ static int prof_elem(JSContext *ctx, JSValue o, JSValue k, const JSValue *v, int
         *cls = JJ_FB_STRING;
         return ik && i >= JS_VALUE_GET_STRING(o)->len ? r | JF_BOUNDS : r;
     }
-    if (JS_VALUE_GET_TAG(o) == JS_TAG_STRING_ROPE && v == NULL && JS_VALUE_GET_STRING_ROPE(o)->len <= 512) {
+    if (JS_VALUE_GET_TAG(o) == JS_TAG_STRING_ROPE && v == NULL && JS_VALUE_GET_STRING_ROPE(o)->len <= 512 && !JS_VALUE_GET_STRING_ROPE(o)->listed) {
         *cls = JJ_FB_STRING;
         return ik && i >= JS_VALUE_GET_STRING_ROPE(o)->len ? r | JF_BOUNDS : r;
     }

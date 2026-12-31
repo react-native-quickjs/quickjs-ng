@@ -475,6 +475,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_SetJITMode`](./jit#JS_SetJITMode) | Sets how much the JIT does. |
 | [`JS_SetJITProfile`](./jit#JS_SetJITProfile) | Gives a runtime the profile of an earlier run. |
 | [`JS_SetJSONLazyEnabled`](./runtime#JS_SetJSONLazyEnabled) | Does nothing. |
+| [`JS_SetLargeStore`](./runtime#JS_SetLargeStore) | Gives large strings a place outside of the memory, for when it runs short. |
 | [`JS_SetLength`](./objects#JS_SetLength) | Assigns to the `length` property. |
 | [`JS_SetMaxStackSize`](./runtime#JS_SetMaxStackSize) | Sets how much of the C stack JavaScript may use. |
 | [`JS_SetMemoryHandler`](./runtime#JS_SetMemoryHandler) | Sets a function that is asked when memory runs out. |

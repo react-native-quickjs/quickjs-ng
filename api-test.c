@@ -5036,9 +5036,133 @@ static void large_objects_growing(void)
     }
 }
 
+/* What JS_SetLargeStore gives the engine to keep: blocks with a number, their bytes changed so that reading them back is seen. */
+typedef struct { uint8_t *p[4096]; size_t size[4096]; uint32_t n, live, gets, room; bool broken; } TextStore;
+
+static int text_put(void *opaque, const void *data, size_t size, uint64_t *id)
+{
+    TextStore *s = opaque;
+    uint32_t i;
+    size_t k;
+
+    if (s->live >= s->room)
+        return -1;
+    for (i = 0; s->p[i] != NULL; i++) {}
+    assert(i < countof(s->p));
+    s->p[i] = malloc(size);
+    s->size[i] = size;
+    for (k = 0; k < size; k++)
+        s->p[i][k] = ((const uint8_t *)data)[k] ^ 0x5a;
+    s->n++;
+    s->live++;
+    *id = i;
+    return 0;
+}
+static int text_get(void *opaque, uint64_t id, size_t offset, void *data, size_t size)
+{
+    TextStore *s = opaque;
+    size_t k;
+
+    assert(s->p[id] != NULL && offset + size <= s->size[id]);
+    for (k = 0; k < size; k++)
+        ((uint8_t *)data)[k] = s->p[id][offset + k] ^ 0x5a;
+    s->gets++;
+    return s->broken ? -1 : 0;
+}
+static void text_drop(void *opaque, uint64_t id)
+{
+    TextStore *s = opaque;
+
+    assert(s->p[id] != NULL);
+    free(s->p[id]);
+    s->p[id] = NULL;
+    s->live--;
+}
+
+/* More text than the memory target has room for, in a store of the host */
+static void large_store(void)
+{
+    /* twenty texts of a megabyte, made in several ways, one of them with wide characters */
+    static const char make[] =
+        "globalThis.sum = s => { let h = 0; for (let i = 0; i < s.length; i += 997) h = (h * 31 + s.charCodeAt(i)) | 0; return h };"
+        "globalThis.texts = []; globalThis.sums = [];"
+        "for (let i = 0; i < 20; i++) {"
+        "  let c = 'text ' + i + ' of twenty, ', s, n = 1 << 20;"
+        "  if (i % 4 === 0) s = c.repeat(n / c.length + 1).slice(0, n);"
+        "  else if (i % 4 === 1) { s = ''; while (s.length < n) s += c + s.length; }"
+        "  else if (i % 4 === 2) s = Array(n / c.length + 1 | 0).fill(c).join('-');"
+        "  else s = c.padEnd(n >> 1, i === 3 ? '\\u0416' + c : 'x' + c);"
+        "  texts.push(s); sums.push(sum(s));"
+        "}";
+    static const char check[] =
+        "{ let bad = 0;"
+        "for (let turn = 0; turn < 2; turn++) for (let i = 0; i < 20; i++) {"
+        "  let s = texts[i], n = s.length, c = 'text ' + i + ' of twenty, ';"
+        "  if (sum(s) !== sums[i]) bad |= 1;"
+        "  if (!s.startsWith(c)) bad |= 2;"
+        "  if (s.slice(70000, 70100) !== s.substring(70000, 70050) + s.substr(70050, 50)) bad |= 4;"
+        "  for (let k = 65536 - 20, w; k < 65536 + 4; k++) { w = s.slice(k, k + 12); let at = s.indexOf(w, k - 3); if (at < 0 || at > k || s.slice(at, at + 12) !== w) bad |= 8; }"
+        "  if (s.indexOf('nowhere') !== -1 || s.includes('nowhere') || !s.includes('twenty')) bad |= 16;"
+        "  if (s[n - 1] !== s.at(-1) || s[n] !== undefined || s.charAt(n - 1) !== s[n - 1] || s.codePointAt(n - 1) !== s.charCodeAt(n - 1)) bad |= 32;"
+        "  if (s !== s.slice(0, 100000) + s.slice(100000)) bad |= 64;"
+        "  if (texts[(i + 1) % 20] === s || !(s < s + '!')) bad |= 128;"
+        "  if (i === 7 && s.split('x').length !== s.replace(/x/g, '').length - s.length + 0 && s.split('x').length < 2) bad |= 256;"
+        "  if (new Map([[s, i]]).get(s.slice(0, n - 5) + s.slice(n - 5)) !== i) bad |= 512;"
+        "}"
+        "bad }";
+    static TextStore store;
+    JSLargeStore f = { text_put, text_get, text_drop, &store };
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue r;
+    int32_t bad = -1;
+
+    store.room = countof(store.p);
+    JS_SetMemoryTarget(rt, 4 << 20);
+    assert(JS_SetLargeStore(rt, &f, 1) == 0);
+    r = JS_Eval(ctx, make, strlen(make), "<make>", 0);
+    if (JS_IsException(r))
+        js_std_dump_error(ctx);
+    assert(!JS_IsException(r));
+    JS_FreeValue(ctx, r);
+    assert(store.live != 0);
+    assert(JS_SetLargeStore(rt, NULL, 0) == -1);        /* it has something in it */
+    r = JS_Eval(ctx, check, strlen(check), "<check>", 0);
+    if (JS_IsException(r))
+        js_std_dump_error(ctx);
+    assert(JS_ToInt32(ctx, &bad, r) == 0);
+    if (bad != 0)
+        printf("large_store: %d\n", bad);
+    assert(bad == 0 && store.gets != 0);
+    /* what the store does not give back ends the script */
+    store.broken = true;
+    r = JS_Eval(ctx, check, strlen(check), "<check>", 0);
+    assert(JS_IsException(r));
+    r = JS_GetException(ctx);
+    assert(JS_IsUncatchableError(r));
+    JS_FreeValue(ctx, r);
+    store.broken = false;
+    r = JS_Eval(ctx, "sum(texts[3]) === sums[3]", 25, "<after>", 0);
+    assert(JS_IsBool(r) && JS_ToBool(ctx, r));
+    r = JS_Eval(ctx, "texts = null; 1", 15, "<drop>", 0);
+    JS_FreeValue(ctx, r);
+    JS_RunGC(rt);
+    /* a store without room: the script ends at the target, as without a store */
+    store.room = store.live + 40;
+    r = JS_Eval(ctx, make, strlen(make), "<full>", 0);
+    assert(JS_IsException(r));
+    r = JS_GetException(ctx);
+    assert(JS_IsUncatchableError(r));
+    JS_FreeValue(ctx, r);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(store.live == 0);
+}
+
 int main(void)
 {
     large_objects_growing();
+    large_store();
     external_strings();
     native_fields();
     optimized_loops();
