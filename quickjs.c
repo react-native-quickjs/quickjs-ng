@@ -12095,7 +12095,7 @@ static inline unsigned js_char2_slot(const char *buf)
 /* `n` bytes that do not overlap: most pieces are a few characters, for which a call costs more than the copy. */
 static inline __attribute__((always_inline)) void js_copy_short(uint8_t *d, const uint8_t *s, size_t n);
 
-#if !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC) && !defined(ENABLE_DUMPS)
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC) && !defined(ENABLE_DUMPS)
 #define JS_COPY_WHOLE 1
 #else
 #define JS_COPY_WHOLE 0
@@ -12103,7 +12103,8 @@ static inline __attribute__((always_inline)) void js_copy_short(uint8_t *d, cons
 
 /* The n bytes that end at `from` are copied to end at `to`, by whole blocks of 16 from the last one on: up to 15 bytes before them are written too. A
    string is put together like this from its last part to its first one, and its header after that, with no branch on the length of a short part. What
-   is read before a part is in its page, so it can be read. */
+   is read before a part is in its page, so it can be read. The compiler is not told where `from` points, only that memory is read: of a
+   variable whose size it knows, it would take a read that begins before it for one that never happens, and leave out the copy, or what was stored there. */
 static inline __attribute__((always_inline)) void js_copy_back(uint8_t *to, const uint8_t *from, size_t n)
 {
     struct { uint64_t v[2]; } b;
@@ -12112,6 +12113,9 @@ static inline __attribute__((always_inline)) void js_copy_back(uint8_t *to, cons
         memcpy(to - n, from - n, n);
         return;
     }
+#if JS_COPY_WHOLE
+    __asm__("" : "+r"(from) : : "memory");
+#endif
     memcpy(&b, from - 16, 16);
     memcpy(to - 16, &b, 16);
     while (unlikely(n > 16)) {
