@@ -69,9 +69,11 @@
 /* js_prop_next_size: how large an object's fields are after `size` when it gets `n` of them */
 static inline uint32_t jj_next_size(uint32_t size, uint32_t n)
 {
-    uint32_t r = size * 2 > n ? size * 2 : n;
+    uint32_t r = size + 1 > n ? size + 1 : n;
 
-    return r < 32 || n > 63 ? r : n <= 31 && r == 32 ? 31 : n <= 47 ? 47 : 63;
+    if (r > 63)
+        return size * 2 > n ? size * 2 : n;
+    return r <= 8 ? (r + 1) & ~1u : r <= 12 ? 12 : r <= 16 ? 16 : r <= 24 ? 24 : r <= 31 ? 31 : r <= 47 ? 47 : 63;
 }
 
 #define JJ_PLAIN_ROOM_MAX 63        /* fields an object made here has room for at most */
@@ -138,6 +140,8 @@ typedef struct JJShape {
     const void *proto;
     uint32_t nprops;
     uint16_t ysite;                 /* where the nursery counts its objects, or 0 */
+    uint8_t want;                   /* the room its objects turned out to need */
+    uint8_t made;                   /* out: the code makes some */
     uint32_t psize;                 /* fields an object of it has room for */
     uint32_t at;                    /* the place of its first property (JJ_AWAY), the others follow 8 apart */
 } JJShape;

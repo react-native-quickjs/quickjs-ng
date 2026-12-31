@@ -851,6 +851,14 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     }
 }
 
+/* The room for an object that compiled code makes with its fields at once: what one that starts empty would get, if that is more. */
+static uint32_t jit_shape_want(JSShape *sh)
+{
+    uint32_t a = JS_WANT(sh), b = JS_WANT(js_shape_root(sh));
+
+    return a > b ? a : b;
+}
+
 static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
 {
     JJInput *in = &job->in;
@@ -885,6 +893,7 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     s->nprops = (uint32_t)sh->prop_count;
     s->psize = (uint32_t)sh->prop_size;
     s->at = jit_slot_off(sh, 0);
+    s->want = (uint8_t)jit_shape_want(sh);
     s->ysite = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, sh);
     return (int32_t)in->nshapes++;
 }
@@ -1728,7 +1737,11 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
         if (JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(o)) == JS_CLASS_OBJECT &&
             JS_SHAPE(JS_VALUE_GET_OBJ(o))->prop_count == 0 && 
             JS_SHAPE(JS_VALUE_GET_OBJ(o))->proto == JS_VALUE_GET_OBJ(pv) && watch_value(ctx, job->co, co, JS_ATOM_prototype, pv))
+        {
+            if (b->inst_cap_samples >= 8)
+                js_instance_room_known(b, JS_SHAPE(JS_VALUE_GET_OBJ(o)));
             sh = take_shape(ctx, job, JS_SHAPE(JS_VALUE_GET_OBJ(o)));
+        }
     }
     REG_ADOPT(ctx->rt, o);
     return sh;
@@ -2916,6 +2929,29 @@ static void jit_failed(JSRuntime *rt, JSJitCode *co, const char *why)
         jf->state = JIT_REFUSED;
 }
 
+/* Notes the shapes that the code makes objects with. 0: they need more room by now than it gives them. */
+static int jit_made_shapes(JSRuntime *rt, const JSJitJob *job, JSJitCode *co)
+{
+    uint32_t i, n = job->in.nshapes < co->refs.nsh ? job->in.nshapes : co->refs.nsh;
+
+    for (i = 0; i < n; i++) {
+        const JJShape *s = &job->in.shapes[i];
+        JSShape *sh = co->refs.sh[i];
+
+        if (!s->made || s->sh != sh)
+            continue;
+        if (jit_shape_want(sh) != s->want)
+            return 0;
+        if (co->refs.made == NULL && (co->refs.made = js_mallocz_rt(rt, n / 8 + 1)) == NULL)
+            return 1;
+        co->refs.nmade = n;
+        co->refs.made[i / 8] |= (uint8_t)(1 << (i & 7));
+        sh->want |= JS_WANT_CODED;
+        js_shape_root(sh)->want |= JS_WANT_CODED;
+    }
+    return 1;
+}
+
 static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
 {
     JSJit *J = rt->jit;
@@ -2931,6 +2967,10 @@ static void js_jit_finish(JSRuntime *rt, JSJitJob *job)
     /* what it was made for changed while it was made: a later tick asks again */
     if (co->dead || b->jit->state != JIT_READY || (job->out.uses_put_epoch && job->epoch != rt->ic_put_epoch) ||
         (job->globals && job->gen != J->gv_gen) || (job->out.uses_iter && b->realm->iter_same[0] == NULL)) {
+        jit_code_drop(rt, co);
+        return;
+    }
+    if (job->out.ok && !jit_made_shapes(rt, job, co)) {
         jit_code_drop(rt, co);
         return;
     }

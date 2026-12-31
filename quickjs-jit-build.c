@@ -2236,6 +2236,8 @@ static uint32_t field_room(const JJShape *s, uint32_t cap)
             size = jj_next_size(size, n);
     if (size > JJ_PLAIN_ROOM_MAX)
         size = s->psize;
+    if (size < s->want)
+        size = s->want;
     return size > JJ_PLAIN_ROOM_MAX ? 0 : size;
 }
 
@@ -2247,6 +2249,8 @@ static void real_object(JB *jb, uint32_t n)
     uint32_t args[JJ_MAX_VFIELDS + 2], id, late[JJ_MAX_VFIELDS], tgt[JJ_MAX_VFIELDS], self = jj_at(g, n)->aux;
     uint32_t i, nf = v->n, nlate = 0, shape = v->shape, cap = shape == JV_ARRAY ? v->cap : field_room(&g->in->shapes[shape], v->cap);
 
+    if (shape != JV_ARRAY)
+        ((JJShape *)g->in->shapes)[shape].made = 1;
     jb->vbusy[self] = 1;
     memcpy(args + 2, v->f, sizeof(v->f));
     args[0] = shape == JV_ARRAY ? jb_num(jb, 0) : jb_ptr(jb, g->in->shapes[shape].sh);

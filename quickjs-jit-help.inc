@@ -3532,6 +3532,8 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
     uint32_t m = (uint32_t)sh->prop_count, k = n < m ? (uint32_t)n : m, room = JS_SHAPE_OUTGROWN(sh) ? 0 : (uint32_t)sh->prop_size;
     JSJitVals h = { rt->jit->vals, w, (uint32_t)n };
 
+    if (cap < JS_WANT(sh))
+        cap = JS_WANT(sh);
     /* What this place makes lives long, and there is a free block: nothing can go wrong and nothing is collected. */
     if (cap > room && room != 0)
         room = cap > JS_OBJ_LEARNED_INLINE_MAX ? JS_OBJ_LEARNED_INLINE_MAX : (uint32_t)cap;

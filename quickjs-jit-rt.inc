@@ -88,6 +88,8 @@ typedef struct JSJitRefs {
     uint32_t nga, cga;
     JSAtom *gk;                     /* ... and of those whose values are in the code */
     uint32_t ngk, cgk;
+    uint8_t *made;                  /* a bit for each of the first `nmade` of `sh`: the code makes objects with it */
+    uint32_t nmade;
 } JSJitRefs;
 
 /* Compiled code. The arrays are the compiler's output, in one block. */
@@ -487,6 +489,7 @@ static void jit_refs_free(JSRuntime *rt, JSJitRefs *r)
         js_free_shape(rt, r->sh[i]);
     js_free_rt(rt, r->ga);
     js_free_rt(rt, r->gk);
+    js_free_rt(rt, r->made);
     js_free_rt(rt, r->v);
     js_free_rt(rt, r->sh);
     memset(r, 0, sizeof(*r));
@@ -3690,6 +3693,30 @@ static void js_jit_invalidate_kind(JSRuntime *rt, int uses)
     rt->jit->log_why = NULL;
 }
 
+/* Objects made with `sh` get more room from now on: code that makes some is made again. That is not held against its functions, it happens a few times at most. */
+static no_inline void js_jit_shape_wants(JSRuntime *rt, JSShape *sh)
+{
+    struct list_head *el, *el1;
+    uint32_t i;
+
+    if (rt->jit == NULL)
+        return;
+    rt->jit->log_why = "room";
+    list_for_each_safe(el, el1, &rt->jit->codes) {
+        JSJitCode *co = list_entry(el, JSJitCode, link);
+
+        for (i = 0; i < co->refs.nmade; i++) {
+            if (co->refs.made[i / 8] >> (i & 7) & 1 && (co->refs.sh[i] == sh || js_shape_root(co->refs.sh[i]) == sh)) {
+                if (co->b->jit->nbreak != 0)
+                    co->b->jit->nbreak--;
+                js_jit_invalidate(rt, co);
+                break;
+            }
+        }
+    }
+    rt->jit->log_why = NULL;
+}
+
 #if JS_ENABLE_DEBUGGER
 /* The first debugger of the context comes. Code made before does not stop at `debugger`, and its calls do not say where the variables are. */
 static void js_jit_debugger(JSContext *ctx)
@@ -3776,7 +3803,7 @@ static void js_jit_const_lost(JSRuntime *rt, JSAtom atom)
 /* What an exit teaches, and whether the code is worth keeping. */
 #if QJS_JIT_DEBUG
 /* The kind of a value, for the log: what a failed check met. */
-static void jit_log_val(FILE *f, JSValue v)
+static void jit_log_val(JSRuntime *rt, FILE *f, JSValue v)
 {
     int tag = JS_VALUE_GET_TAG(v);
 
@@ -3792,7 +3819,13 @@ static void jit_log_val(FILE *f, JSValue v)
                 fprintf(f, "%s%d", i ? "," : "", JS_VALUE_GET_TAG(JS_ARR_VALS_RD(p)[i]));
         }
         else
-            fprintf(f, "object:%d:%p:%d%s", JS_CLASS(p), (void *)JS_SHAPE(p), JS_SHAPE(p)->prop_count, JS_SHAPE(p)->is_hashed ? "" : "own");
+            fprintf(f, "object:%d:%p:%d%s%s/%d/%d/b%d", JS_CLASS(p), (void *)JS_SHAPE(p), JS_SHAPE(p)->prop_count, JS_SHAPE(p)->is_hashed ? "" : "own",
+                    JS_OUTGROWN(p) ? "out" : "", JS_SHAPE(p)->prop_size, JS_ROOM(p), container_of(p, JSMallocBlockHeader, user_data)->block_size_idx);
+            if (JS_SHAPE(p)->prop_count != 0) {
+                char nm[64];
+
+                fprintf(f, "/%s", JS_AtomGetStrRT(rt, nm, sizeof(nm), get_shape_prop(JS_SHAPE(p))[0].atom));
+            }
     } else if (tag == JS_TAG_INT) {
         fprintf(f, "%d", JS_VALUE_GET_INT(v));
     } else if (JS_TAG_IS_FLOAT64(tag)) {
@@ -3952,11 +3985,11 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
                 for (i = 0; i < nr; i++)
                     if (!JS_IsUndefined(r[i])) {
                         fprintf(rt->jit->log, " r%u=", i);
-                        jit_log_val(rt->jit->log, r[i]);
+                        jit_log_val(rt, rt->jit->log, r[i]);
                     }
                 for (i = 0; i < b->arg_count && i < 6; i++) {
                     fprintf(rt->jit->log, " a%u=", i);
-                    jit_log_val(rt->jit->log, t.arg_buf[i]);
+                    jit_log_val(rt, rt->jit->log, t.arg_buf[i]);
                 }
                 fprintf(rt->jit->log, "\n");
             }

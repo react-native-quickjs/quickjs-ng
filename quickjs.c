@@ -1637,6 +1637,7 @@ static void js_jit_gone(JSRuntime *rt, struct JSFunctionBytecode *b);
 static int js_jit_on_poll(JSContext *ctx);
 static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj, JSValue *argv, int argc, int js);
 static void js_jit_invalidate(JSRuntime *rt, void *code);
+static void js_jit_shape_wants(JSRuntime *rt, JSShape *sh);
 static void js_jit_lone_lost(struct JSFunctionBytecode *b);
 static void js_jit_flipped(JSRuntime *rt, JSObject *p, JSAtom atom);
 #if QJS_JIT_DEBUG
@@ -3381,6 +3382,7 @@ struct JSShape {
     /* Of an object that is not JS_CLASS_OBJECT: how many properties its own block has room for. */
     uint8_t room;
     uint8_t y_waits; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
+    uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
     uint32_t hash; /* current hash value */
@@ -3551,10 +3553,14 @@ static inline JSProperty *js_props(const JSObject *p)
     return likely(!JS_SHAPE_OUTGROWN(sh)) ? (JSProperty *)(void *)at : *(JSProperty **)(void *)(at - 1);
 }
 #define JS_PROPS(p) js_props(p)
+#define JS_WANT_CODED 0x80
+#define JS_WANT_KNOWN 0x40      /* of an empty one: enough objects of it were made (js_shape_reaches) */
+#define JS_WANT(sh) ((uint32_t)((sh)->want & 63))
 /* The room for the instances of a constructor. The first ones, by which it is learned, get plenty: one that outgrew its block would have another shape
    than those that come later, and all code that reads them would have to know both. */
-#define JS_INST_ROOM_FIRST 16
-#define JS_INST_ROOM(b) ((b)->inst_inline_cap != 0 ? (b)->inst_inline_cap : JS_INST_ROOM_FIRST)
+#define JS_INST_ROOM_FIRST 31
+#define JS_INST_ROOM_NEXT 16
+#define JS_INST_ROOM(b) ((b)->inst_inline_cap != 0 ? (b)->inst_inline_cap : (b)->inst_cap_samples < 8 ? JS_INST_ROOM_FIRST : JS_INST_ROOM_NEXT)
 /* A property's place as the caches of accesses keep it: bytes from the object, or when that has outgrown its block the property's number above 16 bits
    with the shape's props_at. */
 #define JS_SLOT(p, off) (likely(!((off) & 1)) ? (JSProperty *)(void *)((uint8_t *)(p) + (off)) : \
@@ -4409,6 +4415,14 @@ static JSValue *build_arg_list(JSContext *ctx, uint32_t *plen,
                                JSValueConst array_arg, uint32_t max);
 static int js_obj_refit(JSContext *ctx, JSObject *p, JSShape *nsh);
 static void js_room_learn(JSObject *p, uint32_t size);
+static void js_shape_wants(JSContext *ctx, JSShape *sh, uint32_t size);
+static void js_shape_reaches(JSContext *ctx, JSShape *sh, uint32_t count);
+static inline JSShape *js_shape_root(JSShape *sh)
+{
+    while (sh->parent != NULL)
+        sh = sh->parent;
+    return sh;
+}
 static JSValue js_create_array(JSContext *ctx, int len, JSValueConst *tab);
 static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int kind);
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
@@ -14206,6 +14220,7 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     sh->prop_count = 0;
     sh->deleted_prop_count = 0;
     sh->is_hashed = false;
+    sh->want = 0;
     sh->parent = NULL;
     sh->has_index = 0;
     sh->class_id = (uint16_t)class_id;
@@ -14321,7 +14336,7 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     sh->looks = 0;
     sh->y_waits = 0;
     sh->stub_named = 0;
-    sh->looks = 0;
+    sh->want = 0;
     sh->parent = NULL;
     sh->names = NULL;
     if (sh->proto) {
@@ -15375,16 +15390,14 @@ static void js_putadd_release(JSRuntime *rt)
 }
 #endif /* JS_ENABLE_IC */
 
-/* The size of the property array after `size`, when it is to hold `count`: twice as much, so that objects built one field at a time move theirs
-   seldom, and small ones pay nothing. The rooms that objects have in themselves for many are 31, 47 and 63: up to there an array is as large as
-   one of them. */
+/* The size of the property array after `size`, when it is to hold `count`: one of the rooms that objects have in themselves, and above those twice as much. */
 static inline uint32_t js_prop_next_size(uint32_t size, uint32_t count)
 {
-    uint32_t n = max_uint32(count, size * 2);
+    uint32_t n = max_uint32(count, size + 1);
 
-    if (n < 32 || count > JS_OBJ_LEARNED_INLINE_MAX)
-        return n;
-    return count <= 31 && n == 32 ? 31 : count <= 47 ? 47 : 63;
+    if (n > JS_OBJ_LEARNED_INLINE_MAX)
+        return max_uint32(count, size * 2);
+    return n <= 8 ? (n + 1) & ~1u : n <= 12 ? 12 : n <= 16 ? 16 : n <= 24 ? 24 : n <= 31 ? 31 : n <= 47 ? 47 : 63;
 }
 
 /* make space to hold at least 'count' properties */
@@ -15419,6 +15432,9 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         *home = moved;
         moved = NULL;
     } else if (p != NULL && new_size > JS_ROOM(p)) {
+        /* not when room is made for many at once: that is an object of its own kind, such as a prototype that gets its methods */
+        if (JS_CLASS(p) == JS_CLASS_OBJECT && !p->is_prototype && count == (uint32_t)sh->prop_count + 1)
+            js_shape_wants(ctx, sh, new_size);
         moved = js_malloc(ctx, sizeof(moved[0]) * new_size);
         if (unlikely(!moved))
             return -1;
@@ -15847,8 +15863,9 @@ static inline void *js_object_record(JSObject *p)
 }
 
 #define JS_ARRAY_INLINE_MAX 16
-/* Constructions observed before a constructor's instance capacity is locked in. */
-#define JS_OBJ_LEARN_SAMPLES 8
+/* Constructions observed before a constructor's instance capacity is locked in. Many objects get fields after their constructor is done, in the methods that are
+   called next, so a few objects are not enough. */
+#define JS_OBJ_LEARN_SAMPLES 200
 
 /* A nursery object gets properties of the size `size`. When it has less room than that it loses its place there: the next one from there gets that room. */
 static no_inline void js_room_learn(JSObject *p, uint32_t size)
@@ -15864,6 +15881,51 @@ static no_inline void js_room_learn(JSObject *p, uint32_t size)
     (void)p;
     (void)size;
 #endif
+}
+
+/* A prototype made with `new` or Object.create, to inherit from another one, has that in common with the instances of the other class, but not how many
+   properties it gets. It is told by `constructor`, which it is given first. */
+static inline bool js_shape_of_prototype(const JSShape *sh)
+{
+    return sh->prop_count != 0 && get_shape_prop(sh)[0].atom == JS_ATOM_constructor;
+}
+
+/* What an object that had properties from the start gets at most: its names say less about what becomes of it than its constructor does. */
+#define JS_WANT_SHARED 8
+/* An ordinary object of shape `sh` outgrows its block: it gets properties of the size `size`. Those made from now on with a shape it had get that room.
+   Without this the ones made while there was more room, or less, would keep another shape than the rest, and all code that reads them would meet both. The
+   empty object that `{}` starts with is left out: it says nothing about what becomes of it. */
+static no_inline void js_shape_wants(JSContext *ctx, JSShape *sh, uint32_t size)
+{
+    if (size > JS_INST_ROOM_FIRST || js_shape_of_prototype(sh))
+        return;
+    for (; sh != NULL; sh = sh->parent) {
+        if (JS_WANT(sh) >= size || (sh->prop_count != 0 && size > JS_WANT_SHARED) || (sh->prop_count == 0 && (sh->proto == NULL || sh->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))))
+            continue;
+#if QJS_JIT
+        if (sh->want & JS_WANT_CODED)
+            js_jit_shape_wants(ctx->rt, sh);
+#endif
+        sh->want = (uint8_t)((sh->want & JS_WANT_KNOWN) | size);
+    }
+}
+
+/* An object with `count` properties and the shape `sh`, or one derived from it, comes to be for the first time. While the first objects of a constructor are made
+   they have plenty of room, and how far they come says what the others need. */
+static no_inline void js_shape_reaches(JSContext *ctx, JSShape *sh, uint32_t count)
+{
+    if (count > JS_INST_ROOM_FIRST || js_shape_of_prototype(sh))
+        return;
+    while (sh->parent != NULL)
+        sh = sh->parent;
+    if (sh->prop_count != 0 || sh->class_id != JS_CLASS_OBJECT || (sh->want & JS_WANT_KNOWN) || JS_WANT(sh) >= count || sh->proto == NULL ||
+        sh->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+        return;
+#if QJS_JIT
+    if (sh->want & JS_WANT_CODED)
+        js_jit_shape_wants(ctx->rt, sh);
+#endif
+    sh->want = (uint8_t)js_prop_next_size(count - 1, count);
 }
 
 /* Compiled code takes an array's length out of its block, and knows by the room there that it is inside. */
@@ -15886,6 +15948,8 @@ static no_inline int js_obj_refit_apart(JSContext *ctx, JSObject *p, JSShape *ns
         if (unlikely(!np))
             return -1;
     } else {
+        if (JS_CLASS(p) == JS_CLASS_OBJECT && !p->is_prototype)
+            js_shape_wants(ctx, sh, js_prop_next_size((uint32_t)sh->prop_size, (uint32_t)sh->prop_count + 1));
         np = js_malloc(ctx, sizeof(np[0]) * (uint32_t)nsh->prop_size);
         if (unlikely(!np))
             return -1;
@@ -15997,6 +16061,8 @@ static inline __attribute__((always_inline)) JSValue js_new_plain_object_ex(JSCo
     DRC_ST(drc_st_alloc);
     if (req_cap > cap)
         cap = req_cap > JS_OBJ_LEARNED_INLINE_MAX ? JS_OBJ_LEARNED_INLINE_MAX : req_cap;
+    if (JS_WANT(sh) > cap)
+        cap = JS_WANT(sh);
     if (unlikely(JS_SHAPE_OUTGROWN(sh)))
         return JS_NewObjectFromShapeCapExtra(ctx, sh, JS_CLASS_OBJECT, NULL, req_cap, 0);
     if (yok && likely(JS_RELAXED_LOAD(y_interp_on)) && y_mine(ctx) && cap <= JS_OBJ_LEARNED_INLINE_MAX) {
@@ -25793,6 +25859,8 @@ static JSProperty *add_property(JSContext *ctx,
     Y_CHECK_SHAPES(ctx->rt, JS_SHAPE(p), p);
     js_shape_edit_in_place(ctx->rt, JS_SHAPE(p));
     sh = JS_SHAPE(p);
+    if (!p->is_prototype && !JS_SHAPE_OUTGROWN(sh))
+        js_shape_reaches(ctx, sh, (uint32_t)sh->prop_count + 1);
     i = add_shape_property(ctx, &sh, p, prop, prop_flags);
     JS_SET_SHAPE(p, sh);
     if (i)
@@ -62500,6 +62568,17 @@ static JSFunctionBytecode *js_new_target_bytecode(JSValueConst new_target)
     return p->u.func.function_bytecode;
 }
 
+/* From now on the instances of `nb`, one of which has the shape `sh`, get the room that those so far needed. */
+static no_inline void js_instance_room_known(JSFunctionBytecode *nb, JSShape *sh)
+{
+    if (nb->inst_inline_cap != 0)
+        return;
+    nb->inst_inline_cap = nb->inst_cap_seen != 0 ? nb->inst_cap_seen : 1;
+    while (sh->parent != NULL)
+        sh = sh->parent;
+    sh->want |= JS_WANT_KNOWN;
+}
+
 static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst)
 {
     JSObject *p;
@@ -62515,12 +62594,8 @@ static void js_learn_instance_cap(JSFunctionBytecode *nb, JSValueConst inst)
         ps = JS_OBJ_LEARNED_INLINE_MAX;
     if (ps > nb->inst_cap_seen)
         nb->inst_cap_seen = ps;
-    if (nb->inst_cap_samples < JS_OBJ_LEARN_SAMPLES) {
-        nb->inst_cap_samples++;
-        if (nb->inst_cap_samples == JS_OBJ_LEARN_SAMPLES &&
-            nb->inst_cap_seen > nb->inst_inline_cap)
-            nb->inst_inline_cap = nb->inst_cap_seen;
-    }
+    if (nb->inst_cap_samples < JS_OBJ_LEARN_SAMPLES && ++nb->inst_cap_samples == JS_OBJ_LEARN_SAMPLES)
+        js_instance_room_known(nb, JS_SHAPE(p));
 }
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
