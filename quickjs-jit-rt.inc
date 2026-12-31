@@ -1050,6 +1050,9 @@ static int js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
         if (k == countof(J->selfs) || JS_VALUE_GET_TAG(J->selfb[k]) != JS_TAG_OBJECT)
             continue;
         bt[i].func = J->selfb[k];
+        /* the one of a constructor is for `new` alone */
+        if (JS_VALUE_GET_OBJ(J->selfb[k])->is_constructor)
+            bt[i].is_constructor = true;
         bt[i].bc = NULL;
         bt[i].program = NULL;
         bt[i].cur_pc = NULL;
