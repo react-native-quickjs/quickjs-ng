@@ -867,6 +867,10 @@ typedef void JS_MarkFunc(JSRuntime *rt, JSGCObjectHeader *gp);
 JS_EXTERN void JS_MarkValue(JSRuntime *rt, JSValueConst val,
                             JS_MarkFunc *mark_func);
 JS_EXTERN void JS_RunGC(JSRuntime *rt);
+/* The same, and every place in the code forgets the shapes of the objects it met. Those keep prototypes, and with them the whole context of an
+   object that is gone, for as long as the function lives. For when a program freed a context whose objects others used: the code learns the
+   shapes again when it runs. Compiled code keeps what it was made for. */
+JS_EXTERN void JS_RunGCWithoutSiteCaches(JSRuntime *rt);
 JS_EXTERN size_t JS_GetMallocSize(JSRuntime *rt);
 /* Each runtime makes small new objects in a nursery of its own, where those that
    die young cost next to nothing. A runtime that should use as little memory as

@@ -2669,6 +2669,45 @@ static void *countdown_realloc(void *opaque, void *ptr, size_t size)
 }
 
 /* JS_WriteObject with each of its allocations failing in turn: it returns the bytes it returns with enough memory, or NULL and an exception. */
+// code that used the objects of a context keeps nothing of it once they are gone
+static void sites_of_a_freed_context(void)
+{
+    static const char *const uses[] = {
+        "o => o.a", "o => o.up", "o => o.f()", "o => { o.a = 2 }", "o => { o.b = 2 }", "o => o.list.length", "o => o.list.map(x => x)",
+        "o => { for (const x of o.list); }", "o => { for (const x in o); }", "o => new o.K", "o => class extends o.K { y = 2 }",
+        "o => new class extends o.K { y = 2 }", "o => { try { o.none.x } catch {} }", "o => 'x'.replace('x', o.f)",
+    };
+    static const char made[] =
+        "class P { f() { return 'x' } get up() { return 3 } } class O extends P { a = 1; list = [1, 2]; K = class { x = 1 } }; new O";
+    static const char go[] = "globalThis.seen = new WeakRef(Object.getPrototypeOf(o)); for (let i = 0; i < 100; i++) use(o); delete globalThis.o; 0";
+    static const char look[] = "seen.deref() === undefined && use({ f() {}, list: [], K: Object, a: 1 }) !== 'no'";
+    size_t i;
+
+    for (i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *one = JS_NewContext(rt), *two = JS_NewContext(rt);
+        JSValue global = JS_GetGlobalObject(one), v;
+
+        JS_SetPropertyStr(one, global, "use", JS_Eval(one, uses[i], strlen(uses[i]), "a", 0));
+        v = JS_Eval(two, made, strlen(made), "b", 0);
+        assert(!JS_IsException(v));
+        JS_SetPropertyStr(one, global, "o", v);
+        v = JS_Eval(one, go, strlen(go), "a", 0);
+        assert(!JS_IsException(v));
+        JS_FreeContext(two);
+        while (JS_IsJobPending(rt))
+            JS_ExecutePendingJob(rt, &two);
+        JS_RunGCWithoutSiteCaches(rt);
+        v = JS_Eval(one, look, strlen(look), "a", 0);
+        if (JS_VALUE_GET_TAG(v) != JS_TAG_BOOL || !JS_VALUE_GET_BOOL(v))
+            printf("kept by: %s\n", uses[i]);
+        assert(JS_VALUE_GET_TAG(v) == JS_TAG_BOOL && JS_VALUE_GET_BOOL(v));
+        JS_FreeValue(one, global);
+        JS_FreeContext(one);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void write_object_oom(void)
 {
     static const JSMallocFunctions mf = { countdown_calloc, countdown_malloc, countdown_free, countdown_realloc, NULL };
@@ -4950,6 +4989,7 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     write_object_oom();
+    sites_of_a_freed_context();
     write_waiting_functions(0);
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     waiting_functions_from_bytecode();

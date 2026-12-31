@@ -414,6 +414,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_RevokeProxy`](./embed/values#JS_RevokeProxy) | Switches a proxy off, like the `revoke` function of `Proxy.revocable()`. |
 | [`JS_RunGC`](./memory#JS_RunGC) | Runs a full collection of cycles now. |
 | [`JS_RunGCPieces`](./memory#JS_RunGCPieces) | Lets the collector work while the program is idle, for example after a frame. |
+| [`JS_RunGCWithoutSiteCaches`](./memory#JS_RunGCWithoutSiteCaches) | Runs a full collection that also finds what only the caches in the code keep. |
 | [`JS_RunJobs`](./embed/jobs#JS_RunJobs) | Runs jobs until the queue is empty, also those that are added meanwhile. |
 | [`JS_RunPendingGC`](./memory#JS_RunPendingGC) | Runs the collection that was noted, if there is one. |
 | [`JS_RunScript`](./embed/scripts#JS_RunScript) | Runs a compiled script in a context. |
