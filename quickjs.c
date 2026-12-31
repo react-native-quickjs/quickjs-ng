@@ -15106,7 +15106,11 @@ static void ic_verify_read(JSObject *recv, JSAtom atom,
 /* Without inline caches the cache of private fields holds nothing. */
 static inline JSProperty *js_priv_probe(JSRuntime *rt, JSObject *p, JSAtom atom) { return NULL; }
 static inline void js_priv_fill(JSRuntime *rt, JSObject *p, JSAtom atom, JSProperty *pr) { }
-static inline void js_putadd_release(JSRuntime *rt) { }
+/* there are no caches of accesses, but JSON has its own */
+static void js_putadd_release(JSRuntime *rt)
+{
+    js_texts_release(rt);
+}
 #endif /* JS_ENABLE_IC */
 
 /* How many properties an object can have room for in its own block. `prop_inline_cap` has 6 bits. */
