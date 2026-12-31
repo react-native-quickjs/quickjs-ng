@@ -145241,9 +145241,13 @@ static JSValue js_array_buffer_transfer(JSContext *ctx, JSValueConst this_val,
                                        JS_CLASS_ARRAY_BUFFER, bs,
                                        realloc_func, opaque,
                                        /*alloc_flag*/false);
+    if (JS_IsException(ret) && realloc_func)
+        realloc_func(ctx->rt, opaque, bs, 0);   /* neither buffer has it */
 #if QJS_EMBED
     if (!JS_IsException(ret))
         JS_VALUE_GET_OBJ(ret)->u.array_buffer->counted = abuf->counted;
+    else if (abuf->counted)
+        js_buffer_count(ctx->rt, -(int64_t)new_len);
     abuf->counted = false;
 #endif
 fini:
