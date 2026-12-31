@@ -667,6 +667,11 @@ if(QJS_FAIL_ALLOC)
     add_executable(alloc-fail tests/alloc-fail/run.c)
     target_compile_definitions(alloc-fail PRIVATE ${qjs_defines})
     target_link_libraries(alloc-fail PRIVATE qjs)
+    # what the compilers for machine code ask the system for can fail too: the program is linked in one, and its calls go through run.c
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+        target_compile_definitions(alloc-fail PRIVATE WRAPPED=1)
+        target_link_options(alloc-fail PRIVATE -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=mmap)
+    endif()
 endif()
 
 if(QJS_EMBED)

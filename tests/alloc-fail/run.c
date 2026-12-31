@@ -1,4 +1,4 @@
-/* alloc-fail [-j JOBS] [-s STEP] [-t SECONDS] [-v] [-m once|on] [-at N] SCRIPT...
+/* alloc-fail [-j JOBS] [-s STEP] [-t SECONDS] [-v] [-m once|on|sys|sys-on] [-at N] SCRIPT...
  *
  * Runs each script again and again, and lets another request for memory fail each time: only that one (once), or it and all that follow (on). The script
  * leaves a string in the global variable `out`. Afterwards
@@ -6,6 +6,10 @@
  * - the script has ended with the error for a lack of memory, or `out` is what it is without a failure;
  * - the same context runs the script again, with the right `out` (a module: another context);
  * - nothing is left when the runtime is freed.
+ * sys and sys-on: the requests that do not go through the functions of the runtime fail instead, those of the compilers for machine code; only where the
+ * linker can direct them here (WRAPPED). They may change nothing: such a script ends as always, unless its name starts with "wasm", for which there is no
+ * other way to run. A script with the name "-" is none: the runtime and its
+ * context are made, and each request for that fails, whoever makes it.
  * A script whose name starts with "module" is a module. With "store" the runtime has a store for large strings (JS_SetLargeStore), and all of them are moved
  * there whenever another one is made or read; needs QJS_ENV_VARS=ON. -s: only every STEP-th request; -at: only request N, in this process, for a debugger: break at
  * alloc_failed_here. -v: where the request was made. Needs a build with QJS_FAIL_ALLOC=ON.
@@ -48,12 +52,45 @@ static int job, verbose, seconds = 20;
 static int64_t held;                    /* blocks of the runtime in use */
 static const char *name;
 
-static void *m_calloc(void *o, size_t n, size_t size) { void *p = calloc(n, size); held += p != NULL; return p; }
-static void *m_malloc(void *o, size_t size) { void *p = malloc(size); held += p != NULL; return p; }
+/* The requests of the program that the runtime does not see */
+#ifdef WRAPPED
+void *__real_malloc(size_t size);
+void *__real_calloc(size_t n, size_t size);
+void *__real_realloc(void *p, size_t size);
+void *__real_mmap(void *at, size_t size, int prot, int flags, int fd, off_t off);
+#else
+#define __real_malloc malloc
+#define __real_calloc calloc
+#define __real_realloc realloc
+#endif
+static uint64_t sys_n, sys_at;          /* how many there were, and which is to fail; 0: none */
+static int sys_on, sys_all, making;     /* they are counted; all that follow fail too; the functions of the runtime count here as well */
+
+__attribute__((noinline)) void alloc_failed_here(void);
+static int sys_fails(void)
+{
+    if (!sys_on || ++sys_n < (sys_at == 0 ? UINT64_MAX : sys_at) || (sys_n != sys_at && !sys_all))
+        return 0;
+    alloc_failed_here();
+    errno = ENOMEM;
+    return 1;
+}
+#ifdef WRAPPED
+void *__wrap_malloc(size_t size) { return sys_fails() ? NULL : __real_malloc(size); }
+void *__wrap_calloc(size_t n, size_t size) { return sys_fails() ? NULL : __real_calloc(n, size); }
+void *__wrap_realloc(void *p, size_t size) { return sys_fails() ? NULL : __real_realloc(p, size); }
+void *__wrap_mmap(void *at, size_t size, int prot, int flags, int fd, off_t off)
+{
+    return sys_fails() ? MAP_FAILED : __real_mmap(at, size, prot, flags, fd, off);
+}
+#endif
+
+static void *m_calloc(void *o, size_t n, size_t size) { void *p = making && sys_fails() ? NULL : __real_calloc(n, size); held += p != NULL; return p; }
+static void *m_malloc(void *o, size_t size) { void *p = making && sys_fails() ? NULL : __real_malloc(size); held += p != NULL; return p; }
 static void m_free(void *o, void *p) { held -= p != NULL; free(p); }
 static void *m_realloc(void *o, void *p, size_t size)
 {
-    void *q = realloc(p, size);
+    void *q = making && sys_fails() ? NULL : __real_realloc(p, size);
 
     held += p == NULL && q != NULL;
     return q;
@@ -156,7 +193,7 @@ static JSMemoryAction no_more(JSRuntime *rt, size_t used, size_t *limit, void *o
 
 static int store_put(void *o, const void *data, size_t size, uint64_t *id)
 {
-    void *p = malloc(size);
+    void *p = __real_malloc(size);
 
     memcpy(p, data, size);
     *id = (uintptr_t)p;
@@ -166,15 +203,59 @@ static int store_put(void *o, const void *data, size_t size, uint64_t *id)
 static int store_get(void *o, uint64_t id, size_t offset, void *data, size_t size) { memcpy(data, (char *)(uintptr_t)id + offset, size); return 0; }
 static void store_drop(void *o, uint64_t id) { free((void *)(uintptr_t)id); held--; }
 
-/* One run with request `at` failing. The count of requests, or 0 and the text of what is wrong. */
+/* A runtime and its context are made while request `at` fails, and then a script runs in them, or there are none. */
+static uint64_t attempt_new(uint64_t at, int all, char *bad)
+{
+    JSRuntime *rt;
+    JSContext *ctx = NULL;
+    char err[400];
+    uint64_t n;
+    int32_t v = 0;
+
+    held = 0;
+    *bad = 0;
+    sys_n = 0;
+    sys_at = at;
+    sys_all = all;
+    sys_on = making = 1;
+    rt = JS_NewRuntime2(&funcs, NULL);
+    if (rt != NULL)
+        ctx = JS_NewContext(rt);
+    sys_on = making = 0;
+    n = sys_n;
+    if (rt != NULL && ctx == NULL && (ctx = JS_NewContext(rt)) == NULL)
+        snprintf(bad, 600, "no context, though there is memory again");
+    if (ctx != NULL) {
+        static const char src[] = "class A { #a = [1, 2]; get b() { return this.#a.map((x) => x * 2).join() + JSON.stringify({ a: 1 }) } } new A().b.length + 'ab'.match(/b/).index";
+        JSValue r = JS_Eval(ctx, src, sizeof(src) - 1, "<new>", 0);
+
+        if (JS_IsException(r)) {
+            if (take_error(ctx, err, sizeof(err)))
+                snprintf(bad, 600, "a script fails after that: %s", err);
+        } else if (JS_ToInt32(ctx, &v, r) != 0 || v != 11) {
+            snprintf(bad, 600, "a script returns %d after that", v);
+        }
+        JS_FreeValue(ctx, r);
+        JS_FreeContext(ctx);
+    }
+    if (rt != NULL)
+        JS_FreeRuntime(rt);
+    if (*bad == 0 && held != 0)
+        snprintf(bad, 600, "%lld blocks are left", (long long)held);
+    return n;
+}
+
+/* One run with request `at` failing. The count of requests, or 0 and the text of what is wrong. all & 2: of the requests of the system. */
 static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, int all, char *want, size_t size, char *bad)
 {
     JSRuntime *rt;
     JSContext *ctx;
     char err[400] = "", out[4096];
     uint64_t n;
-    int r;
+    int r, sys = all & 2;
 
+    if (src == NULL)
+        return attempt_new(at, all & 1, bad);
     held = 0;
     *bad = 0;
     rt = JS_NewRuntime2(&funcs, NULL);
@@ -188,16 +269,23 @@ static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, in
         JS_SetMemoryTarget(rt, 3 << 20);
         JS_SetLargeStore(rt, &store, 4096);
     }
-    JS_FailAlloc(rt, at, all);
+    JS_FailAlloc(rt, sys ? 0 : at, all & 1);
+    sys_n = 0;
+    sys_at = sys ? at : 0;
+    sys_all = all & 1;
+    sys_on = sys != 0;
     r = run(ctx, src, len, module, err, sizeof(err));
-    n = JS_CountAllocs(rt);
+    sys_on = 0;
+    n = sys ? sys_n : JS_CountAllocs(rt);
     JS_FailAlloc(rt, 0, 0);
     if (at == 0) {
         get_out(ctx, want, size);
         if (r != 0)
             snprintf(bad, 600, "fails by itself: %s", err);
-    } else if (r == 2) {
-        snprintf(bad, 600, "another error: %s", err);
+    } else if (sys && strncmp(name, "wasm", 4) == 0 && strstr(err, "WebAssembly.Memory(): could not allocate memory") != NULL) {
+        r = 1;                      /* what the language has for a memory that the system does not give */
+    } else if (r == 2 || (r != 0 && sys && strncmp(name, "wasm", 4) != 0)) {
+        snprintf(bad, 600, "%s error: %s", sys ? "an" : "another", err);
     } else if (r == 0 && (get_out(ctx, out, sizeof(out)), strcmp(out, want) != 0)) {
         snprintf(bad, 600, "ends without an error, and out is %.200s", out);
     }
@@ -220,6 +308,8 @@ static uint64_t attempt(const char *src, size_t len, int module, uint64_t at, in
     return n;
 }
 
+static const char *const mode_name[4] = { "once", "on", "sys", "sys-on" };
+
 static void report(int k, const char *mode, uint64_t at, const char *what)
 {
     int i;
@@ -240,13 +330,13 @@ static void report(int k, const char *mode, uint64_t at, const char *what)
 
 int main(int argc, char **argv)
 {
-    int jobs = 4, step = 1, i, k, m, modes = 3, left;
+    int jobs = 4, step = 1, i, k, m, modes = 0, left;
     uint64_t only = 0;
     struct timespec t0, t1;
 
     sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     js_alloc_failed = alloc_failed_here;
-    for (i = 1; i < argc && argv[i][0] == '-'; i++) {
+    for (i = 1; i < argc && argv[i][0] == '-' && argv[i][1] != 0; i++) {
         if (!strcmp(argv[i], "-v"))
             verbose = 1;
         else if (i + 1 >= argc)
@@ -260,17 +350,17 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "-at"))
             only = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "-m"))
-            modes = strcmp(argv[++i], "once") == 0 ? 1 : 2;
+            i++, modes = strcmp(argv[i], "once") == 0 ? 1 : strcmp(argv[i], "on") == 0 ? 2 : strcmp(argv[i], "sys") == 0 ? 4 : 8;
     }
     if (jobs < 1 || jobs > MAX_JOBS || step < 1)
         return 2;
     for (; i < argc; i++) {
         size_t len;
-        char *src = load(argv[i], &len), want[4096], bad[600];
-        int module;
+        char *src = strcmp(argv[i], "-") == 0 ? (len = 0, NULL) : load(argv[i], &len), want[4096], bad[600];
+        int module, use = modes != 0 ? modes : 3;
         uint64_t n, runs0 = sh->runs, bad0 = sh->bad;
 
-        name = strrchr(argv[i], '/') ? strrchr(argv[i], '/') + 1 : argv[i];
+        name = src == NULL ? "(new runtime)" : strrchr(argv[i], '/') ? strrchr(argv[i], '/') + 1 : argv[i];
         module = strncmp(name, "module", 6) == 0;
         /* in a process of its own, as the others are: what a process does once is done in each */
         n = attempt(src, len, module, 0, 0, want, sizeof(want), bad);
@@ -279,20 +369,27 @@ int main(int argc, char **argv)
             continue;
         }
         if (only != 0) {
-            for (m = 0; m < 2; m++)
-                if (modes >> m & 1) {
+            for (m = 0; m < 4; m++)
+                if (use >> m & 1) {
                     sh->nwhere[0] = 0;
                     attempt(src, len, module, only, m, want, sizeof(want), bad);
-                    printf("%s %s %llu of %llu: %s\n", name, m ? "on" : "once", (unsigned long long)only, (unsigned long long)n, *bad ? bad : "ok");
+                    printf("%s %s %llu of %llu: %s\n", name, mode_name[m], (unsigned long long)only, (unsigned long long)n, *bad ? bad : "ok");
                 }
             continue;
         }
         clock_gettime(CLOCK_MONOTONIC, &t0);
-        for (m = 0; m < 2; m++) {
+        for (m = 0; m < 4; m++) {
             pid_t pid[MAX_JOBS];
 
-            if (!(modes >> m & 1))
+            if (!(use >> m & 1))
                 continue;
+            if (m >= 2 && src != NULL) {
+#ifdef WRAPPED
+                n = attempt(src, len, module, UINT64_MAX, m, want, sizeof(want), bad);         /* how many of the system's */
+#else
+                continue;
+#endif
+            }
             for (k = 0; k < jobs; k++) {
                 sh->at[k] = 1 + (uint64_t)k * step;
                 pid[k] = 0;
@@ -319,7 +416,7 @@ int main(int argc, char **argv)
                             attempt(src, len, module, sh->at[k], m, want, sizeof(want), bad);
                             atomic_fetch_add(&sh->runs, 1);
                             if (*bad)
-                                report(k, m ? "on" : "once", sh->at[k], bad);
+                                report(k, mode_name[m], sh->at[k], bad);
                         }
                         fflush(stdout);
                         _exit(0);
@@ -337,7 +434,7 @@ int main(int argc, char **argv)
                         snprintf(bad, sizeof(bad), WTERMSIG(st) == SIGALRM ? "takes too long" : "ends with signal %d", WTERMSIG(st));
                     else
                         snprintf(bad, sizeof(bad), "ends with exit code %d", WEXITSTATUS(st));
-                    report(k, m ? "on" : "once", sh->at[k], bad);
+                    report(k, mode_name[m], sh->at[k], bad);
                     sh->at[k] += (uint64_t)jobs * step;
                 }
             }

@@ -123,6 +123,13 @@ for name in "$@"; do
             for f in tests/alloc-fail/scripts/*.js; do
                 case $f in */compile.js|*/collect.js|*/hot.js) n=$((step * 100));; *) n=$step;; esac     # those make many more
                 run "$(basename "$f"), every request for memory fails (one of $n)" env ASAN_OPTIONS=detect_leaks=0 QJS_JIT_SYNC=1 QJS_JIT_TICK=50 "$b/alloc-fail" -j "$jobs" -s $n "$f"
+            done
+            run "a new runtime, every request for memory fails" env ASAN_OPTIONS=detect_leaks=0 "$b/alloc-fail" -j "$jobs" -
+            # the requests of the compilers for machine code
+            [ "$name" != alloc-fail ] || for m in sys sys-on; do
+                for f in hot wasm regexp strings; do
+                    run "$f.js, requests of the compilers fail ($m)" env QJS_JIT_SYNC=1 QJS_JIT_TICK=50 "$b/alloc-fail" -j "$jobs" -m $m -s 7 "tests/alloc-fail/scripts/$f.js"
+                done
             done;;
         jit-asan)
             run "API" "$b/api-test$exe"
