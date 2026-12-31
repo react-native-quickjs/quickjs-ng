@@ -269,9 +269,9 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         } else if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             JSObject *p = (JSObject *)g;
 
-            if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
+            if (JS_CLASS(p) == JS_CLASS_GENERATOR && p->u.generator_data && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
                 js_own_stops_keep_state(swaps, old.count, &p->u.generator_data->func_state);
-            else if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data &&
+            else if (JS_CLASS(p) == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data &&
                      p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED)
                 js_own_stops_keep_state(swaps, old.count, &p->u.async_generator_data->func_state);
         }
@@ -286,7 +286,7 @@ int JS_AddScriptStops(JSContext *ctx, int script_id, JSDebugStop **stops)
         JSObject *p = (JSObject *)g;
         JSOwnStopSwap *w;
 
-        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_class_has_bytecode(p->class_id) || !p->u.func.function_bytecode)
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || !js_class_has_bytecode(JS_CLASS(p)) || !p->u.func.function_bytecode)
             continue;
         w = js_own_stops_swap_of(swaps, old.count, p->u.func.function_bytecode);
         if (!w || !w->to || !js_own_stops_give(rt, p, w->from, w->to))

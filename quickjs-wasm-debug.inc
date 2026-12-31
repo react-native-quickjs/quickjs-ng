@@ -533,9 +533,9 @@ static const char *js_wasm_debug_class(JSRuntime *rt, const JSObject *p)
     if (rt->wasm == NULL)
         return NULL;
     for (i = 0; i < JO_FUNC; i++)
-        if (p->class_id == rt->wasm->cls[i])
+        if (JS_CLASS(p) == rt->wasm->cls[i])
             return object[i];
-    if (rt->wasm->view_cls == JS_INVALID_CLASS_ID || p->class_id != rt->wasm->view_cls || p->u.opaque == NULL)
+    if (rt->wasm->view_cls == JS_INVALID_CLASS_ID || JS_CLASS(p) != rt->wasm->view_cls || p->u.opaque == NULL)
         return NULL;
     return name[((const JWView *)p->u.opaque)->kind];
 }

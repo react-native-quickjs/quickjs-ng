@@ -267,7 +267,7 @@ static JSFunctionBytecode *js_code_of(JSValueConst v)
     case JS_TAG_FUNCTION_BYTECODE:
         return JS_VALUE_GET_PTR(v);
     case JS_TAG_OBJECT:
-        return js_class_has_bytecode(JS_VALUE_GET_OBJ(v)->class_id) ? JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
+        return js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(v))) ? JS_VALUE_GET_OBJ(v)->u.func.function_bytecode : NULL;
     case JS_TAG_MODULE:
         return js_code_of(((JSModuleDef *)JS_VALUE_GET_PTR(v))->func_obj);
     }

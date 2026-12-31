@@ -157,7 +157,7 @@ static inline bool gco_kind(const JSGCObjectHeader *gp)
     case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
         return true;
     case JS_GC_OBJ_TYPE_JS_OBJECT:
-        return p->shape != NULL && p->class_id != JS_CLASS_C_FUNCTION && p->class_id != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
+        return JS_SHAPE(p) != NULL && JS_CLASS(p) != JS_CLASS_C_FUNCTION && JS_CLASS(p) != JS_CLASS_FINALIZATION_REGISTRY; /* that has any number of entries */
     default:
         return false;
     }
@@ -170,9 +170,9 @@ static bool gco_is_small(const JSGCObjectHeader *gp)
 
     if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
         return true;
-    if (p->shape->prop_count > GCO_BIG_SLOW)
+    if (JS_SHAPE(p)->prop_count > GCO_BIG_SLOW)
         return false;
-    switch (p->class_id) {
+    switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
         return !JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG_SLOW;
     case JS_CLASS_ARGUMENTS:
@@ -196,12 +196,12 @@ static inline bool gco_fits(JSGCObjectHeader *gp)
     if (JS_REF_COUNT(gp) <= 0 || JS_GC_IN_ZCT(gp) || JS_GC_ENROLLED(gp) || JS_GC_MARK(gp) || JS_REF_COUNT(gp) >= GCO_ALL)
         return false;
     if (likely(JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT)) {
-        switch (p->class_id) {
+        switch (JS_CLASS(p)) {
         case JS_CLASS_OBJECT:
         case JS_CLASS_BYTECODE_FUNCTION:
-            return !p->free_mark && p->shape->prop_count <= GCO_BIG;
+            return !p->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG;
         case JS_CLASS_ARRAY:
-            return !p->free_mark && p->shape->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
+            return !p->free_mark && JS_SHAPE(p)->prop_count <= GCO_BIG && (!JS_ARR_GENERIC(p) || js_array_held(p) <= GCO_BIG);
         default:
             return !p->free_mark && gco_kind(gp) && gco_is_small(gp);
         }
@@ -241,7 +241,7 @@ static inline __attribute__((always_inline)) bool gco_join(JSRuntime *rt, JSGCOb
         return false;
     rt->gco.m[rt->gco.n++] = c;
     if (JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT)
-        __builtin_prefetch(((JSObject *)c)->prop, 0, 3);
+        __builtin_prefetch(JS_PROPS((JSObject *)c), 0, 3);
     JS_REF_COUNT(c) = (r | GCO_IN) - 1;
     return true;
 }
@@ -303,11 +303,11 @@ static inline bool gco_plain_init(JSProperty *pr)
 }
 
 /* An object of a class that the host has made: what the engine itself holds for it are its properties, and its class marks the rest. */
-static inline bool gco_hosts(JSObject *p) { return p->class_id >= JS_CLASS_INIT_COUNT; }
+static inline bool gco_hosts(JSObject *p) { return JS_CLASS(p) >= JS_CLASS_INIT_COUNT; }
 
 static inline void gco_marks(JSRuntime *rt, JSGCObjectHeader *gp, JS_MarkFunc *f)
 {
-    JSClassGCMark *mark = rt->class_array[((JSObject *)gp)->class_id].gc_mark;
+    JSClassGCMark *mark = rt->class_array[JS_CLASS((JSObject *)gp)].gc_mark;
 
     if (mark != NULL)
         mark(rt, JS_MKPTR(JS_TAG_OBJECT, gp), f);
@@ -336,32 +336,32 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
             GCO_EDGE(((JSVarRef *)gp)->value);
         return true;
     }
-    if (p->has_weak_ref || (p->class_id != JS_CLASS_OBJECT && p->class_id != JS_CLASS_ARRAY && p->class_id != JS_CLASS_BYTECODE_FUNCTION && !gco_hosts(p)))
+    if (p->has_weak_ref || (JS_CLASS(p) != JS_CLASS_OBJECT && JS_CLASS(p) != JS_CLASS_ARRAY && JS_CLASS(p) != JS_CLASS_BYTECODE_FUNCTION && !gco_hosts(p)))
         return false;
-    pr = get_shape_prop(p->shape);
-    n = p->shape->prop_count;
+    pr = get_shape_prop(JS_SHAPE(p));
+    n = JS_SHAPE(p)->prop_count;
     for (i = 0; i < n; i++) {
         if (likely(!(pr[i].flags & JS_PROP_TMASK))) {
-            JSValue v = p->prop[i].u.value;
+            JSValue v = JS_PROPS(p)[i].u.value;
 
             if (JS_VALUE_HAS_REF_COUNT(v))
                 GCO_EDGE(v);
-        } else if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && gco_plain_init(&p->prop[i]) &&
-                   (op != GCO_OUT || JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) > 1)) {
+        } else if ((pr[i].flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && gco_plain_init(&JS_PROPS(p)[i]) &&
+                   (op != GCO_OUT || JS_REF_COUNT(js_autoinit_get_realm(&JS_PROPS(p)[i])) > 1)) {
             if (op == GCO_UNDO && done == end)
                 return true;
-            JS_REF_COUNT(js_autoinit_get_realm(&p->prop[i])) += op == GCO_OUT ? -1 : 1;         /* the realm of its prototype, which more than this holds */
+            JS_REF_COUNT(js_autoinit_get_realm(&JS_PROPS(p)[i])) += op == GCO_OUT ? -1 : 1;         /* the realm of its prototype, which more than this holds */
             done++;
         } else {
             goto refused;
         }
     }
-    if (p->class_id == JS_CLASS_ARRAY) {
+    if (JS_CLASS(p) == JS_CLASS_ARRAY) {
         JSValue *e = JS_ARR_REFS_RD(p);
 
         if (e != NULL)
             JS_EACH_COUNTED(e, js_array_held(p), v, GCO_EDGE(v););
-    } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+    } else if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION) {
         JSVarRef **vr = p->u.func.var_refs;
 
         if (p->u.func.home_object != NULL)
@@ -426,16 +426,16 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
     JSObject *p = (JSObject *)gp;
 
     if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
-        JSShape *sh = p->shape;
+        JSShape *sh = JS_SHAPE(p);
 
-        if (p->prop_inline_cap == 0 && p->prop != NULL)
-            js_free_block_acc(rt, p->prop, acc);
+        if (p->prop_inline_cap == 0 && JS_PROPS(p) != NULL)
+            js_free_block_acc(rt, JS_PROPS(p), acc);
         if (unlikely(--JS_REF_COUNT(sh) <= 0))
             js_free_shape0(rt, sh);
-        if (p->class_id == JS_CLASS_ARRAY) {
+        if (JS_CLASS(p) == JS_CLASS_ARRAY) {
             if (!p->values_inline && JS_ARR_RAW(p) != NULL)
                 js_free_block_acc(rt, JS_ARR_RAW(p), acc);
-        } else if (p->class_id == JS_CLASS_BYTECODE_FUNCTION) {
+        } else if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION) {
             JSFunctionBytecode *b = p->u.func.function_bytecode;
 
 #if QJS_JIT
@@ -487,7 +487,7 @@ static no_inline void gco_finalize(JSRuntime *rt, uint32_t n)
     for (i = 0; i < n; i++)
         if ((JS_REF_COUNT(m[i]) & (GCO_HOST | GCO_LIVE)) == GCO_HOST) {
             JSObject *p = (JSObject *)m[i];
-            JSClassFinalizer *f = rt->class_array[p->class_id].finalizer;
+            JSClassFinalizer *f = rt->class_array[JS_CLASS(p)].finalizer;
 
             p->free_mark = 1;
             if (f != NULL)
@@ -671,7 +671,7 @@ static void gco_look(JSRuntime *rt, int age)
             rt->gco.m[rt->gco.n++] = p;
             for (; i < rt->gco.n; i++) {
                 if (i + 4 < rt->gco.n && JS_GC_TYPE(rt->gco.m[i + 4]) == JS_GC_OBJ_TYPE_JS_OBJECT)
-                    __builtin_prefetch(((JSObject *)rt->gco.m[i + 4])->shape, 0, 3);
+                    __builtin_prefetch(JS_SHAPE((JSObject *)rt->gco.m[i + 4]), 0, 3);
                 c0 = rt->gco.m[i];
                 if (likely(gco_edges(rt, c0, GCO_OUT, 0))) {
                     JS_REF_COUNT(c0) |= GCO_ALL;

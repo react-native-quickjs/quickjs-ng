@@ -2460,7 +2460,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_get_element(uint8_t *ip, JSValue *fr, JSReg
                     JSObject *p = JS_VALUE_GET_OBJ(recv);
                     uint32_t idx = JS_VALUE_GET_INT(k);
 
-                    if (likely(p->class_id == JS_CLASS_ARRAY &&
+                    if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
                                idx < p->u.array.count && JS_ARR_GENERIC(p) &&
                                !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
 #ifdef QJS_REGVM_COUNT
@@ -4492,13 +4492,13 @@ static uint8_t *REGVM_CC regvm_s_ROP_object_fill(uint8_t *ip, JSValue *fr, JSReg
                 tpl = &b->objlit_tab[ti];
                 if (likely(JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT)) {
                     JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
-                    if (likely(!po->is_exotic && po->shape == tpl->shape &&
+                    if (likely(!po->is_exotic && JS_SHAPE(po) == tpl->shape &&
                                (int)tpl->prop_count == n)) {
                         for (i2 = 0; i2 < n; i2++) {
 #if QJS_DRC
                             /* The register only borrows: the property takes its
                                own reference. */
-                            set_value(ctx, &po->prop[i2].u.value, js_dup(vals[i2]));
+                            set_value(ctx, &JS_PROPS(po)[i2].u.value, js_dup(vals[i2]));
                             vals[i2] = JS_UNDEFINED;
 #else
                             set_value(ctx, &po->prop[i2].u.value, vals[i2]);
@@ -4766,9 +4766,9 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field(uint8_t *ip, JSValue *fr, JSRegRu
                         JSObject *p = JS_VALUE_GET_OBJ(regs[r]);
                         JSRegPIC *e = &pic[site];
 
-                        if (likely(e->shape == p->shape) &&
+                        if (likely(e->shape == JS_SHAPE(p)) &&
                             e->kind == REG_PIC_OWN_W) {
-                            JSValue *slot = (JSValue *)((char *)p->prop + e->slot_off);
+                            JSValue *slot = (JSValue *)((char *)JS_PROPS(p) + e->slot_off);
                             JSValue old = *slot;
 
 #if JS_ENABLE_IC

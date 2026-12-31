@@ -161,13 +161,13 @@ static JSShapeProperty *im_own(JSContext *ctx, JSObject *p, JSAtom a, JSProperty
    different it is made now. */
 static int im_like_shape(JSContext *ctx, JSObject *p, JSShape *sh)
 {
-    int i, n = p->shape->prop_count, wait = 0;
+    int i, n = JS_SHAPE(p)->prop_count, wait = 0;
     JSProperty *pr;
 
-    if (n != sh->prop_count || p->shape->proto != sh->proto)
+    if (n != sh->prop_count || JS_SHAPE(p)->proto != sh->proto)
         return 0;
     for (i = 0; i < n; i++) {
-        const JSShapeProperty *a = &get_shape_prop(p->shape)[i], *b = &get_shape_prop(sh)[i];
+        const JSShapeProperty *a = &get_shape_prop(JS_SHAPE(p))[i], *b = &get_shape_prop(sh)[i];
 
         if (a->atom != b->atom)
             return 0;
@@ -178,10 +178,10 @@ static int im_like_shape(JSContext *ctx, JSObject *p, JSShape *sh)
         }
     }
     for (i = 0; i < n && wait; i++)
-        if (get_shape_prop(p->shape)[i].flags != get_shape_prop(sh)[i].flags && im_own(ctx, p, get_shape_prop(p->shape)[i].atom, &pr) == NULL)
+        if (get_shape_prop(JS_SHAPE(p))[i].flags != get_shape_prop(sh)[i].flags && im_own(ctx, p, get_shape_prop(JS_SHAPE(p))[i].atom, &pr) == NULL)
             return 0;
-    regvm_shape_hashify(ctx->rt, p->shape, true);
-    return p->shape->is_hashed && im_same_shape(p->shape, sh);
+    regvm_shape_hashify(ctx->rt, JS_SHAPE(p), true);
+    return JS_SHAPE(p)->is_hashed && im_same_shape(JS_SHAPE(p), sh);
 }
 
 /* The value is held as long as the code is, for the code names it. */
@@ -333,11 +333,11 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
         return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? im_hold(M, pr->u.value, e->x) : IM_NONE;
     case IE_ELEM:
         p = im_obj(M, e->a);
-        return p != NULL && p->fast_array && p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && e->b < p->u.array.count ?
+        return p != NULL && p->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && e->b < p->u.array.count ?
                im_hold(M, p->u.array.u.values[e->b], e->x) : IM_NONE;
     case IE_PROTO:
         p = im_obj(M, e->a);
-        return p != NULL && p->shape->proto != NULL ? im_hold(M, JIT_OBJVAL(p->shape->proto), JS_TAG_OBJECT) : IM_NONE;
+        return p != NULL && JS_SHAPE(p)->proto != NULL ? im_hold(M, JIT_OBJVAL(JS_SHAPE(p)->proto), JS_TAG_OBJECT) : IM_NONE;
     case IE_HOME:
         p = im_obj(M, e->a);
         return p != NULL && jit_bc_of(JIT_OBJVAL(p)) != NULL && p->u.func.home_object != NULL ?
@@ -391,19 +391,19 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             return IM_NONE;
         if (!im_like_shape(ctx, p, (JSShape *)(uintptr_t)v))
             return e->x ? v : IM_NONE;
-        return take_shape(ctx, M->job, p->shape) >= 0 ? (uint64_t)(uintptr_t)p->shape : IM_NONE;
+        return take_shape(ctx, M->job, JS_SHAPE(p)) >= 0 ? (uint64_t)(uintptr_t)JS_SHAPE(p) : IM_NONE;
     case IE_GSLOT:
         a = im_atom(M, e->a);
         pr = a != JS_ATOM_NULL ? jit_global_slot(ctx, M->job, a, 0) : NULL;
         return pr != NULL ? (uint64_t)(uintptr_t)&pr->u.value : IM_NONE;
     case IE_CFN:
         p = im_obj(M, e->a);
-        return p != NULL && p->class_id == JS_CLASS_C_FUNCTION ? (uint64_t)(uintptr_t)&p->u.cfunc.c_function : IM_NONE;
+        return p != NULL && JS_CLASS(p) == JS_CLASS_C_FUNCTION ? (uint64_t)(uintptr_t)&p->u.cfunc.c_function : IM_NONE;
 #if QJS_EMBED
     case IE_HOST:
         /* where the function has no such entry the code finds no address, and makes the ordinary call */
         p = im_obj(M, e->a);
-        if (p == NULL || p->class_id != JS_CLASS_HOST_FUNCTION)
+        if (p == NULL || JS_CLASS(p) != JS_CLASS_HOST_FUNCTION)
             return IM_NONE;
         return p->u.host_fn.realm == ctx && p->u.host_fn.fn != NULL && e->x >> 2 < p->u.host_fn.fn->n_fast && im_host_types(p->u.host_fn.fn, e->x >> 2) == e->b ?
                (uint64_t)(uintptr_t)im_host(p, e->x) : (uint64_t)(uintptr_t)im_nowhere;
@@ -572,9 +572,9 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         a = im_atom(M, f[2]);
         q = f[3] != 0 ? im_obj(M, f[3]) : NULL;
         if (rt->jit->stats > 3 && p != NULL)
-            JIT_SAY("jit: link: entity %u op %u (%u, %u), class %u, prototype as wanted %d, own property %d\n", f[1], M->ent[f[1]].op, M->ent[f[1]].a, M->ent[f[1]].b, p->class_id,
-                    p->shape->proto == q, find_own_property(&pr, p, a) != NULL);
-        return p != NULL && a != JS_ATOM_NULL && (f[3] == 0 || q != NULL) && p->shape->proto == q && find_own_property(&pr, p, a) == NULL &&
+            JIT_SAY("jit: link: entity %u op %u (%u, %u), class %u, prototype as wanted %d, own property %d\n", f[1], M->ent[f[1]].op, M->ent[f[1]].a, M->ent[f[1]].b, JS_CLASS(p),
+                    JS_SHAPE(p)->proto == q, find_own_property(&pr, p, a) != NULL);
+        return p != NULL && a != JS_ATOM_NULL && (f[3] == 0 || q != NULL) && JS_SHAPE(p)->proto == q && find_own_property(&pr, p, a) == NULL &&
                watch_link(ctx, job->co, p, a);
     case IF_GETTER: case IF_SETTER:
         p = im_obj(M, f[1]);

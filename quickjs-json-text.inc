@@ -358,7 +358,7 @@ static int JSON_NAME(value)(JSParseState *s, const JSON_CHAR **pp, const JSON_CH
                     if (p >= end || *p != '"')
                         goto no_object;
                     p++;
-                    next = c && matched && k < c->n && c->plain[k] && c->shapes[k] == obj->shape && c->shapes[k + 1] != c->shapes[k] &&
+                    next = c && matched && k < c->n && c->plain[k] && c->shapes[k] == JS_SHAPE(obj) && c->shapes[k + 1] != c->shapes[k] &&
                         JSON_NAME(is_next)(ctx, c, k, &p, end);
                     held = !next;
                     if (next) {

@@ -408,4 +408,4 @@ static bool js_wasm_bt_names(JSContext *ctx, const JSRegBtFrame *f, JSValue *nam
     return true;
 }
 static uint32_t js_wasm_bt_number(const JSRegBtFrame *f) { return f->wasm->nimpf + f->wasm_i; }
-static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p) { return rt->wasm != NULL && p->class_id == rt->wasm->cls[JO_FUNC]; }
+static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p) { return rt->wasm != NULL && JS_CLASS(p) == rt->wasm->cls[JO_FUNC]; }

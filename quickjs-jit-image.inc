@@ -567,10 +567,10 @@ static uint64_t im_build(void)
 static uint32_t im_native(JSContext *ctx, const JSObject *p)
 {
 #if QJS_EMBED
-    if (p->class_id == JS_CLASS_HOST_FUNCTION)
+    if (JS_CLASS(p) == JS_CLASS_HOST_FUNCTION)
         return ~1u;
 #endif
-    if (p->class_id != JS_CLASS_C_FUNCTION)
+    if (JS_CLASS(p) != JS_CLASS_C_FUNCTION)
         return ~0u;
     return (uint32_t)intrin_of(p) | (uint32_t)(self_of(p) + 1) << 8 | (uint32_t)(p->u.cfunc.realm == ctx) << 12 | (uint32_t)jit_native_getter(p) << 13 | (uint32_t)p->u.cfunc.cproto << 16 |
            (uint32_t)(p->u.cfunc.cproto == JS_CFUNC_field ? p->u.cfunc.magic : p->u.cfunc.length) << 24;
@@ -599,7 +599,7 @@ static const void *im_host(const JSObject *p, uint32_t x)
 /* Of a getter that reads a field: which. The number of its class depends on the order in which the embedder made its classes. */
 static uint32_t im_field(const JSObject *p)
 {
-    return p->class_id == JS_CLASS_C_FUNCTION && p->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)p->u.cfunc.c_function.generic : 0;
+    return JS_CLASS(p) == JS_CLASS_C_FUNCTION && p->u.cfunc.cproto == JS_CFUNC_field ? (uint32_t)(uintptr_t)p->u.cfunc.c_function.generic : 0;
 }
 
 /* The instruction at `at`, which is at `from` in memory, loads the entry that is at `to`. */

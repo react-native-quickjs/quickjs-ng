@@ -88,7 +88,7 @@ static void js_jit_never(JSRuntime *rt, JSValueConst func)
     JSFunctionBytecode *b;
     JSJitFn *jf;
 
-    if (rt->jit == NULL || !JS_IsObject(func) || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+    if (rt->jit == NULL || !JS_IsObject(func) || !js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(func))))
         return;
     b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
     jf = jit_fn(rt, b);
@@ -607,7 +607,7 @@ int JS_JITTestFunction(JSContext *ctx, JSValueConst func, int what)
     int exits = what >> 2;
 
     what &= 3;
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(func))))
         return -1;
     b = JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
     if (J == NULL || J->mode == JS_JIT_OFF || J->image != NULL)

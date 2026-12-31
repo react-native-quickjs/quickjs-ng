@@ -65,7 +65,7 @@ QJSKind JS_GetKind(JSValueConst v)
 
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return QJS_KIND_NONE;
-    id = JS_VALUE_GET_OBJ(v)->class_id;
+    id = JS_CLASS(JS_VALUE_GET_OBJ(v));
     if (id >= JS_CLASS_UINT8C_ARRAY && id <= JS_CLASS_FLOAT64_ARRAY)
         return QJS_KIND_TYPED_ARRAY;
     if (id < countof(kinds) && kinds[id] != 0)
@@ -89,9 +89,9 @@ bool JS_IsDenseArray(JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(v);
-    if (p->class_id != JS_CLASS_ARRAY || (!p->fast_array && !js_array_is_frozen(p)) || (p->fast_array && p->holey))
+    if (JS_CLASS(p) != JS_CLASS_ARRAY || (!p->fast_array && !js_array_is_frozen(p)) || (p->fast_array && p->holey))
         return false;
-    len = p->prop[0].u.value;
+    len = JS_PROPS(p)[0].u.value;
     return JS_VALUE_GET_TAG(len) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(len) == js_array_held(p);
 }
 
@@ -101,7 +101,7 @@ bool JS_HasOwnClass(JSValueConst v)
 
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
-    id = JS_VALUE_GET_OBJ(v)->class_id;
+    id = JS_CLASS(JS_VALUE_GET_OBJ(v));
     return id != JS_CLASS_OBJECT && id != JS_CLASS_HOST && id != JS_CLASS_HOST_EXOTIC && id != JS_CLASS_HOST_CALLABLE &&
         id != JS_CLASS_HOST_CALLABLE_EXOTIC;
 }
@@ -112,8 +112,8 @@ static JSValueConst js_known_constructor(JSObject *p)
     JSProperty *pr;
     JSShapeProperty *prs;
 
-    for (; p != NULL; p = p->shape->proto) {
-        if (p->class_id == JS_CLASS_PROXY)
+    for (; p != NULL; p = JS_SHAPE(p)->proto) {
+        if (JS_CLASS(p) == JS_CLASS_PROXY)
             break;
         prs = find_own_property(&pr, p, JS_ATOM_constructor);
         if (!prs)
@@ -133,9 +133,9 @@ static JSContext *js_function_context(JSValueConst v)
 
     for (depth = 0; JS_IsObject(v) && depth < 1000; depth++) {
         p = JS_VALUE_GET_OBJ(v);
-        if (js_class_has_bytecode(p->class_id))
+        if (js_class_has_bytecode(JS_CLASS(p)))
             return p->u.func.function_bytecode->realm;
-        switch (p->class_id) {
+        switch (JS_CLASS(p)) {
         case JS_CLASS_C_FUNCTION:
             return p->u.cfunc.realm;
         case JS_CLASS_HOST_FUNCTION:
@@ -176,8 +176,8 @@ JSContext *JS_GetObjectContext(JSValueConst obj)
 
         if (JS_VALUE_GET_TAG(ctx1->global_obj) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(ctx1->global_obj) == p)
             return ctx1;
-        for (q = p->shape->proto; q != NULL && JS_IsObject(ctx1->class_proto[JS_CLASS_OBJECT]); q = q->shape->proto)
-            if (q == JS_VALUE_GET_OBJ(ctx1->class_proto[JS_CLASS_OBJECT]) && q->shape->proto == NULL && q == p->shape->proto)
+        for (q = JS_SHAPE(p)->proto; q != NULL && JS_IsObject(ctx1->class_proto[JS_CLASS_OBJECT]); q = JS_SHAPE(q)->proto)
+            if (q == JS_VALUE_GET_OBJ(ctx1->class_proto[JS_CLASS_OBJECT]) && JS_SHAPE(q)->proto == NULL && q == JS_SHAPE(p)->proto)
                 return ctx1;
     }
     return ctx;
@@ -213,7 +213,7 @@ static void js_keep_constructor_name(JSContext *ctx, JSObject *p)
     JSEmbedRT *e = &ctx->rt->embed;
     JSValue name;
 
-    if (!p->extensible || p->is_exotic || p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+    if (!p->extensible || p->is_exotic || JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
         return;
     name = get_func_name_value(ctx, js_known_constructor(p));
     if (!JS_IsString(name) || js_string_length(name) == 0) {
@@ -251,15 +251,15 @@ JSValue JS_GetConstructorName(JSContext *ctx, JSValueConst obj)
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         JSProperty *pr;
 
-        if (!p->shape->proto && ctx->rt->embed.kept_name != JS_ATOM_NULL && find_own_property(&pr, p, ctx->rt->embed.kept_name))
+        if (!JS_SHAPE(p)->proto && ctx->rt->embed.kept_name != JS_ATOM_NULL && find_own_property(&pr, p, ctx->rt->embed.kept_name))
             return js_dup(pr->u.value);
         name = get_func_name_value(ctx, js_known_constructor(JS_VALUE_GET_OBJ(obj)));
         if (JS_IsString(name) && js_string_length(name) != 0)
             return name;
         JS_FreeValue(ctx, name);
-        if (p->shape->proto && ctx->rt->embed.maker_name != JS_ATOM_NULL && find_own_property(&pr, p->shape->proto, ctx->rt->embed.maker_name))
+        if (JS_SHAPE(p)->proto && ctx->rt->embed.maker_name != JS_ATOM_NULL && find_own_property(&pr, JS_SHAPE(p)->proto, ctx->rt->embed.maker_name))
             return js_dup(pr->u.value);
-        if (p->class_id == JS_CLASS_ARRAY)
+        if (JS_CLASS(p) == JS_CLASS_ARRAY)
             return JS_AtomToString(ctx, JS_ATOM_Array);
     }
     return JS_AtomToString(ctx, JS_ATOM_Object);
@@ -279,7 +279,7 @@ JSValue JS_PreviewEntries(JSContext *ctx, JSValueConst obj, bool *is_key_value)
     if (!JS_IsObject(obj))
         return JS_UNDEFINED;
     p = JS_VALUE_GET_OBJ(obj);
-    switch (p->class_id) {
+    switch (JS_CLASS(p)) {
     case JS_CLASS_MAP:
     case JS_CLASS_WEAKMAP:
         s = p->u.map_state;
@@ -295,7 +295,7 @@ JSValue JS_PreviewEntries(JSContext *ctx, JSValueConst obj, bool *is_key_value)
         it = p->u.map_iterator_data;
         s = it && JS_IsObject(it->obj) ? JS_VALUE_GET_OBJ(it->obj)->u.map_state : NULL;
         kind = it ? it->kind : JS_ITERATOR_KIND_KEY;
-        if (p->class_id == JS_CLASS_SET_ITERATOR && kind == JS_ITERATOR_KIND_VALUE)
+        if (JS_CLASS(p) == JS_CLASS_SET_ITERATOR && kind == JS_ITERATOR_KIND_VALUE)
             kind = JS_ITERATOR_KIND_KEY;
         break;
     default:
@@ -313,7 +313,7 @@ JSValue JS_PreviewEntries(JSContext *ctx, JSValueConst obj, bool *is_key_value)
         if (kind != JS_ITERATOR_KIND_VALUE && JS_DefinePropertyValueUint32(ctx, arr, n++, js_dup(mr->key), JS_PROP_C_W_E) < 0)
             goto fail;
         if (kind != JS_ITERATOR_KIND_KEY &&
-            JS_DefinePropertyValueUint32(ctx, arr, n++, js_dup(p->class_id == JS_CLASS_SET_ITERATOR ? mr->key : mr->value), JS_PROP_C_W_E) < 0)
+            JS_DefinePropertyValueUint32(ctx, arr, n++, js_dup(JS_CLASS(p) == JS_CLASS_SET_ITERATOR ? mr->key : mr->value), JS_PROP_C_W_E) < 0)
             goto fail;
     }
     return arr;
@@ -370,7 +370,7 @@ static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHos
         js_autoinit_free(ctx->rt, pr);
         prs->flags &= ~JS_PROP_TMASK;
         pr->u.value = JS_UNDEFINED;
-        js_aot_content_store(ctx->rt, p, (uint32_t)(pr - p->prop), v);
+        js_aot_content_store(ctx->rt, p, (uint32_t)(pr - JS_PROPS(p)), v);
         pr->u.value = v;
         ret = 0;
     }
@@ -387,7 +387,7 @@ int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom name, QJSLazy
     JSLazyHost *l;
     JSProperty *pr;
 
-    if (!p || p->class_id == JS_CLASS_PROXY || (p->is_exotic && p->class_id != JS_CLASS_HOST_EXOTIC && p->class_id != JS_CLASS_HOST_CALLABLE_EXOTIC)) {
+    if (!p || JS_CLASS(p) == JS_CLASS_PROXY || (p->is_exotic && JS_CLASS(p) != JS_CLASS_HOST_EXOTIC && JS_CLASS(p) != JS_CLASS_HOST_CALLABLE_EXOTIC)) {
         JS_FreeValue(ctx, data);
         JS_ThrowTypeError(ctx, "the object can have no such property");
         return -1;
@@ -482,7 +482,7 @@ static int js_native_data_flags(JSObject *getter)
 {
     JSCFunctionDataRecord *r;
 
-    if (!getter || getter->class_id != JS_CLASS_C_FUNCTION_DATA)
+    if (!getter || JS_CLASS(getter) != JS_CLASS_C_FUNCTION_DATA)
         return -1;
     r = getter->u.c_function_data_record;
     return r->func == js_native_data_get ? JS_VALUE_GET_INT(r->data[JS_ND_FLAGS]) : -1;
@@ -851,7 +851,7 @@ int JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj)
 {
     JSObject *p = JS_IsObject(obj) ? JS_VALUE_GET_OBJ(obj) : NULL;
 
-    if (!p || p->class_id == JS_CLASS_ERROR || p->class_id == JS_CLASS_PROXY) {
+    if (!p || JS_CLASS(p) == JS_CLASS_ERROR || JS_CLASS(p) == JS_CLASS_PROXY) {
         JS_ThrowTypeError(ctx, "the prototype of this value cannot be made immutable");
         return -1;
     }
@@ -871,7 +871,7 @@ int JS_RevokeProxy(JSContext *ctx, JSValueConst proxy)
 
 JSValue JS_GetBoundTarget(JSContext *ctx, JSValueConst func)
 {
-    if (!JS_IsObject(func) || JS_VALUE_GET_OBJ(func)->class_id != JS_CLASS_BOUND_FUNCTION)
+    if (!JS_IsObject(func) || JS_CLASS(JS_VALUE_GET_OBJ(func)) != JS_CLASS_BOUND_FUNCTION)
         return JS_UNDEFINED;
     return js_dup(JS_VALUE_GET_OBJ(func)->u.bound_function->func_obj);
 }

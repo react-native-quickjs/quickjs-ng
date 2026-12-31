@@ -114,7 +114,7 @@ static void js_quiet_functions(JSRuntime *rt)
         JSValue f = JS_GetPropertyInt64(ctx, list, i), how = JS_GetPropertyInt64(ctx, list, i + 1);
         JSObject *p = JS_VALUE_GET_OBJ(f);
 
-        if (p->class_id == JS_CLASS_C_FUNCTION)
+        if (JS_CLASS(p) == JS_CLASS_C_FUNCTION)
             rt->debug_quiet_fns[rt->debug_quiet_nfns++] = (JSQuietFn) { (void *)p->u.cfunc.c_function.generic, p->u.cfunc.magic, JS_VALUE_GET_INT(how) };
         JS_FreeValue(ctx, f);
         JS_FreeValue(ctx, how);
@@ -236,13 +236,13 @@ static bool js_quiet_may_write(JSContext *ctx, JSValueConst v)
     for (depth = 0; ; depth++) {
         if (depth > 100 || !js_quiet_made(ctx->rt, p))
             return js_quiet_stop(ctx);
-        if (is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) {
+        if (is_typed_array(JS_CLASS(p)) || JS_CLASS(p) == JS_CLASS_DATAVIEW) {
             JSTypedArray *ta = p->u.typed_array;
 
             if (ta == NULL || ta->buffer == NULL)
                 return true;
             p = ta->buffer;
-        } else if (p->class_id == JS_CLASS_PROXY && p->u.proxy_data != NULL && JS_VALUE_GET_TAG(p->u.proxy_data->target) == JS_TAG_OBJECT) {
+        } else if (JS_CLASS(p) == JS_CLASS_PROXY && p->u.proxy_data != NULL && JS_VALUE_GET_TAG(p->u.proxy_data->target) == JS_TAG_OBJECT) {
             p = JS_VALUE_GET_OBJ(p->u.proxy_data->target);
         } else {
             return true;
@@ -252,7 +252,7 @@ static bool js_quiet_may_write(JSContext *ctx, JSValueConst v)
 
 static JSFunctionBytecode *js_quiet_bc(JSValueConst func)
 {
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(func))))
         return NULL;
     return JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
 }
@@ -343,7 +343,7 @@ static bool js_quiet_may_call(JSContext *ctx, JSValueConst func, JSValueConst se
         return true;
     if (rt->debug_quiet->stopped)
         return js_quiet_stop(ctx);
-    switch (p->class_id) {
+    switch (JS_CLASS(p)) {
     case JS_CLASS_BOUND_FUNCTION:
     case JS_CLASS_PROXY:
     case JS_CLASS_ASYNC_FUNCTION:
@@ -396,7 +396,7 @@ static JSValue js_quiet_make(JSContext *ctx, JSValueConst func, JSValueConst sel
     JSValue r;
 
     q->making++;
-    r = q->calls[JS_VALUE_GET_OBJ(func)->class_id](ctx, func, self, argc, argv, flags);
+    r = q->calls[JS_CLASS(JS_VALUE_GET_OBJ(func))](ctx, func, self, argc, argv, flags);
     q->making--;
     return r;
 }
@@ -408,12 +408,12 @@ static JSValue js_quiet_call(JSContext *ctx, JSValueConst func, JSValueConst sel
 
     if (!js_quiet_may_call(ctx, func, self, flags))
         return JS_EXCEPTION;
-    if (p->class_id == JS_CLASS_C_FUNCTION && !q->making)
+    if (JS_CLASS(p) == JS_CLASS_C_FUNCTION && !q->making)
         for (int i = 0; i < ctx->rt->debug_quiet_nown; i++)
             if (ctx->rt->debug_quiet_own[i].how == JS_QUIET_MAKE && ctx->rt->debug_quiet_own[i].func == (void *)p->u.cfunc.c_function.generic &&
                 ctx->rt->debug_quiet_own[i].magic == p->u.cfunc.magic)
                 return js_quiet_make(ctx, func, self, argc, argv, flags);
-    return ctx->rt->debug_quiet->calls[JS_VALUE_GET_OBJ(func)->class_id](ctx, func, self, argc, argv, flags);
+    return ctx->rt->debug_quiet->calls[JS_CLASS(JS_VALUE_GET_OBJ(func))](ctx, func, self, argc, argv, flags);
 }
 
 #if QJS_REGVM
@@ -436,8 +436,8 @@ static bool js_quiet_may_set(JSContext *ctx, JSVarRef *v, const JSRegRun *f)
    in it is the program's own. */
 static bool js_quiet_may_advance(JSContext *ctx, JSValueConst it)
 {
-    return JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_OBJECT ||
-        JS_VALUE_GET_OBJ(it)->class_id == JS_CLASS_ARRAY || js_quiet_may_write(ctx, it);
+    return JS_VALUE_GET_TAG(it) != JS_TAG_OBJECT || JS_CLASS(JS_VALUE_GET_OBJ(it)) == JS_CLASS_OBJECT ||
+        JS_CLASS(JS_VALUE_GET_OBJ(it)) == JS_CLASS_ARRAY || js_quiet_may_write(ctx, it);
 }
 
 /* May the instruction run? */
@@ -746,10 +746,10 @@ void JS_SetQuietFunction(JSContext *ctx, JSValueConst func, JSQuietKind kind)
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || kind == JS_QUIET_CODE)
         return;
     p = JS_VALUE_GET_OBJ(func);
-    if (p->class_id == JS_CLASS_C_FUNCTION) {
+    if (JS_CLASS(p) == JS_CLASS_C_FUNCTION) {
         fn.func = (void *)p->u.cfunc.c_function.generic;
         fn.magic = p->u.cfunc.magic;
-    } else if (p->class_id == JS_CLASS_C_FUNCTION_DATA && kind != JS_QUIET_MAKE) {
+    } else if (JS_CLASS(p) == JS_CLASS_C_FUNCTION_DATA && kind != JS_QUIET_MAKE) {
         fn.func = (void *)p->u.c_function_data_record->func;
         fn.magic = p->u.c_function_data_record->magic;
     } else {

@@ -96,7 +96,7 @@ static JSErrorStackData *js_stack_data_of(JSValueConst v)
 {
     JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
 
-    if (!p || p->class_id != JS_CLASS_ERROR || JS_VALUE_GET_TAG(p->u.object_data) != JS_TAG_OBJECT)
+    if (!p || JS_CLASS(p) != JS_CLASS_ERROR || JS_VALUE_GET_TAG(p->u.object_data) != JS_TAG_OBJECT)
         return NULL;
     return JS_GetOpaque(p->u.object_data, JS_CLASS_ERROR_STACK);
 }
@@ -106,7 +106,7 @@ static bool js_error_is_trap(JSValueConst error)
 {
     JSErrorStackData *esd = js_stack_data_of(error);
 
-    return esd ? esd->is_trap : JS_IsObject(error) && JS_VALUE_GET_OBJ(error)->class_id == JS_CLASS_ERROR &&
+    return esd ? esd->is_trap : JS_IsObject(error) && JS_CLASS(JS_VALUE_GET_OBJ(error)) == JS_CLASS_ERROR &&
                                 JS_IsBool(JS_VALUE_GET_OBJ(error)->u.object_data);
 }
 
@@ -223,7 +223,7 @@ static JSFunctionBytecode *js_frame_code(const JSRegBtFrame *f, int *pc)
 {
     JSFunctionBytecode *b = f->bc;
 
-    if (!b && js_class_has_bytecode(JS_VALUE_GET_OBJ(f->func)->class_id))
+    if (!b && js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(f->func))))
         b = JS_VALUE_GET_OBJ(f->func)->u.func.function_bytecode;
     if (b && f->rpc >= 0 && f->program)
         b = f->program;
@@ -236,7 +236,7 @@ static JSObject *js_settled_by(JSValueConst func)
 {
     JSObject *p = JS_IsObject(func) ? JS_VALUE_GET_OBJ(func) : NULL;
 
-    if (!p || (p->class_id != JS_CLASS_PROMISE_RESOLVE_FUNCTION && p->class_id != JS_CLASS_PROMISE_REJECT_FUNCTION))
+    if (!p || (JS_CLASS(p) != JS_CLASS_PROMISE_RESOLVE_FUNCTION && JS_CLASS(p) != JS_CLASS_PROMISE_REJECT_FUNCTION))
         return NULL;
     return js_promise_of(p->u.promise_function_data->promise);
 }
@@ -285,7 +285,7 @@ static JSObject *js_awaiting(JSObject *promise, JSWaiter *w)
         JSValueConst f = e->argv[i ? JR_VALUE : JR_HANDLER];
         JSCFunctionDataRecord *r;
 
-        if (!JS_IsObject(f) || (p = JS_VALUE_GET_OBJ(f))->class_id != JS_CLASS_C_FUNCTION_DATA)
+        if (!JS_IsObject(f) || JS_CLASS(p = JS_VALUE_GET_OBJ(f)) != JS_CLASS_C_FUNCTION_DATA)
             continue;
         r = p->u.c_function_data_record;
         if (r->func == js_promise_all_resolve_element) {
@@ -312,9 +312,9 @@ static bool js_has_no_site(JSValueConst func)
     if (!JS_IsObject(func))
         return false;
     p = JS_VALUE_GET_OBJ(func);
-    if (p->class_id == JS_CLASS_HOST_FUNCTION)
+    if (JS_CLASS(p) == JS_CLASS_HOST_FUNCTION)
         return true;
-    if (p->class_id != JS_CLASS_C_FUNCTION)
+    if (JS_CLASS(p) != JS_CLASS_C_FUNCTION)
         return false;
     f = p->u.cfunc.c_function.generic;
     return f == js_array_constructor || f == (JSCFunction *)js_function_apply || f == js_reflect_apply || f == js_reflect_construct;
@@ -336,7 +336,7 @@ static bool js_frame_runs(JSContext *ctx, const JSRegBtFrame *f, JSValueConst fu
 
     if (JS_IsObject(f->func))
         return JS_VALUE_GET_OBJ(f->func) == p;
-    return f->bc && js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode == f->bc;
+    return f->bc && js_class_has_bytecode(JS_CLASS(p)) && p->u.func.function_bytecode == f->bc;
 }
 
 /* The promise that the coroutine with the frame `sf` settles, or NULL */
@@ -347,7 +347,7 @@ static JSObject *js_frame_promise(const JSStackFrame *sf, const JSFunctionByteco
     if (b->func_kind == JS_FUNC_ASYNC_GENERATOR && sf->cur_gc_obj && JS_GC_TYPE(sf->cur_gc_obj) == JS_GC_OBJ_TYPE_JS_OBJECT) {
         const JSObject *g = (const JSObject *)sf->cur_gc_obj;
 
-        return g->class_id == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
+        return JS_CLASS(g) == JS_CLASS_ASYNC_GENERATOR && g->u.async_generator_data ? js_generator_promise(g->u.async_generator_data) : NULL;
     }
     return NULL;
 }
@@ -671,7 +671,7 @@ static JSValue js_tag_or_constructor(JSContext *ctx, JSObject *p)
     JSValueConst v;
     JSValue name;
 
-    for (; p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+    for (; p != NULL && JS_CLASS(p) != JS_CLASS_PROXY; p = JS_SHAPE(p)->proto) {
         v = js_plain_property(p, JS_ATOM_Symbol_toStringTag);
         if (JS_IsString(v))
             return js_dup(v);
@@ -691,7 +691,7 @@ static JSValue js_builtin_type_name(JSContext *ctx, JSValueConst func)
 {
     static const char *const spaces[] = { "JSON", "Math", "Reflect", "Atomics", "Intl", "WebAssembly", "console" };
     JSObject *f = JS_VALUE_GET_OBJ(func), *p;
-    JSContext *realm = f->class_id == JS_CLASS_C_FUNCTION ? f->u.cfunc.realm : NULL;
+    JSContext *realm = JS_CLASS(f) == JS_CLASS_C_FUNCTION ? f->u.cfunc.realm : NULL;
     JSValue name = JS_UNDEFINED;
     JSValueConst v, c;
     JSAtom atom, atom1;
@@ -759,7 +759,7 @@ static JSValue js_site_type_name(JSContext *ctx, const JSSite *s)
     if (JS_VALUE_GET_TAG(s->receiver) == JS_TAG_UNINITIALIZED || JS_IsUndefined(s->receiver) || JS_IsNull(s->receiver))
         return JS_UNDEFINED;
     if (JS_IsObject(s->receiver)) {
-        if (JS_VALUE_GET_OBJ(s->receiver)->class_id == JS_CLASS_PROXY)
+        if (JS_CLASS(JS_VALUE_GET_OBJ(s->receiver)) == JS_CLASS_PROXY)
             return JS_NewString(ctx, "Proxy");
         if (JS_IsFunction(ctx, s->receiver)) {
             name = get_func_name_value(ctx, s->receiver);
@@ -799,7 +799,7 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
     f = JS_VALUE_GET_OBJ(s->func);
     atom = s->bc->func_name;
     if (atom != JS_ATOM_NULL) {
-        for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
+        for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && JS_CLASS(p) != JS_CLASS_PROXY; p = JS_SHAPE(p)->proto) {
             prs = find_own_property(&pr, p, atom);
             if (prs) {
                 if (js_property_is(prs, pr, f))
@@ -808,9 +808,9 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
             }
         }
     }
-    for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && p->class_id != JS_CLASS_PROXY; p = p->shape->proto) {
-        for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
-            if (prs->atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING || !js_property_is(prs, &p->prop[i], f))
+    for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && JS_CLASS(p) != JS_CLASS_PROXY; p = JS_SHAPE(p)->proto) {
+        for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
+            if (prs->atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING || !js_property_is(prs, &JS_PROPS(p)[i], f))
                 continue;
             if (found != JS_ATOM_NULL && found != prs->atom)
                 return JS_NULL;
@@ -2058,7 +2058,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
     JSValue pending, obj;
     const bool waits = e->place_waits;
     /* an error whose frames are taken once more keeps the new ones in the same way */
-    const bool again = (backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) && JS_IsObject(error_val) && JS_VALUE_GET_OBJ(error_val)->class_id == JS_CLASS_ERROR && js_has_error_stack(JS_VALUE_GET_OBJ(error_val));
+    const bool again = (backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) && JS_IsObject(error_val) && JS_CLASS(JS_VALUE_GET_OBJ(error_val)) == JS_CLASS_ERROR && js_has_error_stack(JS_VALUE_GET_OBJ(error_val));
     const bool kept = again || can_store_error_stack(error_val);
 
     if (kept || (backtrace_flags & JS_BACKTRACE_FLAG_FILTER_FUNC) || can_add_backtrace(error_val)) {
@@ -2090,7 +2090,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val, JSValueConst
             }
         } else if (esd) {
             obj = js_make_stack(ctx, esd, error_val);
-            if (!JS_IsException(obj) && JS_VALUE_GET_OBJ(error_val)->class_id == JS_CLASS_OBJECT && js_own_key(ctx, &e->kept_sites)) {
+            if (!JS_IsException(obj) && JS_CLASS(JS_VALUE_GET_OBJ(error_val)) == JS_CLASS_OBJECT && js_own_key(ctx, &e->kept_sites)) {
                 /* V8 keeps the frames of any object, and hosts ask for the first one */
                 JSValue keep = JS_NewObjectClass(ctx, JS_CLASS_ERROR_STACK);
 
@@ -2484,8 +2484,8 @@ static bool js_has_plain_to_string(JSContext *ctx, JSObject *p)
 {
     JSProperty *pr;
 
-    for (; p != NULL; p = p->shape->proto) {
-        if (p->class_id == JS_CLASS_PROXY)
+    for (; p != NULL; p = JS_SHAPE(p)->proto) {
+        if (JS_CLASS(p) == JS_CLASS_PROXY)
             return true;
         if (find_own_property(&pr, p, JS_ATOM_toString))
             return JS_IsObject(ctx->class_proto[JS_CLASS_OBJECT]) && p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]);
@@ -2520,13 +2520,13 @@ static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v)
         return;
     }
     p = JS_VALUE_GET_OBJ(v);
-    if (JS_IsFunction(ctx, v) && p->class_id != JS_CLASS_PROXY) {
+    if (JS_IsFunction(ctx, v) && JS_CLASS(p) != JS_CLASS_PROXY) {
         s = js_function_toString(ctx, v, 0, NULL);
         js_put_value(ctx, d, s);
         JS_FreeValue(ctx, s);
         return;
     }
-    if (p->class_id == JS_CLASS_ERROR) {
+    if (JS_CLASS(p) == JS_CLASS_ERROR) {
         s = js_tag_or_constructor(ctx, p);
         if (JS_IsString(s))
             js_put_value(ctx, d, s);
@@ -2552,13 +2552,13 @@ static void js_put_shown(JSContext *ctx, DynBuf *d, JSValueConst v)
         return;
     }
     dbuf_putstr(d, "[object ");
-    for (tag = JS_UNDEFINED; p != NULL && !JS_IsString(tag); p = p->shape->proto)
+    for (tag = JS_UNDEFINED; p != NULL && !JS_IsString(tag); p = JS_SHAPE(p)->proto)
         tag = js_plain_property(p, JS_ATOM_Symbol_toStringTag);
     p = JS_VALUE_GET_OBJ(v);
     if (JS_IsString(tag))
         js_put_value(ctx, d, tag);
-    else if (p->class_id == JS_CLASS_ARRAY || p->class_id == JS_CLASS_DATE || p->class_id == JS_CLASS_REGEXP || is_typed_array(p->class_id))
-        dbuf_putstr(d, JS_AtomGetStr(ctx, buf, sizeof(buf), ctx->rt->class_array[p->class_id].class_name));
+    else if (JS_CLASS(p) == JS_CLASS_ARRAY || JS_CLASS(p) == JS_CLASS_DATE || JS_CLASS(p) == JS_CLASS_REGEXP || is_typed_array(JS_CLASS(p)))
+        dbuf_putstr(d, JS_AtomGetStr(ctx, buf, sizeof(buf), ctx->rt->class_array[JS_CLASS(p)].class_name));
     else
         dbuf_putstr(d, "Object");
     dbuf_putc(d, ']');
@@ -2574,7 +2574,7 @@ static const char *js_type_word(JSContext *ctx, JSValueConst v)
 static bool js_holds_function(JSObject *p, JSAtom name, const JSObject *f)
 {
     JSProperty *pr;
-    JSShapeProperty *prs = p->class_id == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, name);
+    JSShapeProperty *prs = JS_CLASS(p) == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, name);
 
     if (!prs)
         return false;
@@ -2588,7 +2588,7 @@ static JSObject *js_running_builtin(JSContext *ctx)
 {
     JSStackFrame *sf = ctx->rt->current_stack_frame;
 
-    if (sf == NULL || !JS_IsObject(sf->cur_func) || JS_VALUE_GET_OBJ(sf->cur_func)->class_id != JS_CLASS_C_FUNCTION)
+    if (sf == NULL || !JS_IsObject(sf->cur_func) || JS_CLASS(JS_VALUE_GET_OBJ(sf->cur_func)) != JS_CLASS_C_FUNCTION)
         return NULL;
     return JS_VALUE_GET_OBJ(sf->cur_func);
 }
@@ -2656,7 +2656,7 @@ static bool js_put_builtin(JSContext *ctx, DynBuf *d)
         if (!JS_IsObject(realm->class_proto[i]))
             continue;
         /* the methods of typed arrays are in the prototype of their prototypes */
-        for (p = JS_VALUE_GET_OBJ(realm->class_proto[i]); p != NULL && p->class_id != JS_CLASS_PROXY; p = is_typed_array(i) ? p->shape->proto : NULL) {
+        for (p = JS_VALUE_GET_OBJ(realm->class_proto[i]); p != NULL && JS_CLASS(p) != JS_CLASS_PROXY; p = is_typed_array(i) ? JS_SHAPE(p)->proto : NULL) {
             if (js_holds_function(p, atom, f)) {
                 type = i == JS_CLASS_ITERATOR ? JS_NewString(ctx, "Iterator") : js_tag_or_constructor(ctx, p);
                 break;
@@ -3181,8 +3181,8 @@ static void js_name_json_error(JSContext *ctx, JSValueConst source)
     int i, from, to, line = 1, start = 0, len;
     JSObject *p;
 
-    if (!JS_IsObject(err) || (p = JS_VALUE_GET_OBJ(err))->class_id != JS_CLASS_ERROR || p->shape->proto == NULL ||
-        !JS_IsObject(ctx->native_error_proto[JS_SYNTAX_ERROR]) || p->shape->proto != JS_VALUE_GET_OBJ(ctx->native_error_proto[JS_SYNTAX_ERROR]))
+    if (!JS_IsObject(err) || JS_CLASS(p = JS_VALUE_GET_OBJ(err)) != JS_CLASS_ERROR || JS_SHAPE(p)->proto == NULL ||
+        !JS_IsObject(ctx->native_error_proto[JS_SYNTAX_ERROR]) || JS_SHAPE(p)->proto != JS_VALUE_GET_OBJ(ctx->native_error_proto[JS_SYNTAX_ERROR]))
         return;
     pending = JS_GetException(ctx);
     str = JS_ToString(ctx, source); /* a string already */
@@ -3250,7 +3250,7 @@ static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *
     JSShapeProperty *prs;
     char buf[ATOM_GET_STR_BUF_SIZE];
 
-    if (p->class_id == JS_CLASS_ARRAY) {
+    if (JS_CLASS(p) == JS_CLASS_ARRAY) {
         uint32_t len;
 
         if (!js_get_length32(ctx, &len, JS_MKPTR(JS_TAG_OBJECT, p))) {
@@ -3266,12 +3266,12 @@ static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *
             }
         }
     }
-    if (p->class_id == JS_CLASS_PROXY)
+    if (JS_CLASS(p) == JS_CLASS_PROXY)
         return false;
-    for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
+    for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
         if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
             continue;
-        if (JS_IsObject(p->prop[i].u.value) && JS_VALUE_GET_OBJ(p->prop[i].u.value) == q) {
+        if (JS_IsObject(JS_PROPS(p)[i].u.value) && JS_VALUE_GET_OBJ(JS_PROPS(p)[i].u.value) == q) {
             const char *name = JS_AtomGetStr(ctx, buf, sizeof(buf), prs->atom);
 
             dbuf_printf(d, __JS_AtomIsTaggedInt(prs->atom) ? "index %s" : "property '%s'", name);
@@ -3402,7 +3402,7 @@ static JSValue js_wrong_receiver(JSContext *ctx, const char *method, JSValueCons
     char buf[128];
     const char *str = JS_IsString(v) ? JS_ToCString(ctx, v) : NULL;
 
-    while (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_PROXY && JS_VALUE_GET_OBJ(v)->u.proxy_data != NULL)
+    while (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(v)) == JS_CLASS_PROXY && JS_VALUE_GET_OBJ(v)->u.proxy_data != NULL)
         v = JS_VALUE_GET_OBJ(v)->u.proxy_data->target;
     JS_ThrowTypeError(ctx, "Method %s called on incompatible receiver %s", method, str ? str : js_brief_value(ctx, v, buf, sizeof(buf)));
     JS_FreeCString(ctx, str);

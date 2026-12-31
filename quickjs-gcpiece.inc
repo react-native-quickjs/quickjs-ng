@@ -250,7 +250,7 @@ static bool gcp_is_big(const JSGCObjectHeader *gp)
 {
     const JSObject *p = (const JSObject *)gp;
 
-    return JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && p->class_id == JS_CLASS_ARRAY && p->fast_array && JS_ARR_GENERIC(p) && !p->has_weak_ref &&
+    return JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS(p) == JS_CLASS_ARRAY && p->fast_array && JS_ARR_GENERIC(p) && !p->has_weak_ref &&
            js_array_held(p) > GCP_PART;
 }
 
@@ -258,7 +258,7 @@ static bool gcp_is_big(const JSGCObjectHeader *gp)
    meanwhile. What it stores or drops is counted, and so is live; before elements change places uncounted, gcp_reorder ends this. */
 static void gcp_big_begin(JSRuntime *rt, JSObject *p, bool edges, JS_MarkFunc *f)
 {
-    JSShape *sh = p->shape;
+    JSShape *sh = JS_SHAPE(p);
     JSShapeProperty *pr = get_shape_prop(sh);
     int k;
 
@@ -267,9 +267,9 @@ static void gcp_big_begin(JSRuntime *rt, JSObject *p, bool edges, JS_MarkFunc *f
         if (pr->atom == JS_ATOM_NULL)
             continue;
         if (pr->flags & JS_PROP_TMASK)
-            mark_prop_special(rt, &p->prop[k], pr, f);
+            mark_prop_special(rt, &JS_PROPS(p)[k], pr, f);
         else
-            JS_MarkValue(rt, p->prop[k].u.value, f);
+            JS_MarkValue(rt, JS_PROPS(p)[k].u.value, f);
     }
     rt->gcp.big = GC_HDR(p);
     rt->gcp.big_k = 0;
@@ -674,8 +674,8 @@ static void gcp_check_edge(JSRuntime *rt, JSGCObjectHeader *c)
 {
     if (JS_GC_ENROLLED(c) && gcp_bad++ < 10)
         fprintf(stderr, "gc pieces: garbage %p (type %d class %d) is held by %p (type %d class %d)\n", (void *)c, JS_GC_TYPE(c),
-                JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)c)->class_id : -1, (void *)gcp_from, JS_GC_TYPE(gcp_from),
-                JS_GC_TYPE(gcp_from) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)gcp_from)->class_id : -1);
+                JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT ? JS_CLASS((JSObject *)c) : -1, (void *)gcp_from, JS_GC_TYPE(gcp_from),
+                JS_GC_TYPE(gcp_from) == JS_GC_OBJ_TYPE_JS_OBJECT ? JS_CLASS((JSObject *)gcp_from) : -1);
 }
 static void gcp_check(JSRuntime *rt)
 {
@@ -699,7 +699,7 @@ static void gcp_check(JSRuntime *rt)
 
         if ((m->ext != 0 || JS_REF_COUNT(p) != 0) && gcp_bad++ < 10)
             fprintf(stderr, "gc pieces: garbage %p (type %d class %d) has %d counts and %d of them from outside\n", (void *)p, JS_GC_TYPE(p),
-                    JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? ((JSObject *)p)->class_id : -1, m->rc, m->ext + JS_REF_COUNT(p));
+                    JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? JS_CLASS((JSObject *)p) : -1, m->rc, m->ext + JS_REF_COUNT(p));
     }
     if (gcp_bad)
         abort();
@@ -889,8 +889,8 @@ static void gcp_step1(JSRuntime *rt)
                         const JSObject *q = (const JSObject *)((const uint8_t *)p + 3 * (size_t)b.size);
 
                         if (JS_GC_TYPE(q) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_GC_ENROLLED(q)) {
-                            __builtin_prefetch(q->prop, 0);
-                            __builtin_prefetch(q->shape, 0);
+                            __builtin_prefetch(JS_PROPS(q), 0);
+                            __builtin_prefetch(JS_SHAPE(q), 0);
                         }
                     }
                     rt->gcp.cell++;
@@ -1063,7 +1063,7 @@ static inline void js_hide_dead(JSRuntime *rt, JSObject *p)
     if (unlikely(p->has_weak_ref))
         reset_weak_ref(rt, weak_take(rt, p));
 #if QJS_JIT
-    if (p->class_id == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->jit_self == p)
+    if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->jit_self == p)
         p->u.func.function_bytecode->jit_self = NULL;
 #endif
 }
@@ -1078,26 +1078,26 @@ static bool gcp_is_whole(JSObject *p)
     uint32_t sp = 0, seen = 0, i;
 
     for (;;) {
-        JSShapeProperty *pr = get_shape_prop(p->shape);
+        JSShapeProperty *pr = get_shape_prop(JS_SHAPE(p));
         const JSValue *e = NULL;
-        uint32_t np = p->shape->prop_count, n = np;
+        uint32_t np = JS_SHAPE(p)->prop_count, n = np;
 
-        if (p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
+        if (JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p)) {
             e = JS_ARR_VALS_RD(p);
             n += js_array_held(p);
         }
         if (n > GCP_WHOLE_MAX)
             return false;
         for (i = 0; i < np; i++)
-            if (!(pr[i].flags & JS_PROP_TMASK) && JS_VALUE_HAS_REF_COUNT(p->prop[i].u.value))
-                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(p->prop[i].u.value)), 1, 3);
+            if (!(pr[i].flags & JS_PROP_TMASK) && JS_VALUE_HAS_REF_COUNT(JS_PROPS(p)[i].u.value))
+                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(JS_PROPS(p)[i].u.value)), 1, 3);
         for (i = 0; i < n; i++) {
             JSValue v;
             void *c;
 
             if (i < np && (pr[i].flags & JS_PROP_TMASK))
                 return false;
-            v = i < np ? p->prop[i].u.value : e[i - np];
+            v = i < np ? JS_PROPS(p)[i].u.value : e[i - np];
             if (!JS_VALUE_HAS_REF_COUNT(v))
                 continue;
             c = JS_VALUE_GET_PTR(v);
@@ -1167,7 +1167,7 @@ static void gcp_free_dead_object(JSRuntime *rt, JSGCObjectHeader *p, JSFreeAcc *
 {
     if (likely(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && js_in_tree((JSObject *)p)))
         free_tree(rt, (JSObject *)p, acc);
-    else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && ((JSObject *)p)->class_id == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
+    else if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_CLASS((JSObject *)p) == JS_CLASS_BYTECODE_FUNCTION && !((JSObject *)p)->has_weak_ref)
         free_function_object(rt, (JSObject *)p, acc);
     else
         free_gc_object(rt, p);

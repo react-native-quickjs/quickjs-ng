@@ -240,18 +240,18 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
         if (p->u.func.home_object != NULL)
             im_reach(K, JIT_OBJVAL(p->u.func.home_object), IE_HOME, no, 0, cost + 1);
     }
-    if (p->shape->proto != NULL)
-        im_reach(K, JIT_OBJVAL(p->shape->proto), IE_PROTO, no, 0, cost + 1);
-    if ((b != NULL || p->is_prototype) && p->shape->is_hashed) {
-        uint32_t s = im_find(K, (uint64_t)(uintptr_t)p->shape);
+    if (JS_SHAPE(p)->proto != NULL)
+        im_reach(K, JIT_OBJVAL(JS_SHAPE(p)->proto), IE_PROTO, no, 0, cost + 1);
+    if ((b != NULL || p->is_prototype) && JS_SHAPE(p)->is_hashed) {
+        uint32_t s = im_find(K, (uint64_t)(uintptr_t)JS_SHAPE(p));
 
         if (s != 0)
             K->name[s - 1].tag = 1;         /* others have it too */
         else
-            im_name(K, p->shape, IE_SHOF, 0, no, 0, cost + 1);
+            im_name(K, JS_SHAPE(p), IE_SHOF, 0, no, 0, cost + 1);
     }
-    for (i = 0, prs = get_shape_prop(p->shape); i < p->shape->prop_count; i++, prs++) {
-        const JSProperty *pr = &p->prop[i];
+    for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
+        const JSProperty *pr = &JS_PROPS(p)[i];
         int t = prs->flags & JS_PROP_TMASK;
 
         if (!im_plain_name(rt, prs->atom))
@@ -268,7 +268,7 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
             im_reach(K, pr->u.value, IE_PROP, no, prs->atom, cost + (prs->atom == JS_ATOM_prototype ? 1 : stays ? 2 : 4));
         }
     }
-    if (p->fast_array && p->class_id == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && p->u.array.count <= 32)
+    if (p->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && p->u.array.count <= 32)
         for (i = 0; i < (int)p->u.array.count; i++)
             im_reach(K, p->u.array.u.values[i], IE_ELEM, no, (uint32_t)i, cost + 6);
 }
@@ -645,9 +645,9 @@ static int im_way(JSImSave *K, const JJPicWay *w)
         if (!w->watched && w->kind != JP_ABSENT)
             return 1;               /* the code compares the shapes, and those say where to go on */
         atom = im_atomref(K, w->atom);
-        for (; q != w->holder; q = q->shape->proto)
-            if (q == NULL || ++n > JIT_CHAIN || atom == 0 || (q->shape->proto != NULL && im_ent(K, q->shape->proto) == 0) ||
-                !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, q->shape->proto)))
+        for (; q != w->holder; q = JS_SHAPE(q)->proto)
+            if (q == NULL || ++n > JIT_CHAIN || atom == 0 || (JS_SHAPE(q)->proto != NULL && im_ent(K, JS_SHAPE(q)->proto) == 0) ||
+                !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, JS_SHAPE(q)->proto)))
                 return 0;
         return w->kind == JP_ABSENT ||
                (im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : w->kind == JP_SETTER ? IF_SETTER : IF_VALUE, im_ent(K, w->holder), atom, im_value(K, im_bits(w->val))) &&
@@ -671,9 +671,9 @@ static int im_super(JSImSave *K, const JJPicWay *w)
     atom = im_atomref(K, w->atom);
     if (atom == 0 || im_ent(K, q) == 0)
         return 0;
-    for (; find_own_property(&pr, q, w->atom) == NULL; q = q->shape->proto)
-        if (q->is_exotic || q->shape->proto == NULL || ++n > JIT_CHAIN || im_ent(K, q->shape->proto) == 0 ||
-            !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, q->shape->proto)))
+    for (; find_own_property(&pr, q, w->atom) == NULL; q = JS_SHAPE(q)->proto)
+        if (q->is_exotic || JS_SHAPE(q)->proto == NULL || ++n > JIT_CHAIN || im_ent(K, JS_SHAPE(q)->proto) == 0 ||
+            !im_fact(K, IF_LINK, im_ent(K, q), atom, im_ent(K, JS_SHAPE(q)->proto)))
             return 0;
     return im_fact3(K, w->kind == JP_GETTER ? IF_GETTER : IF_VALUE, im_ent(K, q), atom, im_value(K, im_bits(w->val))) &&
            im_fact_bc(K, im_bits(w->val), w->valbc) &&
@@ -734,7 +734,7 @@ static int im_prune_callee(JSImSave *K, JJCallee *t)
     if (t->kind == JC_NATIVE) {
         const JSObject *p = t->obj;
 
-        if (p->class_id != JS_CLASS_C_FUNCTION && im_native(ctx, p) != ~1u)
+        if (JS_CLASS(p) != JS_CLASS_C_FUNCTION && im_native(ctx, p) != ~1u)
             return 0;
         if (t->extra != NULL && im_ent(K, t->extra) == 0)
             t->extra = NULL;

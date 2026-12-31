@@ -386,7 +386,7 @@ static inline void gc_wait(JSRuntime *rt, GCVec *t, void *p)
 static inline void **gc_shell_link(void *p)
 {
     if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
-        return (void **)&((JSObject *)p)->prop;
+        return (void **)&((JSObject *)p)->prop_;
 #if JS_WASM_OBJS
     if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM)
         return (void **)p;                  /* its type */

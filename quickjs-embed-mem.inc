@@ -394,10 +394,10 @@ void JS_GetViewInfo(JSValueConst view, QJSViewInfo *out)
     abuf = ta->buffer->u.array_buffer;
     out->buffer = JS_MKPTR(JS_TAG_OBJECT, ta->buffer);
     out->offset = ta->offset;
-    if (p->class_id != JS_CLASS_DATAVIEW) {
-        out->type = p->class_id - JS_CLASS_UINT8C_ARRAY;
+    if (JS_CLASS(p) != JS_CLASS_DATAVIEW) {
+        out->type = JS_CLASS(p) - JS_CLASS_UINT8C_ARRAY;
         out->data = p->u.array.u.ptr;
-        out->byte_length = (size_t)p->u.array.count << typed_array_size_log2(p->class_id);
+        out->byte_length = (size_t)p->u.array.count << typed_array_size_log2(JS_CLASS(p));
     } else if (!dataview_is_oob(p)) {
         out->data = abuf->data + ta->offset;
         out->byte_length = ta->track_rab ? (size_t)abuf->byte_length - ta->offset : ta->length;
@@ -866,7 +866,7 @@ static void js_empty_dead_regs(JSLiveWalk *w, JSAsyncFunctionState *s)
     if (s->jit_co != NULL || sf->rv_live != 0)
         return; /* compiled code has another plan of them */
 #endif
-    if (!js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+    if (!js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(sf->cur_func))))
         return;
     b = JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode;
     if (!b->regvm_code || sf->cur_pc < b->regvm_code || sf->cur_pc >= b->regvm_code + b->regvm_len)
@@ -914,7 +914,7 @@ static void js_empty_dead_caller_regs(JSLiveWalk *w)
     uint32_t i, nregs;
     int pc, op;
 
-    if (!sf || !JS_IsObject(sf->cur_func) || js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+    if (!sf || !JS_IsObject(sf->cur_func) || js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(sf->cur_func))))
         return;
     if (regvm_light_head(sf->rv_light) != NULL || !(sf = sf->prev_frame) || !JS_IsObject(sf->cur_func) || !sf->rv_regs)
         return;
@@ -922,7 +922,7 @@ static void js_empty_dead_caller_regs(JSLiveWalk *w)
     if (rt->jit_act != NULL)
         return;
 #endif
-    if (!js_class_has_bytecode(JS_VALUE_GET_OBJ(sf->cur_func)->class_id))
+    if (!js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(sf->cur_func))))
         return;
     b = regvm_sf_program(sf, JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode);
     rec = sf->rv_rec ? sf->rv_rec : regvm_rec_of_sf(rt, sf);
@@ -960,10 +960,10 @@ static void js_gc_empty_dead_regs(JSRuntime *rt)
         } else if (JS_GC_TYPE(h) == JS_GC_OBJ_TYPE_JS_OBJECT) {
             JSObject *p = (JSObject *)h;
 
-            if (p->class_id == JS_CLASS_GENERATOR) {
+            if (JS_CLASS(p) == JS_CLASS_GENERATOR) {
                 if (p->u.generator_data && p->u.generator_data->state == JS_GENERATOR_STATE_SUSPENDED_YIELD)
                     js_empty_dead_regs(&w, &p->u.generator_data->func_state);
-            } else if (p->class_id == JS_CLASS_ASYNC_GENERATOR) {
+            } else if (JS_CLASS(p) == JS_CLASS_ASYNC_GENERATOR) {
                 if (p->u.async_generator_data && (p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_SUSPENDED_YIELD ||
                                                   p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING))
                     js_empty_dead_regs(&w, &p->u.async_generator_data->func_state);

@@ -223,10 +223,10 @@ static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 
     buf[0] = '\0';
     /* the one in the source, whatever a static `name` of the class is */
-    if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->func_name != JS_ATOM_NULL &&
+    if (js_class_has_bytecode(JS_CLASS(p)) && p->u.func.function_bytecode != NULL && p->u.func.function_bytecode->func_name != JS_ATOM_NULL &&
         p->u.func.function_bytecode->func_name != JS_ATOM_empty_string)
         return insp_atom(rt, buf, max, p->u.func.function_bytecode->func_name);
-    if (js_class_has_bytecode(p->class_id) && p->u.func.function_bytecode != NULL) {
+    if (js_class_has_bytecode(JS_CLASS(p)) && p->u.func.function_bytecode != NULL) {
         const size_t n = insp_source_class(p->u.func.function_bytecode, buf, max);
 
         if (n != 0)
@@ -246,7 +246,7 @@ static void insp_code_place(JSRuntime *rt, const JSFunctionBytecode *b, int *lin
 /* What an object is an instance of, as far as it can be told without running code. */
 static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
-    JSObject *o = p->shape->proto;
+    JSObject *o = JS_SHAPE(p)->proto;
     int i;
 #if QJS_WASM && !QJS_JIT_TPL
     const char *wasm = js_wasm_debug_class(rt, p);
@@ -256,7 +256,7 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 #endif
 
     /* the object of a generator is one of its function */
-    if (p->class_id == JS_CLASS_GENERATOR || p->class_id == JS_CLASS_ASYNC_GENERATOR) {
+    if (JS_CLASS(p) == JS_CLASS_GENERATOR || JS_CLASS(p) == JS_CLASS_ASYNC_GENERATOR) {
         const JSAsyncFunctionState *s = insp_generator(p);
         const size_t n = s != NULL ? insp_fn_name(rt, JS_VALUE_GET_OBJ(s->frame.cur_func), buf, max) : 0;
 
@@ -267,7 +267,7 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
     if (o != NULL) {
         JSValue c = insp_own(rt, o, JS_ATOM_constructor);
 
-        if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT && js_class_has_bytecode(JS_VALUE_GET_OBJ(c)->class_id) &&
+        if (JS_VALUE_GET_TAG(c) == JS_TAG_OBJECT && js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(c))) &&
             !JS_VALUE_GET_OBJ(c)->u.func.function_bytecode->is_derived_class_constructor) {
             size_t n = insp_fn_name(rt, JS_VALUE_GET_OBJ(c), buf, max);
 
@@ -275,7 +275,7 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
                 return n;
         }
     }
-    for (i = 0, o = p; o != NULL && i < 1000; i++, o = o->shape->proto) {
+    for (i = 0, o = p; o != NULL && i < 1000; i++, o = JS_SHAPE(o)->proto) {
         const size_t tag = insp_tag(rt, o, buf, max);
         JSValue c;
 
@@ -290,10 +290,10 @@ static size_t insp_class_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
                 return n;
         }
     }
-    if (p->class_id == JS_CLASS_ARGUMENTS || p->class_id == JS_CLASS_MAPPED_ARGUMENTS)
+    if (JS_CLASS(p) == JS_CLASS_ARGUMENTS || JS_CLASS(p) == JS_CLASS_MAPPED_ARGUMENTS)
         return snprintf(buf, max, "Arguments");
-    if (p->class_id != JS_CLASS_OBJECT && p->class_id < rt->class_count)
-        return insp_atom(rt, buf, max, rt->class_array[p->class_id].class_name);
+    if (JS_CLASS(p) != JS_CLASS_OBJECT && JS_CLASS(p) < rt->class_count)
+        return insp_atom(rt, buf, max, rt->class_array[JS_CLASS(p)].class_name);
     snprintf(buf, max, "Object");
     return 6;
 }
@@ -574,7 +574,7 @@ static void prof_sample(JSContext *ctx, CPUProfile *only, uint64_t at)
     int n = prof_walk(ctx, f + more, PROF_DEPTH - more, true) + more;
     CPUProfile *c;
 
-    if (more && js_class_has_bytecode(pr->over->class_id)) {
+    if (more && js_class_has_bytecode(JS_CLASS(pr->over))) {
         prof_function(ctx->rt, pr->over->u.func.function_bytecode, pr->over, f);
         f->at = f->line;
     } else if (more) {
@@ -1425,9 +1425,9 @@ static uint64_t hs_object_size(JSRuntime *rt, JSObject *p)
 
     if (p->prop_inline_cap != 0)
         n += p->prop_inline_cap * sizeof(JSProperty);
-    else if (p->prop != NULL)
-        n += p->shape->prop_size * sizeof(JSProperty);
-    switch (p->class_id) {
+    else if (JS_PROPS(p) != NULL)
+        n += JS_SHAPE(p)->prop_size * sizeof(JSProperty);
+    switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
         if (p->fast_array && !p->values_inline)
@@ -1481,17 +1481,17 @@ static uint32_t hs_gc_node(HeapSnap *h, JSGCObjectHeader *gp, uint32_t *slot)
 
         type = HN_OBJECT;
         size = hs_object_size(rt, p);
-        if (js_class_has_bytecode(p->class_id) || p->class_id == JS_CLASS_C_FUNCTION || p->class_id == JS_CLASS_BOUND_FUNCTION ||
-            p->class_id == JS_CLASS_C_FUNCTION_DATA || p->class_id == JS_CLASS_C_CLOSURE) {
+        if (js_class_has_bytecode(JS_CLASS(p)) || JS_CLASS(p) == JS_CLASS_C_FUNCTION || JS_CLASS(p) == JS_CLASS_BOUND_FUNCTION ||
+            JS_CLASS(p) == JS_CLASS_C_FUNCTION_DATA || JS_CLASS(p) == JS_CLASS_C_CLOSURE) {
             type = HN_CLOSURE;
             len = insp_fn_name(rt, p, tmp, sizeof(tmp));
-        } else if (p->class_id == JS_CLASS_REGEXP) {
+        } else if (JS_CLASS(p) == JS_CLASS_REGEXP) {
             type = HN_REGEXP;
             len = insp_string(p->u.regexp.pattern, tmp, sizeof(tmp));
         } else {
             len = insp_class_name(rt, p, tmp, sizeof(tmp));
 #if QJS_EMBED
-            if (p->class_id == JS_CLASS_SCRIPT)
+            if (JS_CLASS(p) == JS_CLASS_SCRIPT)
                 len = snprintf(tmp, sizeof(tmp), "system / Script");
 #endif
             /* a frontend puts all functions into a group of this name, which an object that only inherits from them would take the place of */
@@ -1715,7 +1715,7 @@ static void hs_map(HeapSnap *h, JSObject *p)
 static void hs_object(HeapSnap *h, JSObject *p)
 {
     JSRuntime *rt = h->rt;
-    JSShape *sh = p->shape;
+    JSShape *sh = JS_SHAPE(p);
     JSShapeProperty *prs = get_shape_prop(sh);
     uint32_t n;
     int i;
@@ -1723,9 +1723,9 @@ static void hs_object(HeapSnap *h, JSObject *p)
     if (sh->proto != NULL)
         hs_edge(h, HE_PROPERTY, hs_cstr(h, "__proto__"), hs_gc(h, GC_HDR(sh->proto)));
 #if QJS_EMBED
-    if ((p->class_id == JS_CLASS_HOST || p->class_id == JS_CLASS_HOST_EXOTIC || p->class_id == JS_CLASS_HOST_DATA) && h->opt != NULL && h->opt->host_object != NULL)
+    if ((JS_CLASS(p) == JS_CLASS_HOST || JS_CLASS(p) == JS_CLASS_HOST_EXOTIC || JS_CLASS(p) == JS_CLASS_HOST_DATA) && h->opt != NULL && h->opt->host_object != NULL)
         h->opt->host_object(h->opt->opaque, (JSHeapSnapshotSink *)h, JS_MKPTR(JS_TAG_OBJECT, p), h->cur);
-    if (p->class_id == JS_CLASS_SCRIPT && p->u.opaque != NULL && ((JSScript *)p->u.opaque)->text != NULL) {
+    if (JS_CLASS(p) == JS_CLASS_SCRIPT && p->u.opaque != NULL && ((JSScript *)p->u.opaque)->text != NULL) {
         const JSSourceText *t = ((JSScript *)p->u.opaque)->text;
         size_t len = t->len;
 
@@ -1737,7 +1737,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
 #endif
     hs_named_gc(h, HE_INTERNAL, "map", GC_HDR(sh));
     for (i = 0; i < sh->prop_count; i++, prs++) {
-        JSProperty *pr = &p->prop[i];
+        JSProperty *pr = &JS_PROPS(p)[i];
         uint32_t idx;
         char tmp[1040];
 
@@ -1767,12 +1767,12 @@ static void hs_object(HeapSnap *h, JSObject *p)
             break;
         }
     }
-    if ((is_typed_array(p->class_id) || p->class_id == JS_CLASS_DATAVIEW) && p->u.typed_array != NULL && p->u.typed_array->buffer != NULL)
+    if ((is_typed_array(JS_CLASS(p)) || JS_CLASS(p) == JS_CLASS_DATAVIEW) && p->u.typed_array != NULL && p->u.typed_array->buffer != NULL)
         hs_named_gc(h, HE_INTERNAL, "buffer", GC_HDR(p->u.typed_array->buffer));
-    switch (p->class_id) {
+    switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
-        if (JS_ARR_GENERIC(p) && (p->fast_array || p->class_id == JS_CLASS_ARRAY)) {
+        if (JS_ARR_GENERIC(p) && (p->fast_array || JS_CLASS(p) == JS_CLASS_ARRAY)) {
             n = js_array_held(p);
             for (i = 0; (uint32_t)i < n; i++) {
                 JSValue v = JS_ARR_VALS_RD(p)[i];
@@ -2262,7 +2262,7 @@ JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
         p = (JSObject *)gp;
         if (p->free_mark)
             continue;
-        for (o = p->shape->proto; o != NULL && o != want; o = o->shape->proto)
+        for (o = JS_SHAPE(p)->proto; o != NULL && o != want; o = JS_SHAPE(o)->proto)
             ;
         if (o == NULL)
             continue;
@@ -2301,7 +2301,7 @@ JSDebugKind JS_GetDebugKind(JSValueConst v)
 {
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_DEBUG_KIND_NONE;
-    switch (JS_VALUE_GET_OBJ(v)->class_id) {
+    switch (JS_CLASS(JS_VALUE_GET_OBJ(v))) {
     case JS_CLASS_ARGUMENTS:
     case JS_CLASS_MAPPED_ARGUMENTS: return JS_DEBUG_KIND_ARGUMENTS;
     case JS_CLASS_NUMBER:
@@ -2365,7 +2365,7 @@ JSValue JS_GetDebugFunctionText(JSContext *ctx, JSValueConst f)
     const char *s;
     size_t len;
 
-    if (JS_IsObject(f) && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION)
+    if (JS_IsObject(f) && JS_CLASS(JS_VALUE_GET_OBJ(f)) == JS_CLASS_BOUND_FUNCTION)
         return JS_NewString(ctx, "function () { [native code] }");
 #if QJS_WASM && !QJS_JIT_TPL
     v = js_wasm_debug_text(ctx, f);
@@ -2457,14 +2457,14 @@ bool JS_IsDebugBuiltin(JSValueConst f)
     if (JS_VALUE_GET_TAG(f) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(f);
-    if (js_class_has_bytecode(p->class_id))
+    if (js_class_has_bytecode(JS_CLASS(p)))
         return p->u.func.function_bytecode->is_builtin;
-    return p->class_id == JS_CLASS_C_FUNCTION || p->class_id == JS_CLASS_C_FUNCTION_DATA || p->class_id == JS_CLASS_C_CLOSURE;
+    return JS_CLASS(p) == JS_CLASS_C_FUNCTION || JS_CLASS(p) == JS_CLASS_C_FUNCTION_DATA || JS_CLASS(p) == JS_CLASS_C_CLOSURE;
 }
 
 static JSFunctionBytecode *insp_code_of(JSObject *p)
 {
-    if (js_class_has_bytecode(p->class_id) && !p->u.func.function_bytecode->is_builtin)
+    if (js_class_has_bytecode(JS_CLASS(p)) && !p->u.func.function_bytecode->is_builtin)
         return p->u.func.function_bytecode;
     return NULL;
 }
@@ -2472,9 +2472,9 @@ static JSFunctionBytecode *insp_code_of(JSObject *p)
 /* The suspended body of a generator, or NULL. */
 static JSAsyncFunctionState *insp_generator(JSObject *p)
 {
-    if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
+    if (JS_CLASS(p) == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
-    if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
+    if (JS_CLASS(p) == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
         p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED && p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
         return &p->u.async_generator_data->func_state;
     return NULL;
@@ -2482,14 +2482,14 @@ static JSAsyncFunctionState *insp_generator(JSObject *p)
 
 static bool insp_generator_started(const JSObject *p)
 {
-    return p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START :
+    return JS_CLASS(p) == JS_CLASS_GENERATOR ? p->u.generator_data->state != JS_GENERATOR_STATE_SUSPENDED_START :
         p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_SUSPENDED_START;
 }
 
 /* An async one that waits is suspended, though its state says that it executes. */
 static bool insp_generator_runs(const JSRuntime *rt, const JSObject *p)
 {
-    if (p->class_id == JS_CLASS_GENERATOR)
+    if (JS_CLASS(p) == JS_CLASS_GENERATOR)
         return p->u.generator_data->state == JS_GENERATOR_STATE_EXECUTING;
     if (p->u.async_generator_data->state == JS_ASYNC_GENERATOR_STATE_EXECUTING)
         for (const JSStackFrame *sf = rt->current_stack_frame; sf != NULL; sf = sf->prev_frame)
@@ -2500,7 +2500,7 @@ static bool insp_generator_runs(const JSRuntime *rt, const JSObject *p)
 
 JSValueConst JS_GetDebugTarget(JSValueConst f)
 {
-    while (JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(f)->class_id == JS_CLASS_BOUND_FUNCTION)
+    while (JS_VALUE_GET_TAG(f) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(f)) == JS_CLASS_BOUND_FUNCTION)
         f = JS_VALUE_GET_OBJ(f)->u.bound_function->func_obj;
     return f;
 }
@@ -2604,9 +2604,9 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
     if (JS_IsException(list) || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return list;
     p = JS_VALUE_GET_OBJ(v);
-    if (p->class_id != JS_CLASS_PROXY && p->shape->proto != NULL)
-        r |= insp_add2(ctx, list, &n, "[[Prototype]]", js_dup(JS_MKPTR(JS_TAG_OBJECT, p->shape->proto)));
-    switch (p->class_id) {
+    if (JS_CLASS(p) != JS_CLASS_PROXY && JS_SHAPE(p)->proto != NULL)
+        r |= insp_add2(ctx, list, &n, "[[Prototype]]", js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_SHAPE(p)->proto)));
+    switch (JS_CLASS(p)) {
     case JS_CLASS_BOUND_FUNCTION: {
         JSBoundFunction *bf = p->u.bound_function;
 
@@ -2625,14 +2625,14 @@ JSValue JS_GetDebugInternals(JSContext *ctx, JSValueConst v)
             break;
         r |= insp_add2(ctx, list, &n, "[[IteratorHasMore]]", js_bool(insp_iterator_at(it, &at)));
         r |= insp_add2(ctx, list, &n, "[[IteratorIndex]]", js_uint32(at));
-        r |= insp_add2(ctx, list, &n, "[[IteratorKind]]", JS_NewString(ctx, p->class_id == JS_CLASS_SET_ITERATOR && it->kind == JS_ITERATOR_KIND_KEY ? "values" : kinds[it->kind]));
+        r |= insp_add2(ctx, list, &n, "[[IteratorKind]]", JS_NewString(ctx, JS_CLASS(p) == JS_CLASS_SET_ITERATOR && it->kind == JS_ITERATOR_KIND_KEY ? "values" : kinds[it->kind]));
         break;
     }
     case JS_CLASS_GENERATOR:
     case JS_CLASS_ASYNC_GENERATOR: {
         JSAsyncFunctionState *s = insp_generator(p);
 
-        if (p->class_id == JS_CLASS_GENERATOR ? p->u.generator_data == NULL : p->u.async_generator_data == NULL)
+        if (JS_CLASS(p) == JS_CLASS_GENERATOR ? p->u.generator_data == NULL : p->u.async_generator_data == NULL)
             break;
         r |= insp_add2(ctx, list, &n, "[[GeneratorState]]", JS_NewString(ctx, s == NULL ? "closed" : insp_generator_runs(ctx->rt, p) ? "running" : "suspended"));
         if (s != NULL) {
@@ -2730,7 +2730,7 @@ JSValue JS_GetDebugEntries(JSContext *ctx, JSValueConst v, bool *ppairs)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return JS_UNDEFINED;
     p = JS_VALUE_GET_OBJ(v);
-    switch (p->class_id) {
+    switch (JS_CLASS(p)) {
     case JS_CLASS_MAP:
     case JS_CLASS_WEAKMAP:
         *ppairs = true;
@@ -2758,7 +2758,7 @@ JSValue JS_GetDebugEntries(JSContext *ctx, JSValueConst v, bool *ppairs)
         JSMapRecord *mr = list_entry(el, JSMapRecord, link);
 
         if (!mr->empty && found) {
-            const bool set = p->class_id == JS_CLASS_SET || p->class_id == JS_CLASS_WEAKSET || p->class_id == JS_CLASS_SET_ITERATOR;
+            const bool set = JS_CLASS(p) == JS_CLASS_SET || JS_CLASS(p) == JS_CLASS_WEAKSET || JS_CLASS(p) == JS_CLASS_SET_ITERATOR;
 
             if (*ppairs || set || it == NULL || it->kind == JS_ITERATOR_KIND_KEY)
                 r |= insp_add(ctx, list, &n, js_dup(mr->key));
@@ -2869,7 +2869,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
     if (JS_IsException(list) || JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return list;
     p = JS_VALUE_GET_OBJ(v);
-    for (h = p, i = 0; h != NULL && i < 1000 && nwith < countof(with) && ctx->rt->debug_methods != JS_ATOM_NULL; h = h->shape->proto, i++) {
+    for (h = p, i = 0; h != NULL && i < 1000 && nwith < countof(with) && ctx->rt->debug_methods != JS_ATOM_NULL; h = JS_SHAPE(h)->proto, i++) {
         JSValue brand;
 
         if (find_own_property(&pr, h, JS_ATOM_Private_brand) == NULL)
@@ -2900,10 +2900,10 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
         }
         JS_FreeValue(ctx, methods);
     }
-    for (i = 0; i < p->shape->prop_count; i++) {
+    for (i = 0; i < JS_SHAPE(p)->prop_count; i++) {
         JSAtomStruct *a;
 
-        prs = &get_shape_prop(p->shape)[i];
+        prs = &get_shape_prop(JS_SHAPE(p))[i];
         if (prs->atom == JS_ATOM_NULL || __JS_AtomIsTaggedInt(prs->atom) || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
             continue;
         a = ctx->rt->atom_array[prs->atom];
@@ -2911,7 +2911,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
             continue;
         r |= insp_add(ctx, list, &n, JS_AtomToString(ctx, prs->atom));
         r |= insp_add(ctx, list, &n, js_int32(0));
-        r |= insp_add(ctx, list, &n, js_dup(p->prop[i].u.value));
+        r |= insp_add(ctx, list, &n, js_dup(JS_PROPS(p)[i].u.value));
         r |= insp_add(ctx, list, &n, JS_UNDEFINED);
     }
     return insp_list_done(ctx, list, r);
@@ -2965,7 +2965,7 @@ static bool insp_own_private(JSContext *ctx, JSObject *obj, JSValueConst name, i
     for (nth = 0; insp_class_of_private(ctx, name, &script, &line, &col, nth); nth++) {
         JSObject *h = obj;
 
-        for (i = 0; h != NULL && i < 1000; h = h->shape->proto, i++) {
+        for (i = 0; h != NULL && i < 1000; h = JS_SHAPE(h)->proto, i++) {
             const int64_t want[] = { (int32_t)script, line, col };
             JSProperty *pr;
             JSValue list;
@@ -3077,8 +3077,8 @@ use:
         JSObject *p = JS_VALUE_GET_OBJ(obj);
         int k;
 
-        for (k = 0; k < p->shape->prop_count; k++) {
-            const JSAtom atom = get_shape_prop(p->shape)[k].atom;
+        for (k = 0; k < JS_SHAPE(p)->prop_count; k++) {
+            const JSAtom atom = get_shape_prop(JS_SHAPE(p))[k].atom;
             JSValue s;
             bool same;
 
@@ -4027,7 +4027,7 @@ static JSValue insp_unavailable(JSContext *ctx, JSValueConst this_val, int argc,
 
 bool JS_IsDebugUnavailable(JSValueConst getter)
 {
-    return JS_VALUE_GET_TAG(getter) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(getter)->class_id == JS_CLASS_C_FUNCTION &&
+    return JS_VALUE_GET_TAG(getter) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(getter)) == JS_CLASS_C_FUNCTION &&
         JS_VALUE_GET_OBJ(getter)->u.cfunc.c_function.generic == insp_unavailable;
 }
 
@@ -4146,8 +4146,8 @@ static bool insp_has_vars(const JSValue *slot)
 {
     if (slot == NULL || !JS_IsObject(*slot))
         return false;
-    for (int i = 0; i < JS_VALUE_GET_OBJ(*slot)->shape->prop_count; i++)
-        if (get_shape_prop(JS_VALUE_GET_OBJ(*slot)->shape)[i].atom != JS_ATOM_NULL)
+    for (int i = 0; i < JS_SHAPE(JS_VALUE_GET_OBJ(*slot))->prop_count; i++)
+        if (get_shape_prop(JS_SHAPE(JS_VALUE_GET_OBJ(*slot)))[i].atom != JS_ATOM_NULL)
             return true;
     return false;
 }
@@ -4365,15 +4365,15 @@ static int insp_global_scopes(InspScopes *k)
     JSObject *p = JS_VALUE_GET_OBJ(ctx->global_var_obj);
     bool made = false;
 
-    for (int i = 0; i < p->shape->prop_count; i++) {
-        const JSShapeProperty *prs = &get_shape_prop(p->shape)[i];
+    for (int i = 0; i < JS_SHAPE(p)->prop_count; i++) {
+        const JSShapeProperty *prs = &get_shape_prop(JS_SHAPE(p))[i];
 
         if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || insp_hidden(ctx->rt, prs->atom))
             continue;
         if (!made && insp_new_scope(k, "script", JS_ATOM_NULL, JS_NewObjectProto(ctx, JS_NULL)) == NULL)
             return -1;
         made = true;
-        if (insp_scope_var(k, prs->atom, &p->prop[i].u.value, !(prs->flags & JS_PROP_WRITABLE)) < 0)
+        if (insp_scope_var(k, prs->atom, &JS_PROPS(p)[i].u.value, !(prs->flags & JS_PROP_WRITABLE)) < 0)
             return -1;
     }
     return insp_new_scope(k, "global", JS_ATOM_NULL, js_dup(ctx->global_obj)) == NULL ? -1 : 0;
@@ -4658,8 +4658,8 @@ JSValue JS_GetGlobalLexicalNames(JSContext *ctx)
 
     if (JS_IsException(list))
         return list;
-    for (int i = 0; i < p->shape->prop_count && r >= 0; i++) {
-        const JSAtom name = get_shape_prop(p->shape)[i].atom;
+    for (int i = 0; i < JS_SHAPE(p)->prop_count && r >= 0; i++) {
+        const JSAtom name = get_shape_prop(JS_SHAPE(p))[i].atom;
 
         if (!insp_hidden(ctx->rt, name))
             r = insp_add(ctx, list, &n, JS_AtomToString(ctx, name));

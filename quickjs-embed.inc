@@ -3,7 +3,7 @@
  * there under QJS_EMBED.
  */
 
-_Static_assert(offsetof(JSObject, class_id) == QJS_OBJECT_CLASS_ID_OFFSET && offsetof(JSObject, u) == QJS_OBJECT_DATA_OFFSET &&
+_Static_assert(offsetof(JSObject, class_id_) == QJS_OBJECT_CLASS_ID_OFFSET && offsetof(JSObject, u) == QJS_OBJECT_DATA_OFFSET &&
                sizeof(JSObject) == QJS_OBJECT_SIZE, "quickjs-embed.h says where the parts of an object are");
 _Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == 4 && JS_TAG_OBJECT == 0 && JS_TAG_STRING == 4 &&
                JS_TAG_SYMBOL == 5 && JS_TAG_INT == 7, "quickjs-embed.h reads values and their counts");
@@ -140,7 +140,7 @@ static inline JSObject *js_host_object_of(JSValueConst v)
 {
     JSObject *p = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(v) : NULL;
 
-    return p != NULL && js_is_host_class(p->class_id) ? p : NULL;
+    return p != NULL && js_is_host_class(JS_CLASS(p)) ? p : NULL;
 }
 
 static inline JSValue *js_host_field(JSObject *p, unsigned i)
@@ -187,8 +187,8 @@ static void js_host_finalizer(JSRuntime *rt, JSValueConst val)
     unsigned i, n;
 
     if (rt->embed.hooks && rt->embed.hooks->finalize)
-        rt->embed.hooks->finalize(rt, val, p->class_id);
-    if (p->class_id == JS_CLASS_HOST_DATA)
+        rt->embed.hooks->finalize(rt, val, JS_CLASS(p));
+    if (JS_CLASS(p) == JS_CLASS_HOST_DATA)
         return;
     n = JS_HOST_INFO_FIELDS(p->u.host_data[0]);
     for (i = 0; i < n; i++)
@@ -202,8 +202,8 @@ static void js_host_mark(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func
     unsigned i, n;
 
     if (rt->embed.hooks && rt->embed.hooks->mark)
-        rt->embed.hooks->mark(rt, val, p->class_id, mark_func);
-    if (p->class_id == JS_CLASS_HOST_DATA)
+        rt->embed.hooks->mark(rt, val, JS_CLASS(p), mark_func);
+    if (JS_CLASS(p) == JS_CLASS_HOST_DATA)
         return;
     n = JS_HOST_INFO_FIELDS(p->u.host_data[0]);
     for (i = 0; i < n; i++)
@@ -240,12 +240,12 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
         js_free_shape(ctx->rt, sh);
         return NULL;
     }
-    p->class_id = class_id;
+    JS_SET_CLASS(p, class_id);
     p->extensible = 1;
     p->arr_kind = JS_ARR_KIND_GENERIC;
     p->prop_inline_cap = sh->prop_size;
-    p->prop = (JSProperty *)((uint8_t *)p + body);
-    p->shape = sh;
+    JS_SET_PROPS(p, (JSProperty *)((uint8_t *)p + body));
+    JS_SET_SHAPE(p, sh);
     JS_REF_COUNT(p) = 1;
     add_gc_object(ctx->rt, GC_HDR(p), JS_GC_OBJ_TYPE_JS_OBJECT);
     return p;
@@ -530,7 +530,7 @@ JSValue JS_CallFromHost(JSContext *ctx, JSValueConst func, int argc, JSValue *ar
 
     if (js_embed_may_run(ctx))
         return JS_EXCEPTION;
-    if (p != NULL && p->class_id == JS_CLASS_HOST_FUNCTION) {
+    if (p != NULL && JS_CLASS(p) == JS_CLASS_HOST_FUNCTION) {
         QJSHostState *hs = ctx->rt->embed.hs;
         bool in_place = argv > hs->base && argv + argc <= hs->top;
 
@@ -674,9 +674,9 @@ static void js_cell_dies(QJSWeakCell *cell)
     JSObject *p = JS_VALUE_GET_TAG(cell->value) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(cell->value) : NULL;
 
     cell->fields[0] = cell->fields[1] = NULL;
-    if (p != NULL && (js_is_host_class(p->class_id) || p->class_id == JS_CLASS_HOST_DATA)) {
-        cell->fields[0] = (void *)(uintptr_t)p->u.host_data[p->class_id != JS_CLASS_HOST_DATA];
-        cell->fields[1] = (void *)(uintptr_t)p->u.host_data[1 + (p->class_id != JS_CLASS_HOST_DATA)];
+    if (p != NULL && (js_is_host_class(JS_CLASS(p)) || JS_CLASS(p) == JS_CLASS_HOST_DATA)) {
+        cell->fields[0] = (void *)(uintptr_t)p->u.host_data[JS_CLASS(p) != JS_CLASS_HOST_DATA];
+        cell->fields[1] = (void *)(uintptr_t)p->u.host_data[1 + (JS_CLASS(p) != JS_CLASS_HOST_DATA)];
     }
     cell->value = JS_UNINITIALIZED;
     cell->engine[0] = NULL;
@@ -1218,7 +1218,7 @@ static bool js_is_overflow(JSContext *ctx, JSValueConst error)
     if (!JS_IsObject(error))
         return false;
     p = JS_VALUE_GET_OBJ(error);
-    if (p->class_id != JS_CLASS_ERROR || !find_own_property(&pr, p, JS_ATOM_message) || !JS_IsString(pr->u.value))
+    if (JS_CLASS(p) != JS_CLASS_ERROR || !find_own_property(&pr, p, JS_ATOM_message) || !JS_IsString(pr->u.value))
         return false;
     text = JS_ToCString(ctx, pr->u.value);
     is = text != NULL && strcmp(text, "Maximum call stack size exceeded") == 0;
@@ -1557,7 +1557,7 @@ static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int str
 /* A private symbol on a proxy: it is a property of the proxy itself. */
 static inline bool js_on_proxy_itself(JSContext *ctx, JSObject *p, JSAtom name)
 {
-    return p->class_id == JS_CLASS_PROXY && !JS_HOOK_ATOM(ctx, name);
+    return JS_CLASS(p) == JS_CLASS_PROXY && !JS_HOOK_ATOM(ctx, name);
 }
 
 static inline JSObject *js_embed_object(JSContext *ctx, JSValueConst obj)
@@ -1575,7 +1575,7 @@ static int js_real_own(JSContext *ctx, JSPropertyDescriptor *desc, JSObject *p, 
 
     if (js_on_proxy_itself(ctx, p, name) && find_own_property1(p, name) == NULL)
         return 0;
-    ctx->rt->embed.real = js_is_host_class(p->class_id) ? p : NULL;
+    ctx->rt->embed.real = js_is_host_class(JS_CLASS(p)) ? p : NULL;
     r = JS_GetOwnPropertyInternal(ctx, desc, p, name);
     ctx->rt->embed.real = NULL;
     return r;
@@ -1603,7 +1603,7 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
     else
         p = JS_VALUE_GET_OBJ(JS_GetPrototypePrimitive(ctx, obj));
     for (; p != NULL; p = next) {
-        if (p->class_id == JS_CLASS_PROXY && JS_HOOK_ATOM(ctx, name)) {
+        if (JS_CLASS(p) == JS_CLASS_PROXY && JS_HOOK_ATOM(ctx, name)) {
             js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
             r = JS_HasProperty(ctx, JS_MKPTR(JS_TAG_OBJECT, p), name);
             if (r > 0) {
@@ -1636,7 +1636,7 @@ int JS_GetRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue *o
             *out = d.value;
             return 1;
         }
-        next = p->class_id == JS_CLASS_PROXY ? NULL : p->shape->proto;
+        next = JS_CLASS(p) == JS_CLASS_PROXY ? NULL : JS_SHAPE(p)->proto;
     }
     return 0;
 }
@@ -1660,7 +1660,7 @@ int JS_DefineRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name, JSValue
         pr->u.value = js_dup(value);
         return 1;
     }
-    ctx->rt->embed.real = js_is_host_class(p->class_id) ? p : NULL;
+    ctx->rt->embed.real = js_is_host_class(JS_CLASS(p)) ? p : NULL;
     r = JS_DefineProperty(ctx, obj, name, value, getter, setter, flags);
     ctx->rt->embed.real = NULL;
     return r;
@@ -1675,7 +1675,7 @@ int JS_DeleteRealProperty(JSContext *ctx, JSValueConst obj, JSAtom name)
         return -1;
     if (js_on_proxy_itself(ctx, p, name) && find_own_property1(p, name) == NULL)
         return 1;
-    ctx->rt->embed.real = js_is_host_class(p->class_id) ? p : NULL;
+    ctx->rt->embed.real = js_is_host_class(JS_CLASS(p)) ? p : NULL;
     r = delete_property(ctx, p, name);
     ctx->rt->embed.real = NULL;
     return r;
@@ -1701,7 +1701,7 @@ struct JSNewGlobal {
 /* Takes all properties from `p` and gives it the prototype `proto` */
 static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
 {
-    JSShape *old = p->shape, *sh;
+    JSShape *old = JS_SHAPE(p), *sh;
     JSShapeProperty *prs = get_shape_prop(old);
     uint32_t i, n = old->prop_count, hash = JS_PROP_INITIAL_HASH_SIZE;
     JSProperty *prop;
@@ -1718,8 +1718,8 @@ static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
         return -1;
     }
     /* freeing a value can look at the object, which has none of them by then */
-    memcpy(prop, p->prop, n * sizeof(*prop));
-    p->shape = sh;
+    memcpy(prop, JS_PROPS(p), n * sizeof(*prop));
+    JS_SET_SHAPE(p, sh);
     for (i = 0; i < n; i++)
         if (prs[i].atom != JS_ATOM_NULL)
             free_property(ctx->rt, &prop[i], prs[i].flags);
@@ -1746,7 +1746,7 @@ static JSValue js_embed_new_global(JSContext *ctx)
     JS_FreeValue(ctx, proto);
     if (!JS_IsException(v)) {
         ctx->rt->embed.setup = JS_VALUE_GET_OBJ(v);
-        ctx->global_has_hooks = JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_HOST_EXOTIC || JS_VALUE_GET_OBJ(v)->class_id == JS_CLASS_HOST_CALLABLE_EXOTIC;
+        ctx->global_has_hooks = JS_CLASS(JS_VALUE_GET_OBJ(v)) == JS_CLASS_HOST_EXOTIC || JS_CLASS(JS_VALUE_GET_OBJ(v)) == JS_CLASS_HOST_CALLABLE_EXOTIC;
     }
     return v;
 }
@@ -1773,7 +1773,7 @@ JSContext *JS_NewContextReusingGlobal(JSRuntime *rt, const QJSHostTemplate *t, J
     JSObject *p = JS_IsObject(global) ? JS_VALUE_GET_OBJ(global) : NULL;
     struct list_head *el;
 
-    if (p == NULL || (t != NULL ? !js_is_host_class(p->class_id) || *js_host_template_slot(p) != t : p->class_id != JS_CLASS_OBJECT))
+    if (p == NULL || (t != NULL ? !js_is_host_class(JS_CLASS(p)) || *js_host_template_slot(p) != t : JS_CLASS(p) != JS_CLASS_OBJECT))
         return NULL;
     list_for_each(el, &rt->context_list)
         if (JS_VALUE_GET_OBJ(list_entry(el, JSContext, link)->global_obj) == p)

@@ -428,7 +428,7 @@ static bool js_stops_keep(JSStopSwap *swaps, int count, JSFunctionBytecode *b)
 
 static JSFunctionBytecode *js_stops_code_of(JSValueConst func)
 {
-    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_VALUE_GET_OBJ(func)->class_id))
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || !js_class_has_bytecode(JS_CLASS(JS_VALUE_GET_OBJ(func))))
         return NULL;
     return JS_VALUE_GET_OBJ(func)->u.func.function_bytecode;
 }
@@ -442,9 +442,9 @@ static JSAsyncFunctionState *js_stops_state(JSGCObjectHeader *g)
         return ((JSAsyncFunctionData *)g)->is_active ? &((JSAsyncFunctionData *)g)->func_state : NULL;
     if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark)
         return NULL;
-    if (p->class_id == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
+    if (JS_CLASS(p) == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
-    if (p->class_id == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
+    if (JS_CLASS(p) == JS_CLASS_ASYNC_GENERATOR && p->u.async_generator_data != NULL &&
         p->u.async_generator_data->state != JS_ASYNC_GENERATOR_STATE_COMPLETED)
         return &p->u.async_generator_data->func_state;
     return NULL;
@@ -465,8 +465,8 @@ static JSObject *js_stops_stand_in(JSContext *ctx, JSObject *of)
     p->u.func.var_refs = NULL;
     /* stacks show it */
     name = JS_UNDEFINED;
-    if (of->shape->prop_count > 1 && get_shape_prop(of->shape)[1].atom == JS_ATOM_name && !(get_shape_prop(of->shape)[1].flags & JS_PROP_TMASK))
-        name = js_dup(of->prop[1].u.value);
+    if (JS_SHAPE(of)->prop_count > 1 && get_shape_prop(JS_SHAPE(of))[1].atom == JS_ATOM_name && !(get_shape_prop(JS_SHAPE(of))[1].flags & JS_PROP_TMASK))
+        name = js_dup(JS_PROPS(of)[1].u.value);
     if (JS_DefinePropertyValue(ctx, v, JS_ATOM_name, name, JS_PROP_CONFIGURABLE) < 0)
         goto fail;
     if (b->closure_var_count != 0) {
@@ -511,7 +511,7 @@ static void js_stops_put(JSRuntime *rt, JSFunctionBytecode *in, JSValue *at, JSF
 static int js_stops_template(const JSFunctionBytecode *b, int i)
 {
     for (; i < b->cpool_count; i++)
-        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(b->cpool[i])->class_id == JS_CLASS_ARRAY &&
+        if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(b->cpool[i])) == JS_CLASS_ARRAY &&
             !JS_VALUE_GET_OBJ(b->cpool[i])->extensible)
             break;
     return i;
@@ -730,7 +730,7 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
         JSObject *p = (JSObject *)g;
         JSStopSwap *w;
 
-        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark || !js_class_has_bytecode(p->class_id))
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || p->free_mark || !js_class_has_bytecode(JS_CLASS(p)))
             continue;
         w = js_stops_swap_of(swaps, count, p->u.func.function_bytecode);
         if (w == NULL || w->to == NULL)

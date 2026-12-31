@@ -126,21 +126,21 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     JSObject *p = (JSObject *)(cell + 8);
 
     *(uint64_t *)cell = head + si;
-    memset((uint8_t *)p + offsetof(JSObject, class_id) - 2, 0, 8);
+    memset((uint8_t *)p + offsetof(JSObject, class_id_) - 2, 0, 8);
     p->extensible = true;
     p->is_constructor = c->has_prototype;
     p->prop_inline_cap = sh->prop_size;
-    p->class_id = JS_CLASS_BYTECODE_FUNCTION;
+    JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
     p->values_inline = c->closure_var_count != 0;
     p->arr_kind = 0x80;
     Y_EPOCH_OF(p) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
-    p->shape = sh;
-    p->prop = (JSProperty *)(p + 1);
-    p->prop[0].u.value = js_int32(c->defined_arg_count);
-    p->prop[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
+    JS_SET_SHAPE(p, sh);
+    JS_SET_PROPS(p, (JSProperty *)(p + 1));
+    JS_PROPS(p)[0].u.value = js_int32(c->defined_arg_count);
+    JS_PROPS(p)[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
     if (c->has_prototype) {                     /* JS_AUTOINIT_ID_PROTOTYPE */
 #if QJS_NAN_BOXING64
-        p->prop[2].u.init = (uintptr_t)ctx;
+        JS_PROPS(p)[2].u.init = (uintptr_t)ctx;
 #else
         p->prop[2].u.init.realm_and_id = (uintptr_t)ctx;
         p->prop[2].u.init.opaque = NULL;
@@ -148,7 +148,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     }
     p->u.func.function_bytecode = c;
     p->u.func.home_object = NULL;
-    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(p->prop + p->prop_inline_cap) : NULL;
+    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(JS_PROPS(p) + p->prop_inline_cap) : NULL;
     return p;
 }
 

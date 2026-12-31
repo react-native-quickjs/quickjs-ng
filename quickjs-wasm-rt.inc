@@ -4923,7 +4923,7 @@ static int jw_write_shared(BCWriterState *s, JSObject *p)
         dbuf_put(&s->dbuf, mod->bytes, mod->len);
         return 0;
     }
-    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+    if (JS_CLASS(p) == JS_CLASS_SHARED_ARRAY_BUFFER)
         sh = jw_shared_of(p->u.array_buffer);
     else if (rt->wasm != NULL && (m = JS_GetOpaque(JS_MKPTR(JS_TAG_OBJECT, p), rt->wasm->cls[JO_MEMORY])) != NULL)
         sh = m->sh;
@@ -4932,9 +4932,9 @@ static int jw_write_shared(BCWriterState *s, JSObject *p)
     if (js_resize_array(s->ctx, (void **)&s->sab_tab, sizeof(s->sab_tab[0]), &s->sab_tab_size, s->sab_tab_len + 1))
         return -1;
     s->sab_tab[s->sab_tab_len++] = sh->base;
-    bc_put_u8(s, p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER ? BC_TAG_WASM_BUFFER : BC_TAG_WASM_MEMORY);
+    bc_put_u8(s, JS_CLASS(p) == JS_CLASS_SHARED_ARRAY_BUFFER ? BC_TAG_WASM_BUFFER : BC_TAG_WASM_MEMORY);
     bc_put_u64(s, (uintptr_t)sh->base);
-    if (p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER)
+    if (JS_CLASS(p) == JS_CLASS_SHARED_ARRAY_BUFFER)
         bc_put_leb128(s, p->u.array_buffer->byte_length);
     return 0;
 }
