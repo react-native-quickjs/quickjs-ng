@@ -64,6 +64,14 @@ Reads the value set with [`JS_SetGCPacingCap()`](#JS_SetGCPacingCap).
 
 **Returns** The current cap, `0` to `8`.
 
+### JS_SetGCMinStep {#JS_SetGCMinStep}
+
+```c
+void JS_SetGCMinStep(JSRuntime *rt, size_t bytes);
+```
+
+Sets how much a small heap may grow, at least, before the engine looks for garbage in circles again. It is 4 MB unless you call this. Ask for less when your objects hold memory that the engine doesn't see, or when you have many small runtimes. With less than 4 MB, every collection looks at the whole heap. The engine also keeps no more freed memory than this for new objects.
+
 ### JS_SetGCPacingCap {#JS_SetGCPacingCap}
 
 ```c

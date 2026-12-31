@@ -454,6 +454,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_SetGCBound`](./memory#JS_SetGCBound) | Limits the garbage in cycles that may wait. |
 | [`JS_SetGCDeferred`](./memory#JS_SetGCDeferred) | Puts off automatic collections, so that the host can run them when the program is idle. |
 | [`JS_SetGCHooks`](./embed/runtime#JS_SetGCHooks) | Sets functions that are told of collections and of memory running out. |
+| [`JS_SetGCMinStep`](./memory#JS_SetGCMinStep) | Sets how much a small heap may grow before the next collection. |
 | [`JS_SetGCPacingCap`](./memory#JS_SetGCPacingCap) | Sets how far the engine may put off collections that find little garbage. |
 | [`JS_SetGCPieces`](./memory#JS_SetGCPieces) | Splits collections into short pieces that run between parts of the program, instead of one long stop. |
 | [`JS_SetGCThreshold`](./memory#JS_SetGCThreshold) | Sets how much memory may be in use before a collection starts by itself. |

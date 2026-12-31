@@ -2894,6 +2894,41 @@ static void compile_leaves_nothing(void)
     JS_FreeRuntime(rt);
 }
 
+static size_t min_step_most;
+
+static void min_step_look(JSRuntime *rt)
+{
+    size_t size = JS_GetMallocSize(rt);
+
+    min_step_most = size > min_step_most ? size : min_step_most;
+}
+
+static JSValue min_step_seen(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    min_step_look(JS_GetRuntime(ctx));
+    return JS_UNDEFINED;
+}
+
+/* a small heap whose garbage is in circles stays small when the host asks for it */
+static void gc_min_step(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue global;
+    size_t before;
+
+    JS_SetGCMinStep(rt, 256 << 10);
+    ctx = JS_NewContext(rt);
+    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "look", JS_NewCFunction(ctx, min_step_seen, "look", 0));
+    JS_FreeValue(ctx, global);
+    before = JS_GetMallocSize(rt);
+    JS_FreeValue(ctx, eval(ctx, "for (let i = 0; i < 100000; i++) { const m = new Map(); m.set(1, m); if (i % 100 == 0) look(); }"));
+    assert(min_step_most < before + (2 << 20));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* a source that is given away comes back once: when the last of its functions is gone, or at once if there is none or it is no program */
 static void owned_source(void)
 {
@@ -4955,6 +4990,7 @@ int main(void)
     owned_file_names();
     bytecode_without_debug();
     compile_leaves_nothing();
+    gc_min_step();
     lazy_functions_oom();
     function_constants_oom();
     eval_one_block_oom();

@@ -1409,6 +1409,7 @@ struct JSRuntime {
     /* Set while full collections free most of the heap they walk: a young collection then only finds part of what the next full one would. */
     bool gc_young_off;
     size_t gc_full_after;
+    size_t gc_min_step;     /* see JS_SetGCMinStep */
     /* What the collector has cost and found, for js_gc_admit: cycles spent in collections, the runtime's start, the heap size the last collection left,
        and whether the last collection found at least a sixteenth of the allocation it swept to be garbage (gc_yield_ok; true until one has run). */
     uint64_t gc_t0, gc_spent;
@@ -4960,11 +4961,11 @@ static void js_gc_rearm_pace0(JSRuntime *rt, size_t before, size_t after)
 {
     size_t step = after >> 1, maxstep;
     size_t freed = before > after ? before - after : 0;
-    size_t min_step = freed >= (before >> 2) ? GC_MIN_STEP_DENSE : GC_MIN_STEP;
+    size_t min_step = freed >= (before >> 2) && rt->gc_min_step > GC_MIN_STEP_DENSE ? GC_MIN_STEP_DENSE : rt->gc_min_step;
     int unproductive;
 
     if (rt->gc_pace_streak_cap == 0) {
-        rt->malloc_gc_threshold = after + (step < GC_MIN_STEP ? GC_MIN_STEP : step);   /* the unmodified rule */
+        rt->malloc_gc_threshold = after + (step < rt->gc_min_step ? rt->gc_min_step : step);   /* the unmodified rule */
         return;
     }
     unproductive = (freed * JS_GC_BARREN_FRACTION < before) ||
@@ -5706,7 +5707,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
 /* The empty arenas kept for reuse: one collector step of memory, which the program allocates again before the next collection (a
    collection that frees most of the heap would otherwise give every arena back and build each one again, block list and all, right
    after). Arenas that empty beyond it go back to the system. */
-#define JS_ARENA_KEEP_MAX ((uint32_t)(GC_MIN_STEP / JS_ARENA_SIZE))
+#define JS_ARENA_KEEP_MAX(rt) ((uint32_t)((rt)->gc_min_step / JS_ARENA_SIZE))
 
 /* An arena just lost its last used block.
    Keep a bounded number of empty arenas: a batch of deferred frees
@@ -5715,7 +5716,7 @@ static void *js_arena_malloc(JSRuntime *rt, size_t size)
    JS_ARENA_KEEP_MAX of them. */
 static no_inline void js_arena_empty(JSRuntime *rt, JSArena *ar)
 {
-    if (rt->arena_state.n_empty < JS_ARENA_KEEP_MAX) {
+    if (rt->arena_state.n_empty < JS_ARENA_KEEP_MAX(rt)) {
         rt->arena_state.n_empty++;
     } else {
         list_del(&ar->link);
@@ -5803,7 +5804,7 @@ static void js_arena_trim(JSRuntime *rt)
 
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++)
         cached += (size_t)s->cache_n[i] * arena_block_sizes[i];
-    if (cached > GC_MIN_STEP / 2)
+    if (cached > rt->gc_min_step / 2)
         js_blk_cache_flush(rt);
 }
 
@@ -6552,7 +6553,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     js_embed_init(rt);
 #endif
     js_arena_init(rt);
-    rt->malloc_gc_threshold = GC_MIN_STEP;
+    rt->malloc_gc_threshold = rt->gc_min_step = GC_MIN_STEP;
     rt->gc_pace_streak_cap = JS_GC_PACE_STREAK_DEFAULT;
     rt->gc_cyc_empty_streak = 0;
 
@@ -6774,6 +6775,15 @@ void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold)
 int JS_GetGCPacingCap(JSRuntime *rt)
 {
     return rt->gc_pace_streak_cap;
+}
+
+void JS_SetGCMinStep(JSRuntime *rt, size_t bytes)
+{
+    size_t due = rt->malloc_state.malloc_size + bytes;
+
+    rt->gc_min_step = bytes;
+    if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
+        rt->malloc_gc_threshold = due;
 }
 
 void JS_SetGCPacingCap(JSRuntime *rt, int cap)
@@ -21130,7 +21140,7 @@ void JS_RunGC(JSRuntime *rt)
     /* The next one is due after as much growth as after any other. The threshold only comes down here: how well a collection that the program asked
        for did says nothing about the pace. */
     after = rt->malloc_state.malloc_size;
-    due = after + (after >> 1 > GC_MIN_STEP ? after >> 1 : GC_MIN_STEP);
+    due = after + (after >> 1 > rt->gc_min_step ? after >> 1 : rt->gc_min_step);
     if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
         rt->malloc_gc_threshold = due;
 }
@@ -21213,6 +21223,8 @@ static bool js_gc_pick_young(JSRuntime *rt)
         js_gc_young_on = js_env("QJS_NOYOUNGGC") == NULL;
     /* near the memory limit only a full one will do: what a young one leaves behind may be all that stands between the program and its end */
     if (rt->malloc_state.malloc_limit != 0 && rt->malloc_state.malloc_size > rt->malloc_state.malloc_limit / 4 * 3)
+        return false;
+    if (rt->gc_min_step < GC_MIN_STEP)
         return false;
     return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }
