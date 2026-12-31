@@ -3930,7 +3930,7 @@ int JS_GetDebugStops(JSContext *ctx, uint32_t script, JSDebugStop **pstops)
         if (f == NULL || f->script_id != script)
             continue;
         b = f->b;
-        l = (InspLines){ b->pc2line_buf, b->pc2line_buf ? b->pc2line_buf + b->pc2line_len : NULL, 0, b->line_num, b->col_num, b->line_num,
+        l = (InspLines){ js_lines(b), js_lines(b) ? b->pc2line_buf + b->pc2line_len : NULL, 0, b->line_num, b->col_num, b->line_num,
                          b->col_num };
         insp_lines_step(&l);
         while ((kind = insp_next_stop(rt, b, &at, &pc)) >= 0) {

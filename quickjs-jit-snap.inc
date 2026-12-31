@@ -1075,17 +1075,17 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
     case REG_PIC_ADD_W:
         if (e->misses != (uint16_t)ctx->rt->ic_put_epoch)
             return 0;
-        w->hshape = take_shape(ctx, job, b->regvm_pic_holder[i]);
+        w->hshape = take_shape(ctx, job, REGVM_PIC_HOLDERS(b)[i]);
         break;
     case REG_PIC_PROTO: case REG_PIC_PROTO2:
         h = e->shape->proto;
         if (e->kind == REG_PIC_PROTO2) {
             mid = h;
-            if (mid == NULL || mid->shape != b->regvm_pic_holder[nw + i])
+            if (mid == NULL || mid->shape != REGVM_PIC_HOLDERS(b)[nw + i])
                 return 0;
             h = mid->shape->proto;
         }
-        if (h == NULL || h->shape != b->regvm_pic_holder[i] || jit_is_global(ctx, h->shape) || !prop_atom(h->shape, e->slot_off, &atom))
+        if (h == NULL || h->shape != REGVM_PIC_HOLDERS(b)[i] || jit_is_global(ctx, h->shape) || !prop_atom(h->shape, e->slot_off, &atom))
             return 0;
         v = *(JSValue *)((uint8_t *)h->prop + e->slot_off);
         if (!jit_ref(ctx->rt, &co->refs, JIT_OBJVAL(h)) || (mid != NULL && !jit_ref(ctx->rt, &co->refs, JIT_OBJVAL(mid))))
@@ -1675,7 +1675,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
 /* The constants a field initializer defines. */
 static const JJTpl *take_tpl(JSContext *ctx, JSJitJob *job, const JSFunctionBytecode *b)
 {
-    const JSFieldTpl *t = b->field_tpl;
+    const JSFieldTpl *t = js_field_tpl(b);
     JJTpl *o;
     int k;
 

@@ -693,7 +693,7 @@ static int prof_store(JSContext *ctx, JSJitFn *jf, JSObject *p, JSShape **psh, J
             return 0;
         if (b->regvm_pic != NULL && b->regvm_pic[n + site].kind == REG_PIC_ADD_W && b->regvm_pic[n + site].shape == sh &&
             b->regvm_pic[n + site].misses == (uint16_t)rt->ic_put_epoch) {
-            *psh = b->regvm_pic_holder[n + site];
+            *psh = REGVM_PIC_HOLDERS(b)[n + site];
             return 0;
         }
         e = js_putadd_probe(rt, sh, atom);
@@ -752,7 +752,7 @@ static int prof_store(JSContext *ctx, JSJitFn *jf, JSObject *p, JSShape **psh, J
             ;
         if (c->kind == kind && c->shape != NULL && c->shape != sh && i == a->n && (to == NULL || c->misses == (uint16_t)rt->ic_put_epoch)) {
             a->w[a->n].sh = js_dup_shape(c->shape);
-            a->w[a->n].to = to != NULL ? js_dup_shape(b->regvm_pic_holder[n + site]) : NULL;
+            a->w[a->n].to = to != NULL ? js_dup_shape(REGVM_PIC_HOLDERS(b)[n + site]) : NULL;
             a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
             a->w[a->n++].off = c->slot_off / (uint32_t)sizeof(JSProperty);
         }
@@ -1196,7 +1196,7 @@ static int prof_target(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee,
     c->t[c->n].extra = extra ? (js_dup(JIT_BCVAL(extra)), extra) : NULL;
     c->t[c->n].own = (uint8_t)own;
     c->n++;
-    if (bc != NULL && bc->field_tpl == NULL)
+    if (bc != NULL && js_field_tpl(bc) == NULL)
         prof_watch(ctx, bc);            /* one with a template of its constants does not run */
     if (extra != NULL)
         prof_watch(ctx, extra);

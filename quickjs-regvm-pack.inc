@@ -485,7 +485,7 @@ static int pk_write_code(BCWriterState *s, const JSFunctionBytecode *b, PkRecent
 {
     JSContext *ctx = s->ctx;
     PkWriter *w = s->pack;
-    const uint8_t *code = b->regvm_code, *p = s->allow_debug ? b->pc2line_buf : NULL, *p_end = p ? p + b->pc2line_len : p;
+    const uint8_t *code = b->regvm_code, *p = s->allow_debug ? js_lines(b) : NULL, *p_end = p ? p + b->pc2line_len : p;
     int len = b->regvm_len, pos, n = 0, i, k, rc = -1;
     int p1 = 0, base = 0, site = 0, next_const = 0;
     int *index;
@@ -4010,7 +4010,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
 static int pk_read_function_body(BCReaderState *s, JSFunctionBytecode *b);
 
 /* The body of `b`, from s->ptr, `body_len` bytes. */
-static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_len)
+static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_len, const uint32_t first_atom)
 {
     JSContext *ctx = s->ctx;
     const uint8_t *body = s->ptr, *file_end = s->file_end, *outer_end = s->buf_end, *end;
@@ -4018,7 +4018,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
     PkReader r;
     PkRecent recent;
     int i, k, objects = 0, next_ref = 0, var_hi = -1, rc = -1;
-    uint32_t next = b->lazy_atom;
+    uint32_t next = first_atom;
     int64_t v;
     bool light;
 
@@ -4032,7 +4032,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
     }
     recent.n = 0;
     pk_open(&r, s->pack, body, file_end);
-    for (i = 0; i < b->local_count; i++) {
+    for (i = 0; i < js_vardef_count(b); i++) {
         JSVarDef *vd = &b->vardefs[i];
         int f;
 
@@ -4058,7 +4058,7 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
         }
         if (b->pack_scopes) {
             int64_t level = pk_get_num(&r, PK_HEAD, PK_H_SCOPE), link = pk_get_num(&r, PK_HEAD, PK_H_SCOPENEXT);
-            if (level < INT32_MIN || level > INT32_MAX || link < ARG_SCOPE_END || link >= (int64_t)b->local_count)
+            if (level < INT32_MIN || level > INT32_MAX || link < ARG_SCOPE_END || link >= (int64_t)js_vardef_count(b))
                 goto bad;
             vd->scope_level = level;
             vd->scope_next = link;
@@ -4131,6 +4131,9 @@ static int pk_read_body(BCReaderState *s, JSFunctionBytecode *b, uint32_t body_l
     }
     if (s->pack_positions && s->lazy_src) {
         b->pos_waits = true; /* they are what is left, if anything is */
+        b->lazy_off = (uint32_t)(body - s->file_start);
+        b->lazy_len = body_len;
+        b->lazy_atom = first_atom;
     } else {
         if (s->ptr != end)
             goto bad;
@@ -4239,7 +4242,6 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     b->pack_scopes = (flags & PK_F_SCOPES) != 0;
     b->arg_count = v[PK_H_ARGS];
     b->var_count = v[PK_H_VARS];
-    b->local_count = (uint32_t)b->arg_count + b->var_count;
     b->defined_arg_count = v[PK_H_ARGS] - v[PK_H_DEFARGS];
     b->var_ref_count = v[PK_H_VREFS];
     b->closure_var_count = v[PK_H_CLOSURES];
@@ -4252,7 +4254,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     b->regvm_ctl_count = v[PK_H_CTL];
     b->regvm_len = v[PK_H_LEN];
     b->regvm_compiled = 1;
-    if (b->local_count != 0 && !s->lazy_src)
+    if (js_vardef_count(b) != 0 && !s->lazy_src)
         b->vardefs = (void *)((uint8_t *)b + layout.vardefs_offset);
     if (b->closure_var_count != 0)
         b->closure_var = (void *)((uint8_t *)b + layout.closure_var_offset);
@@ -4332,15 +4334,17 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
     if (pk_close(&r) > s->buf_end || pk_check(s, s->ptr, pk_close(&r)))
         goto bad;
     s->ptr = pk_close(&r);
+    if (debug != s->pack_positions)
+        goto bad;
     b->lazy_atom = s->pack_next + v[PK_H_OBJATOMS];
     b->lazy_has_debug = debug;
     b->lazy_len = body_len;
-    if (debug != s->pack_positions)
-        goto bad;
     if (s->lazy_src) {
         b->is_lazy = true;
         b->lazy_src = js_lazy_source_dup(s->lazy_src);
         js_fnbc_gc_update(ctx->rt, b);
+    } else {
+        b->pos_waits = true;    /* until pk_read_function_body */
     }
     s->pack_next += sub;
     b->realm = JS_DupContext(ctx);
@@ -4356,7 +4360,7 @@ static JSValue pk_read_function(BCReaderState *s, const JSFunctionBytecode *pare
 static int pk_read_function_body(BCReaderState *s, JSFunctionBytecode *b)
 {
     JSContext *ctx = s->ctx;
-    const uint32_t len = b->lazy_len;
+    const uint32_t len = b->lazy_len, first_atom = b->lazy_atom;
 
     if (len > (size_t)(s->buf_end - s->ptr))
         return pk_error(ctx);
@@ -4365,8 +4369,10 @@ static int pk_read_function_body(BCReaderState *s, JSFunctionBytecode *b)
         s->ptr += len;
         return 0;
     }
-    b->lazy_len = 0;
-    if (pk_read_body(s, b, len))
+    b->pos_waits = false;
+    b->pc2line_buf = NULL;
+    b->pc2line_len = 0;
+    if (pk_read_body(s, b, len, first_atom))
         return -1;
 #if QJS_REGVM_RECORD
 #if QJS_AOT
@@ -4400,23 +4406,27 @@ static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
     JSRuntime *rt = ctx->rt;
     BCReaderState ss, *s = &ss;
     JSLazySource *src = b->lazy_src;
+    const uint32_t off = b->lazy_off, len = b->lazy_len, first_atom = b->lazy_atom;
     JSFunctionBytecode copy = *b;
     JSValue pending;
     int i, ret = -1;
 
     b->pos_waits = false; /* an error thrown here makes a stack trace, too */
+    b->pc2line_buf = NULL;
+    b->pc2line_len = 0;
+    copy.pos_waits = false;
     pending = rt->current_exception;
     rt->current_exception = JS_UNINITIALIZED;
     copy.pc2line_buf = NULL;
     copy.pc2line_len = 0;
     copy.regvm_pic_count = 0;
-    copy.vardefs = js_mallocz(ctx, sizeof(copy.vardefs[0]) * max_int(b->local_count, 1));
+    copy.vardefs = js_mallocz(ctx, sizeof(copy.vardefs[0]) * max_int(js_vardef_count(b), 1));
     if (copy.vardefs) {
         memset(s, 0, sizeof(*s));
         s->ctx = ctx;
         s->buf_start = s->file_start = src->buf;
         s->buf_end = s->file_end = src->buf + src->buf_len;
-        s->ptr = src->buf + b->lazy_off;
+        s->ptr = src->buf + off;
         s->first_atom = src->first_atom;
         s->allow_bytecode = true;
         s->idx_to_atom = src->idx_to_atom;
@@ -4425,7 +4435,7 @@ static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
         s->lazy_src = src;
         s->pack = src->pack;
         s->pack_positions = s->positions_only = true;
-        ret = pk_read_body(s, &copy, b->lazy_len);
+        ret = pk_read_body(s, &copy, len, first_atom);
         s->idx_to_atom = NULL;
         s->atom_offset = NULL;
         s->pack = NULL;
@@ -4435,13 +4445,15 @@ static int js_read_positions(JSContext *ctx, JSFunctionBytecode *b)
     JS_FreeValue(ctx, rt->current_exception);
     rt->current_exception = pending;
     if (ret) {
-        js_free(ctx, copy.pc2line_buf);
+        js_free(ctx, js_lines(&copy));
         b->pos_waits = true;
+        b->lazy_off = off;
+        b->lazy_len = len;
+        b->lazy_atom = first_atom;
         return -1;
     }
     b->pc2line_buf = copy.pc2line_buf;
     b->pc2line_len = copy.pc2line_len;
-    b->lazy_off = b->lazy_len = 0;
     js_lazy_source_read(rt, src);
     return 0;
 }

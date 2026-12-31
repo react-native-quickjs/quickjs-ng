@@ -3351,7 +3351,7 @@ static JSValue JJ_CC jh_init_fields(JSContext *ctx, JSValue func, JSValue o)
 {
     JSFunctionBytecode *b = jit_bc_of(func);
     JSObject *p = JS_VALUE_GET_TAG(o) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(o) : NULL;
-    JSFieldTpl *t = b != NULL ? b->field_tpl : NULL;
+    JSFieldTpl *t = b != NULL ? js_field_tpl(b) : NULL;
     JSValue r;
     int i, k = 0;
     JIT_ENTER(ctx, 2, func, o);

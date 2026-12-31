@@ -2615,9 +2615,33 @@ typedef struct JSFunctionBytecode {
 #endif
     uint16_t y_site; /* the record of how long its nursery function objects live; 0: none yet */
     uint8_t cycle_misses; /* js_closcyc_frame: how often in a row an object in a captured variable had no method that captured it */
+    /* A getter whose whole body is `return this.NAME`: 0 unknown, 1 no, 2 yes (acc_atom), 3: `return this.#NAME`, the private symbol in closure
+       variable acc_atom */
+    uint8_t acc_state : 2;
+    uint8_t set_state : 2;  /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3): the same */
+    uint8_t gen_yields : 2; /* a generator's body: 0 unknown, 1 contains a yield, 2 contains none, 3 none and it can run like the body of an
+                               ordinary function (see regvm_gen_kind) */
+    uint8_t field_tpl_state : 2; /* 0 unknown, 1 none, 2 built */
+#if QJS_REGVM
+    /* A refused function is serialized with no register program, an empty one
+       with a one-instruction program, so "compiled" needs its own flag. */
+    uint8_t regvm_compiled : 1;
+    /* Every opcode in regvm_code has a threaded handler. A property of the
+       interpreter build, never serialized. */
+    uint8_t regvm_all_threaded : 1;
+    /* The atoms in regvm_code are owned references: set once the program is in place with them. */
+    uint8_t regvm_owns_atoms : 1;
+    /* How many variable (var_buf) slots the frame fills and releases: the
+       highest unpromoted slot plus one. A captured local is never promoted, so
+       it is always covered. Blob functions (the promotion map is compile-time
+       only) and functions with more than 255 slots use `var_count`. */
+    uint8_t regvm_var_count;
+#endif
     /* The fields every call reads, kept together so a call touches one or two cache lines of the callee's bytecode. */
 #if QJS_REGVM
     uint8_t *regvm_code;
+    /* The property cache, made when it is first filled. Its entries hold counted references to shapes. Behind them, in the same memory, are the shapes of
+       the objects that prototype entries found their property in (REGVM_PIC_HOLDERS). */
     JSRegPIC *regvm_pic;
 #endif
 #if QJS_JIT
@@ -2660,16 +2684,11 @@ typedef struct JSFunctionBytecode {
     uint16_t var_ref_count; /* number of local variable references */
     uint16_t defined_arg_count; /* for length function property */
     uint8_t *byte_code_buf; /* (self pointer) */
-    /* The constant fields a class field initializer defines (see regvm_field_tpl_build): NULL until built. */
-    struct JSFieldTpl *field_tpl;
-    uint8_t field_tpl_state; /* 0 unknown, 1 none, 2 built */
-    /* A getter whose whole body is `return this.NAME`: 0 unknown, 1 no, 2 yes (acc_atom). */
-    uint8_t set_state; /* a setter whose body is `this.NAME = arg0` (2) or `this.#NAME = arg0` (3, the symbol in closure variable acc_atom): 0 unknown, 1 no */
-    uint8_t acc_state; /* 3: `return this.#NAME`, the private symbol in closure variable acc_atom */
-    uint8_t gen_yields;     /* a generator's body: 0 unknown, 1 contains a yield, 2 contains none, 3 none and it can run like the body of an
-                               ordinary function (see regvm_gen_kind) */
-    JSAtom acc_atom; /* of the getter or the setter: no body is both */
-    struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
+    union {
+        struct JSFnCtor *ctor; /* what `new` learned about the function, or NULL */
+        /* The constant fields a class field initializer defines (see regvm_field_tpl_build), when field_tpl_state is 2: nobody makes instances of one. */
+        struct JSFieldTpl *field_tpl;
+    };
     int byte_code_len;
 #if !QJS_REGVM
 #if !QJS_REGVM
@@ -2683,27 +2702,30 @@ typedef struct JSFunctionBytecode {
     JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
     uint16_t stack_size; /* maximum stack size */
     uint16_t objlit_count; /* of objlit_tab */
-    uint32_t local_count; /* serialized vardef count, validated against args + vars */
     int cpool_count;
 #if QJS_REGVM
     uint16_t regvm_pic_count;
     uint16_t regvm_fill_count; /* of regvm_fill */
 #endif
+    JSAtom acc_atom; /* of the getter or the setter (acc_state, set_state): no body is both */
     JSValue *cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
     int col_num;
     int source_len;
-    int pc2line_len;
 #if JS_ENABLE_DEBUGGER
     uint32_t script_id;     /* the number of the script it is part of, from 1 (JSDebugScript) */
 #endif
-    uint32_t lazy_off; /* of the body in lazy_src */
-    uint32_t lazy_len;
-#if QJS_REGVM
-    uint32_t lazy_atom; /* the number of the first atom a packed body introduces */
-#endif
-    uint8_t *pc2line_buf;
+    /* Where the body is in lazy_src, and for a packed one the number of the first atom it introduces: until the body and its source positions are read
+       (js_body_waits). Afterwards the positions (js_lines), which are nowhere before. */
+    union {
+        uint32_t lazy_atom;
+        int pc2line_len;
+    };
+    union {
+        struct { uint32_t lazy_off, lazy_len; };
+        uint8_t *pc2line_buf;
+    };
     char *source;
     JSObjLitTemplate *objlit_tab;
     /* Where the undeserialized body lives, while is_lazy. Dropped (and the
@@ -2728,26 +2750,6 @@ typedef struct JSFunctionBytecode {
     int regvm_len;
     int regvm_reg_count;
     int regvm_ctl_count;   /* entries the frame's control stack needs */
-    /* A refused function is serialized with no register program, an empty one
-       with a one-instruction program, so "compiled" needs its own flag. */
-    uint8_t regvm_compiled;
-    /* Every opcode in regvm_code has a threaded handler. A property of the
-       interpreter build, never serialized. */
-    uint8_t regvm_all_threaded;
-    /* The atoms in regvm_code are owned references: set once the program is in place with them. */
-    uint8_t regvm_owns_atoms;
-    /* How many variable (var_buf) slots the frame fills and releases: the
-       highest unpromoted slot plus one. A captured local is never promoted, so
-       it is always covered. Blob functions (the promotion map is compile-time
-       only) and functions with more than 255 slots use `var_count`. */
-    uint8_t regvm_var_count;
-    /* Runtime-only property cache owned by the register VM. Its entries hold
-       counted shape references; stack-VM inline caches remain in ic_table. */
-    /* The cold half of the register PIC, indexed by site:
-       `regvm_pic_holder[site]` is the prototype holder shape for a
-       REG_PIC_PROTO entry, kept out of the 16-byte hot entry. Allocated and
-       freed with regvm_pic; holds counted shape references. */
-    JSShape **regvm_pic_holder;
     /* The frame-entry fill list: the physical registers set to `undefined`
        before the program runs. Registers proven written before any read are
        omitted; scratch, window and handshake are always listed. NULL with a
@@ -2815,6 +2817,38 @@ typedef struct JSSourceText {
 #define AOT_PROF_PUT(b_, o_, k_)    ((void)0)
 #define AOT_PROF_ALLOC(b_, n_)      ((void)0)
 #endif
+
+/* How many entries `vardefs` has: the arguments and the variables. */
+static inline uint32_t js_vardef_count(const JSFunctionBytecode *b)
+{
+    return b->arg_count + (uint32_t)b->var_count;
+}
+
+/* Is something of the function still to be read from lazy_src? */
+static inline bool js_body_waits(const JSFunctionBytecode *b)
+{
+#if QJS_REGVM
+    return (b->is_lazy && !b->is_late) || b->pos_waits;
+#else
+    return b->is_lazy;
+#endif
+}
+
+/* The table of source positions, pc2line_len bytes, or NULL when there is none or it is not read yet. */
+static inline uint8_t *js_lines(const JSFunctionBytecode *b)
+{
+    return js_body_waits(b) ? NULL : b->pc2line_buf;
+}
+
+static inline struct JSFieldTpl *js_field_tpl(const JSFunctionBytecode *b)
+{
+    return b->field_tpl_state == 2 ? b->field_tpl : NULL;
+}
+
+static inline struct JSFnCtor *js_fn_ctor(const JSFunctionBytecode *b)
+{
+    return b->field_tpl_state == 2 ? NULL : b->ctor;
+}
 
 /* How many registers a frame of `b` holds. */
 #if QJS_REGVM
@@ -14582,46 +14616,46 @@ static void regvm_pic_entry_reset(JSRuntime *rt, JSRegPIC *e, JSShape **pholder)
     e->kind = REG_PIC_EMPTY;
 }
 
-/* Free the whole register PIC of a function bytecode (finalizer path; RT-only).
-   Mirrors js_free_ic_table and is called from the same place. */
-static void js_free_pic_holders(JSRuntime *rt, JSShape **holders, uint32_t count)
+/* The shapes of the holders behind the entries of a cache, for each entry one, and then as many for the middle objects of REG_PIC_PROTO2. */
+#define REGVM_PIC_HOLDERS(b_) ((JSShape **)((b_)->regvm_pic + (size_t)REGVM_PIC_WAYS * (b_)->regvm_pic_count))
+
+/* Frees a cache of `count` entries whose own shapes are gone (js_take_pic), with the shapes of its holders. */
+static void js_free_pic_holders(JSRuntime *rt, JSRegPIC *pic, uint32_t count)
 {
     uint32_t i;
 
-    if (!holders)
+    if (!pic)
         return;
-    for (i = 0; i < count; i++)
-        js_free_shape_null(rt, holders[i]);
-    js_free_rt(rt, holders);
+    for (i = 0; i < 2 * count; i++)
+        js_free_shape_null(rt, ((JSShape **)(pic + count))[i]);
+    js_free_rt(rt, pic);
 }
 
-/* Frees the caches of a function, but not the array of holder shapes: that one is the caller's. */
-static JSShape **js_take_pic_holders(JSRuntime *rt, JSFunctionBytecode *b, uint32_t *pcount)
+/* Takes the cache of a function and lets the shapes of its entries go, but not those of the holders: they are the caller's, with the memory. */
+static JSRegPIC *js_take_pic(JSRuntime *rt, JSFunctionBytecode *b, uint32_t *pcount)
 {
-    JSShape **holders = b->regvm_pic_holder;
+    JSRegPIC *pic = b->regvm_pic;
     uint32_t i;
 
     *pcount = 0;
-    if (!b->regvm_pic)
+    if (!pic)
         return NULL;
     for (i = 0; i < (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count; i++) {
         JSShape *none = NULL;
-        regvm_pic_entry_reset(rt, &b->regvm_pic[i], &none);
+        regvm_pic_entry_reset(rt, &pic[i], &none);
     }
-    js_free_rt(rt, b->regvm_pic);
     b->regvm_pic = NULL;
     b->regvm_light_fast = REGVM_LIGHT_OPEN(b, b->regvm_light && b->regvm_pic_count == 0);
-    b->regvm_pic_holder = NULL;
-    *pcount = 2 * (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
-    return holders;
+    *pcount = (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
+    return pic;
 }
 
 static void js_free_regvm_pic(JSRuntime *rt, JSFunctionBytecode *b)
 {
     uint32_t count;
-    JSShape **holders = js_take_pic_holders(rt, b, &count);
+    JSRegPIC *pic = js_take_pic(rt, b, &count);
 
-    js_free_pic_holders(rt, holders, count);
+    js_free_pic_holders(rt, pic, count);
 }
 
 /* Allocate the register PIC on first fill, as ic_table_ensure does.
@@ -14637,20 +14671,10 @@ static JSRegPIC *regvm_pic_ensure(JSRuntime *rt, JSFunctionBytecode *b)
         return NULL;
     /* Each site owns REGVM_PIC_WAYS ways: the primary at `site` and way k at
        `k * regvm_pic_count + site`. Way 1 is also a store site's add-transition
-       entry. The holder array has two halves: a holder shape per entry, then a
-       middle shape per entry for REG_PIC_PROTO2. */
-    t = js_mallocz_rt(rt, sizeof(*t) * REGVM_PIC_WAYS * (size_t)b->regvm_pic_count);
+       entry. */
+    t = js_mallocz_rt(rt, (sizeof(*t) + 2 * sizeof(JSShape *)) * REGVM_PIC_WAYS * (size_t)b->regvm_pic_count);
     if (t) {
-        /* The holder array is allocated in the same step, so a non-NULL
-           regvm_pic always has one. On failure the cache is abandoned and
-           retried on the next fill. */
-        JSShape **h = js_mallocz_rt(rt, sizeof(*h) * 2 * REGVM_PIC_WAYS * (size_t)b->regvm_pic_count);
-        if (!h) {
-            js_free_rt(rt, t);
-            return NULL;
-        }
         b->regvm_pic = t;
-        b->regvm_pic_holder = h;
         b->regvm_light_fast = REGVM_LIGHT_OPEN(b, b->regvm_light);
         js_fnbc_gc_force_trace(rt, b); /* before the caller stores a JSShape */
     }
@@ -19788,9 +19812,9 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                 }
             }
 #endif
-            if (b->field_tpl)
+            if (js_field_tpl(b)) {
                 js_field_tpl_mark(rt, b->field_tpl, mark_func);
-            if (b->ctor) {
+            } else if (b->ctor) {
                 if (b->ctor->fn_shape)
                     mark_func(rt, &b->ctor->fn_shape->header);
                 for (i = 0; i < 4; i++) {
@@ -19808,10 +19832,10 @@ static void mark_children(JSRuntime *rt, JSGCObjectHeader *gp,
                     JSRegPIC *e = &b->regvm_pic[j];
                     if (e->shape && e->kind != REG_PIC_GLOBAL)
                         mark_func(rt, &e->shape->header);
-                    if (b->regvm_pic_holder && b->regvm_pic_holder[j])
-                        mark_func(rt, &b->regvm_pic_holder[j]->header);
-                    if (b->regvm_pic_holder && b->regvm_pic_holder[nw + j])
-                        mark_func(rt, &b->regvm_pic_holder[nw + j]->header);
+                    if (REGVM_PIC_HOLDERS(b)[j])
+                        mark_func(rt, &REGVM_PIC_HOLDERS(b)[j]->header);
+                    if (REGVM_PIC_HOLDERS(b)[nw + j])
+                        mark_func(rt, &REGVM_PIC_HOLDERS(b)[nw + j]->header);
                 }
             }
 #endif
@@ -21436,7 +21460,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         memory_used_count++;
     }
 #endif
-    if (b->ctor) {
+    if (js_fn_ctor(b)) {
         memory_used_count++;
         js_func_size += sizeof(*b->ctor);
     }
@@ -21447,11 +21471,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     }
 #else
     if (b->regvm_pic) {
-        js_func_size += REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * sizeof(JSRegPIC);
-        memory_used_count++;
-    }
-    if (b->regvm_pic_holder) {
-        js_func_size += 2 * REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * sizeof(JSShape *);
+        js_func_size += REGVM_PIC_WAYS * (size_t)b->regvm_pic_count * (sizeof(JSRegPIC) + 2 * sizeof(JSShape *));
         memory_used_count++;
     }
 #endif
@@ -21466,7 +21486,7 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
     } else {
         js_func_size += b->source_len + 1;
     }
-    if (b->pc2line_len) {
+    if (js_lines(b)) {
         memory_used_count++;
         hp->js_func_pc2line_count += 1;
         hp->js_func_pc2line_size += b->pc2line_len;
@@ -22063,7 +22083,7 @@ static int find_line_num(JSContext *ctx, JSFunctionBytecode *b,
     if (unlikely(b->pos_waits))
         js_read_positions(ctx, b);
 #endif
-    p = b->pc2line_buf;
+    p = js_lines(b);
     if (!p)
         goto fail;
     p_end = p + b->pc2line_len;
@@ -39949,19 +39969,19 @@ static void regvm_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
             if (s2 < 0)
                 s2 = (int)((REGVM_PIC_WAYS - 1) * cnt) + site;
             /* a two-prototype entry being replaced gives up its middle shape */
-            if (b->regvm_pic_holder[nw + s2]) {
-                js_free_shape(rt, b->regvm_pic_holder[nw + s2]);
-                b->regvm_pic_holder[nw + s2] = NULL;
-                regvm_pic_entry_reset(rt, &pic[s2], &b->regvm_pic_holder[s2]);
+            if (REGVM_PIC_HOLDERS(b)[nw + s2]) {
+                js_free_shape(rt, REGVM_PIC_HOLDERS(b)[nw + s2]);
+                REGVM_PIC_HOLDERS(b)[nw + s2] = NULL;
+                regvm_pic_entry_reset(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2]);
             }
-regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
+regvm_pic_install(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2],
                               kind, rsh, hsh, slot);
             if (!need_mega &&
                 pic[s2].kind == REG_PIC_EMPTY &&
                 pic[s2].misses >= REG_PIC_MISS_LIMIT)
                 need_mega = 1;
         } else {
-regvm_pic_install(rt, &pic[site], &b->regvm_pic_holder[site],
+regvm_pic_install(rt, &pic[site], &REGVM_PIC_HOLDERS(b)[site],
                               kind, rsh, hsh, slot);
             /* The install may have pushed a live site over the miss limit;
                cache it globally too. */
@@ -40000,18 +40020,18 @@ regvm_pic_install(rt, &pic[site], &b->regvm_pic_holder[site],
             if (s2 < 0)
                 s2 = (int)((REGVM_PIC_WAYS - 1) * cnt) + site;
             if (!(pic[s2].kind == REG_PIC_PROTO2 && pic[s2].shape == rsh &&
-                  b->regvm_pic_holder[s2] == holder->shape &&
-                  b->regvm_pic_holder[nw + s2] == mid)) {
-                if (b->regvm_pic_holder[nw + s2]) {
-                    js_free_shape(rt, b->regvm_pic_holder[nw + s2]);
-                    b->regvm_pic_holder[nw + s2] = NULL;
+                  REGVM_PIC_HOLDERS(b)[s2] == holder->shape &&
+                  REGVM_PIC_HOLDERS(b)[nw + s2] == mid)) {
+                if (REGVM_PIC_HOLDERS(b)[nw + s2]) {
+                    js_free_shape(rt, REGVM_PIC_HOLDERS(b)[nw + s2]);
+                    REGVM_PIC_HOLDERS(b)[nw + s2] = NULL;
                 }
                 if (pic[s2].shape == rsh)
-                    regvm_pic_entry_reset(rt, &pic[s2], &b->regvm_pic_holder[s2]);
-regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
+                    regvm_pic_entry_reset(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2]);
+regvm_pic_install(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2],
                                   REG_PIC_PROTO2, rsh, holder->shape, slot);
                 if (pic[s2].kind == REG_PIC_PROTO2)
-                    b->regvm_pic_holder[nw + s2] = js_dup_shape(mid);
+                    REGVM_PIC_HOLDERS(b)[nw + s2] = js_dup_shape(mid);
             }
         }
     }
@@ -40161,7 +40181,7 @@ static inline __attribute__((always_inline)) int regvm_poly_read_hit(
                 return 0;
         }
     }
-    holders = b->regvm_pic_holder;
+    holders = REGVM_PIC_HOLDERS(b);
     if (e->kind == REG_PIC_OWN) {
         v = regvm_load_value((JSValue *)((char *)p->prop + e->slot_off));
     } else if (e->kind == REG_PIC_PROTO) {
@@ -40216,9 +40236,9 @@ static inline __attribute__((always_inline)) JSValue regvm_get_field_ic_x(
                two-prototype entry never moves there. */
             if (unlikely(++p1->misses >= 16) && p2->kind != REG_PIC_PROTO2) {
                 int s2 = (int)(p2 - *ppic);
-                JSRegPIC t = *p1; JSShape *th = b->regvm_pic_holder[site];
-                *p1 = *p2; b->regvm_pic_holder[site] = b->regvm_pic_holder[s2];
-                *p2 = t; b->regvm_pic_holder[s2] = th;
+                JSRegPIC t = *p1; JSShape *th = REGVM_PIC_HOLDERS(b)[site];
+                *p1 = *p2; REGVM_PIC_HOLDERS(b)[site] = REGVM_PIC_HOLDERS(b)[s2];
+                *p2 = t; REGVM_PIC_HOLDERS(b)[s2] = th;
                 p2->misses = p1->misses; p1->misses = 0;
                 /* a swap of two ways of one site changes no fact about a shape or a prototype: compiled code that trusts the epoch keeps its shape keys */
             }
@@ -40282,12 +40302,12 @@ static __attribute__((noinline)) JSValue regvm_get_field_ic_slow0(JSContext *ctx
     if (JS_VALUE_GET_TAG(recv) == JS_TAG_OBJECT && *ppic) {
         int s2 = b->regvm_pic_count + site;
         JSValue v2;
-        if (regvm_own_read_hit(b, *ppic, b->regvm_pic_holder, recv, s2, &v2)) {
+        if (regvm_own_read_hit(b, *ppic, REGVM_PIC_HOLDERS(b), recv, s2, &v2)) {
             JSRegPIC *p1 = &(*ppic)[site], *p2 = &(*ppic)[s2];
             if (unlikely(++p1->misses >= 16) && p2->kind != REG_PIC_PROTO2) {
-                JSRegPIC t = *p1; JSShape *th = b->regvm_pic_holder[site];
-                *p1 = *p2; b->regvm_pic_holder[site] = b->regvm_pic_holder[s2];
-                *p2 = t; b->regvm_pic_holder[s2] = th;
+                JSRegPIC t = *p1; JSShape *th = REGVM_PIC_HOLDERS(b)[site];
+                *p1 = *p2; REGVM_PIC_HOLDERS(b)[site] = REGVM_PIC_HOLDERS(b)[s2];
+                *p2 = t; REGVM_PIC_HOLDERS(b)[s2] = th;
                 p2->misses = p1->misses; p1->misses = 0;
                 /* a swap of two ways of one site changes no fact about a shape or a prototype: compiled code that trusts the epoch keeps its shape keys */
             }
@@ -40386,7 +40406,7 @@ static void regvm_put_pic_fill(JSContext *ctx, JSFunctionBytecode *b,
             return;
         *ppic = pic;
     }
-regvm_pic_install(rt, &pic[site], &b->regvm_pic_holder[site],
+regvm_pic_install(rt, &pic[site], &REGVM_PIC_HOLDERS(b)[site],
                       REG_PIC_OWN_W, p->shape, NULL,
                       (uint32_t)(pr - p->prop));
     /* Add-transition fill, in the secondary way. When the store created `atom`
@@ -40401,7 +40421,7 @@ regvm_pic_install(rt, &pic[site], &b->regvm_pic_holder[site],
         int plain_add = rt->ic_put_epoch < JS_IC_EPOCH_MAX && ic_store_is_plain_add(pre_sh, atom);
         if (site_ok && plain_add && nsh != pre_sh && nsh->is_hashed && nsh->prop_count == pre_count + 1) {
             int s2 = b->regvm_pic_count + site;
-regvm_pic_install(rt, &pic[s2], &b->regvm_pic_holder[s2],
+regvm_pic_install(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2],
                               REG_PIC_ADD_W, pre_sh, nsh,
                               (uint32_t)(pr - p->prop));
             pic[s2].misses = (uint16_t)rt->ic_put_epoch;
@@ -40464,7 +40484,7 @@ static inline __attribute__((always_inline)) bool regvm_put_add_young(JSContext 
         JSRegPIC *e = &pic[way];
 
         if (likely(e->shape == p->shape && e->kind == REG_PIC_ADD_W && e->misses == (uint16_t)ctx->rt->ic_put_epoch)) {
-            JSShape *nsh = b->regvm_pic_holder[way];
+            JSShape *nsh = REGVM_PIC_HOLDERS(b)[way];
 
             if (likely((uint32_t)nsh->prop_size <= p->prop_inline_cap)) {
                 p->shape = nsh;
@@ -40498,7 +40518,7 @@ static int regvm_put_field_add_hit(JSContext *ctx, JSFunctionBytecode *b,
     /* a nursery cell owns no shape reference and counts none of its edges until
        it is promoted; the swap below moves counted references, so it is the
        ordinary object's to make */
-    return regvm_put_add_apply_i(ctx, b, p, v, site, yok, b->regvm_pic_holder[b->regvm_pic_count + site],
+    return regvm_put_add_apply_i(ctx, b, p, v, site, yok, REGVM_PIC_HOLDERS(b)[b->regvm_pic_count + site],
                                e->slot_off / (uint32_t)sizeof(JSProperty));
 }
 
@@ -41401,7 +41421,7 @@ static inline int regvm_instanceof_fast(JSContext *ctx, JSValue a, JSValue b)
         JSProperty *pr;
         JSFunctionBytecode *fb = p->class_id == JS_CLASS_BYTECODE_FUNCTION ? p->u.func.function_bytecode : NULL;
 
-        if (likely(fb != NULL && fb->ctor != NULL && fb->ctor->fn_shape == p->shape && (fb->ctor->inst_next & JS_CTOR_NO_HASINSTANCE))) {
+        if (likely(fb != NULL && js_fn_ctor(fb) != NULL && fb->ctor->fn_shape == p->shape && (fb->ctor->inst_next & JS_CTOR_NO_HASINSTANCE))) {
             pr = &p->prop[fb->ctor->proto_slot];
         } else {
             JSShapeProperty *prs;
@@ -41411,7 +41431,7 @@ static inline int regvm_instanceof_fast(JSContext *ctx, JSValue a, JSValue b)
             prs = find_own_property(&pr, p, JS_ATOM_prototype);
             if (!prs || (prs->flags & JS_PROP_TMASK))
                 return JS_OrdinaryIsInstanceOf(ctx, a, b);
-            if (fb != NULL && fb->ctor != NULL && fb->ctor->fn_shape == p->shape)
+            if (fb != NULL && js_fn_ctor(fb) != NULL && fb->ctor->fn_shape == p->shape)
                 fb->ctor->inst_next |= JS_CTOR_NO_HASINSTANCE;
         }
         if (JS_VALUE_GET_TAG(pr->u.value) == JS_TAG_OBJECT &&
@@ -43839,7 +43859,7 @@ fail:
                     e[i] = &f->pic[cnt + site]; \
                     if (e[i]->shape != sh || e[i]->kind != REG_PIC_ADD_W || e[i]->misses != ep) \
                         goto own; \
-                    sh = b->regvm_pic_holder[cnt + site]; \
+                    sh = REGVM_PIC_HOLDERS(b)[cnt + site]; \
                 } \
                 if ((uint32_t)sh->prop_size > p->prop_inline_cap) \
                     goto slow; \
@@ -46529,7 +46549,7 @@ static uint8_t *REGVM_CC regvm_t_get_local_field_0(REGVM_ARGS)
     JSValue recv = f->var_buf[0];
     JSValue val;
 
-    if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val))
+    if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), recv, site, &val))
         T_SET_NEXT_B(d, val, 9);
     /* the lookup can call a getter */
     REGVM_CAPTURE_IP();
@@ -46559,7 +46579,7 @@ static uint8_t *REGVM_CC regvm_t_get_arg_field(REGVM_ARGS)
     JSValue recv = f->arg_buf[slot];
     JSValue val;
 
-    if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val))
+    if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), recv, site, &val))
         T_SET_NEXT_B(d, val, T_SZ_RUAS);
     /* the lookup can call a getter */
     REGVM_CAPTURE_IP();
@@ -46691,7 +46711,7 @@ static uint8_t *REGVM_CC regvm_t_var_ref_check_init(REGVM_ARGS)
         int site = T_U16(7); \
         JSValue recv = f->var_buf[n]; \
         JSValue val; \
-        if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val)) \
+        if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), recv, site, &val)) \
             T_SET_NEXT_B(d, val, 9); \
         REGVM_CAPTURE_IP(); \
         if (site == REG_IC_NONE) \
@@ -47675,7 +47695,7 @@ static uint8_t *REGVM_CC regvm_t_init_fields(REGVM_ARGS)
         if (likely(co->class_id == JS_CLASS_BYTECODE_FUNCTION) &&
             !po->is_exotic && po->extensible && !po->is_prototype) {
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
-            JSFieldTpl *tp = cb->field_tpl;
+            JSFieldTpl *tp = js_field_tpl(cb);
             if (tp == NULL && cb->field_tpl_state == 0) {
                 REGVM_CAPTURE_IP();
                 tp = regvm_field_tpl_build(ctx, co, cb);
@@ -48511,7 +48531,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
         r = (int)(dr >> 16); \
         site = T_REG(9); \
         JSValue val; \
-        if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, FR(r), site, &val)) { \
+        if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), FR(r), site, &val)) { \
             T_SET_NEXT_B(d, val, T_SZ_RRAS); \
         } \
         __attribute__((musttail)) return regvm_t_##NAME##_poly(REGVM_PASS); \
@@ -48619,7 +48639,7 @@ static uint8_t *REGVM_CC regvm_t_get_this_field(REGVM_ARGS)
     site = T_REG(9);
     FR(r) = t;
     AOT_PROF_REG_T(f, r, t);
-    if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, t, site, &val)) {
+    if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), t, site, &val)) {
         T_SET_NEXT_B(d, val, T_SZ_RRAS);
     }
     __attribute__((musttail)) return regvm_t_get_this_field_poly(REGVM_PASS);
@@ -48703,7 +48723,7 @@ regvm_t_get_field_chain_slow(REGVM_ARGS)
         int site2 = T_REG(19);
         JSValue v2;
         if (site2 != REG_IC_NONE &&
-            regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, FR(d1), site2, &v2)) {
+            regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), FR(d1), site2, &v2)) {
             if (f->pic != NULL && site1 != REG_IC_NONE &&
                 f->pic[site1].kind == REG_PIC_OWN && f->pic[site2].kind == REG_PIC_OWN && AOT_PROF_QUICKEN(f->b))
                 *ip = (uint8_t)ROP_get_field_chain_own;
@@ -48724,7 +48744,7 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain(REGVM_ARGS)
     int site2 = T_REG(19);
     JSValue v1, v2;
 
-    if (unlikely(!regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, FR(r1),
+    if (unlikely(!regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), FR(r1),
                                      site1, &v1)))
         __attribute__((musttail)) return regvm_t_get_field_chain_slow(REGVM_PASS);
 #if QJS_DRC
@@ -48739,7 +48759,7 @@ static uint8_t *REGVM_CC regvm_t_get_field_chain(REGVM_ARGS)
     }
 #endif
     AOT_PROF_REG_T1(f, d1, FR(d1));
-    if (unlikely(!regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, FR(d1),
+    if (unlikely(!regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), FR(d1),
                                      site2, &v2)))
         __attribute__((musttail)) return regvm_t_get_field_chain_second_slow(REGVM_PASS);
     T_SET_NEXT_B(d2, v2, T_SZ_CHAIN);
@@ -53479,7 +53499,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int site = RD_U16();
                 JSValue recv = var_buf[slot];
                 JSValue val;
-                if (regvm_own_read_hit(b, pic, b->regvm_pic_holder, recv, site, &val)) {
+                if (regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), recv, site, &val)) {
                     SET_REG_B(d, val);
                     REGVM_NEXT();
                 }
@@ -53506,7 +53526,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 JSValue recv = (op == ROP_get_local_field) ? var_buf[slot]
                                                           : arg_buf[slot];
                 JSValue val;
-                if (regvm_own_read_hit(b, pic, b->regvm_pic_holder, recv, site, &val)) {
+                if (regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), recv, site, &val)) {
                     SET_REG_B(d, val);
                     REGVM_NEXT();
                 }
@@ -53534,7 +53554,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 /* Only where the encoder emitted a site. */
                 js_regvm_getfield_site[site == REG_IC_NONE ? 0 : 1]++;
 #endif
-                if (regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[r], site, &val)) {
+                if (regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), regs[r], site, &val)) {
                     SET_REG_B(d, val);
                     REGVM_NEXT();
                 }
@@ -53573,7 +53593,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 } else {
                     SET_REG_B(r, this_obj);
                 }
-                if (regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[r], site, &val)) {
+                if (regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), regs[r], site, &val)) {
                     SET_REG_B(d, val);
                     REGVM_NEXT();
                 }
@@ -53595,7 +53615,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 JSAtom atom = RD_U32();
                 int site = RD_U16();
                 JSValue val;
-                if (regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[r], site, &val)) {
+                if (regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), regs[r], site, &val)) {
                     SET_REG_B(d, val);
                     REGVM_NEXT();
                 }
@@ -53625,7 +53645,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 int own1 = 1, own2 = 1;
                 (void)r2;
                 if (site1 != REG_IC_NONE &&
-                    regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[r1], site1, &v1)) {
+                    regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), regs[r1], site1, &v1)) {
                     own1 = 0;
                 } else if (site1 == REG_IC_NONE) {
                     REGVM_CAPTURE_IP_MONO(rpc - 1);
@@ -53645,7 +53665,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                 (void)own1;
 #endif
                 if (site2 != REG_IC_NONE &&
-                    regvm_own_read_hit(b, pic, b->regvm_pic_holder, regs[d1], site2, &v2)) {
+                    regvm_own_read_hit(b, pic, REGVM_PIC_HOLDERS(b), regs[d1], site2, &v2)) {
                     own2 = 0;
                 } else if (site2 == REG_IC_NONE) {
                     REGVM_CAPTURE_IP_MONO(rpc - 1);
@@ -56577,7 +56597,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     int site = RD_U16();
                     JSValue recv = f->var_buf[slot];
                     JSValue val;
-                    if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val)) {
+                    if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), recv, site, &val)) {
                         SET_REG_B(d, val);
                         REGVM_NEXT();
                     }
@@ -56606,7 +56626,7 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
                     JSValue recv = (op == ROP_get_local_field) ? f->var_buf[slot]
                                                               : f->arg_buf[slot];
                     JSValue val;
-                    if (regvm_own_read_hit(f->b, f->pic, f->b->regvm_pic_holder, recv, site, &val)) {
+                    if (regvm_own_read_hit(f->b, f->pic, REGVM_PIC_HOLDERS(f->b), recv, site, &val)) {
                         SET_REG_B(d, val);
                         REGVM_NEXT();
                     }
@@ -81486,7 +81506,8 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
         if (b->pos_waits)
             js_read_positions(ctx, b);
 #endif
-        dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
+        if (js_lines(b))
+            dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
     }
 #endif
     printf("\n");
@@ -102248,9 +102269,9 @@ typedef struct JSBaselineBlock {
 typedef struct JSRetiredProgram {
     struct JSRetiredProgram *next;
     JSObjLitTemplate *objlit_tab;
-    JSShape **pic_holders;
+    JSRegPIC *pic;
     uint32_t objlit_count;
-    uint32_t pic_holder_count;
+    uint32_t pic_count_all;
 } JSRetiredProgram;
 _Static_assert(sizeof(JSRetiredProgram) <= sizeof(JSBaselineBlock), "it is written over the block");
 
@@ -103044,7 +103065,7 @@ static void js_free_retired_programs(JSRuntime *rt)
     while ((p = rt->retired_programs) != NULL) {
         rt->retired_programs = p->next;
         js_free_objlit_tab(rt, p->objlit_tab, p->objlit_count);
-        js_free_pic_holders(rt, p->pic_holders, p->pic_holder_count);
+        js_free_pic_holders(rt, p->pic, p->pic_count_all);
         js_free_rt(rt, p);
     }
 }
@@ -103058,9 +103079,9 @@ static void js_retire_program(JSRuntime *rt, JSFunctionBytecode *b, JSBaselineBl
     r.objlit_count = b->objlit_count;
     b->objlit_tab = NULL;
     b->objlit_count = 0;
-    r.pic_holders = js_take_pic_holders(rt, b, &r.pic_holder_count);
+    r.pic = js_take_pic(rt, b, &r.pic_count_all);
     js_late_free_program(rt, b);
-    if (!r.objlit_tab && !r.pic_holders) {
+    if (!r.objlit_tab && !r.pic) {
         js_free_rt(rt, base);
         return;
     }
@@ -103394,7 +103415,6 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
     old->source = NULL; /* nobody asks for its text */
     old->source_len = 0;
     old->source_text = NULL;
-    old->field_tpl = NULL;
     old->field_tpl_state = 1;
     old->ctor = NULL;
     for (call = base->call; call; call = call->prev) {
@@ -103405,7 +103425,6 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
 
     b->regvm_code = NULL;
     b->regvm_pic = NULL;
-    b->regvm_pic_holder = NULL;
     b->regvm_fill = NULL;
     b->pc2line_buf = NULL;
     b->objlit_tab = NULL;
@@ -104545,7 +104564,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
 #endif
 
 #if QJS_REGVM_RECORD
-    if (b->field_tpl != NULL) {
+    if (js_field_tpl(b) != NULL) {
         js_field_tpl_free(rt, b->field_tpl);
         b->field_tpl = NULL;
     }
@@ -104620,7 +104639,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_objlit_tab(rt, b->objlit_tab, b->objlit_count);
     JS_FreeAtomRT(rt, b->func_name);
     JS_FreeAtomRT(rt, b->filename);
-    js_free_rt(rt, b->pc2line_buf);
+    js_free_rt(rt, js_lines(b));
     if (b->source_text) {
         JSSourceText *t = b->source_text;
 
@@ -111528,7 +111547,6 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
                             bc.arg_count + (uint32_t)bc.var_count, local_count);
         goto fail;
     }
-    bc.local_count = (uint32_t)local_count;
 
 #if QJS_REGVM
     /* The register program's header, read before the layout is computed: its
@@ -111578,7 +111596,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 #endif
 
     if (bc.cpool_count < 0 || bc.byte_code_len < 0 ||
-        js_function_layout((size_t)bc.cpool_count, (size_t)bc.local_count,
+        js_function_layout((size_t)bc.cpool_count, (size_t)local_count,
                            bc.closure_var_count, (size_t)bc.byte_code_len,
 #if QJS_REGVM
                            (size_t)(bc.regvm_compiled ? bc.regvm_len : 0),
@@ -111601,7 +111619,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 #endif
     bc.func_name = JS_ATOM_NULL;
     JS_REF_COUNT(b) = 1;
-    if (b->local_count != 0) {
+    if (js_vardef_count(b) != 0) {
         b->vardefs = (void *)((uint8_t*)b + layout.vardefs_offset);
     }
     if (b->closure_var_count != 0) {
@@ -111710,7 +111728,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
         return obj;
     }
 
-    if (JS_ReadFunctionBodyBounded(s, b, lazy_len, b->local_count,
+    if (JS_ReadFunctionBodyBounded(s, b, lazy_len, js_vardef_count(b),
                                    layout.byte_code_offset, has_debug_info))
         goto fail;
     b->realm = JS_DupContext(ctx);
@@ -112625,10 +112643,10 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
 #if QJS_REGVM
     if (!b->names_borrowed)
 #endif
-    for (i = 0; i < b->local_count && b->vardefs; i++)
+    for (i = 0; i < js_vardef_count(b) && b->vardefs; i++)
         JS_FreeAtomRT(rt, b->vardefs[i].var_name);
     if (b->vardefs)
-        memset(b->vardefs, 0, sizeof(b->vardefs[0]) * b->local_count);
+        memset(b->vardefs, 0, sizeof(b->vardefs[0]) * js_vardef_count(b));
     for (i = 0; i < b->cpool_count && b->cpool; i++) {
         JSValue val = b->cpool[i];
 
@@ -112644,9 +112662,13 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
     }
     b->line_num = head->line_num;
     b->col_num = head->col_num;
-    js_free_rt(rt, b->pc2line_buf);
-    b->pc2line_buf = NULL;
-    b->pc2line_len = head->pc2line_len;
+    js_free_rt(rt, js_lines(b));
+#if QJS_REGVM
+    b->pos_waits = false;
+#endif
+    b->lazy_off = head->lazy_off;
+    b->lazy_len = head->lazy_len;
+    b->lazy_atom = head->lazy_atom;
     if (b->source != head->source) {
         if (b->source_text) {
             b->source_text->used -= b->source_len;
@@ -112668,7 +112690,7 @@ static void js_unread_function_body(JSRuntime *rt, JSFunctionBytecode *b, const 
    the sizes. */
 static int js_alloc_body(JSContext *ctx, JSFunctionBytecode *b)
 {
-    size_t vardefs = b->cpool_count * sizeof(JSValue), code = vardefs + b->local_count * sizeof(JSVarDef);
+    size_t vardefs = b->cpool_count * sizeof(JSValue), code = vardefs + js_vardef_count(b) * sizeof(JSVarDef);
     uint8_t *p = js_malloc(ctx, code + b->regvm_len);
     int i;
 
@@ -112679,7 +112701,7 @@ static int js_alloc_body(JSContext *ctx, JSFunctionBytecode *b)
         b->cpool = (JSValue *)p;
     for (i = 0; i < b->cpool_count; i++)
         b->cpool[i] = JS_UNDEFINED;
-    if (b->local_count) {
+    if (js_vardef_count(b)) {
         b->vardefs = (JSVarDef *)(p + vardefs);
         memset(b->vardefs, 0, code - vardefs);
     }
@@ -112718,8 +112740,7 @@ static int js_materialize_function_body1(JSContext *ctx, JSFunctionBytecode *b)
        so promote first. */
     js_fnbc_gc_force_trace(ctx->rt, b);
 
-    if (b->local_count != b->arg_count + (uint32_t)b->var_count ||
-        js_function_layout((size_t)b->cpool_count, (size_t)b->local_count,
+    if (js_function_layout((size_t)b->cpool_count, (size_t)js_vardef_count(b),
                            b->closure_var_count, (size_t)b->byte_code_len,
 #if QJS_REGVM
                            (size_t)(b->regvm_compiled ? b->regvm_len : 0),
@@ -112761,16 +112782,18 @@ static int js_materialize_function_body1(JSContext *ctx, JSFunctionBytecode *b)
        and hence GC, and a half-filled function must not look lazy again. */
     before = *b;
     b->is_lazy = false;
+    b->pc2line_buf = NULL;
+    b->pc2line_len = 0;
 
 #if QJS_REGVM
     if (s->pack) {
         s->pack_positions = b->lazy_has_debug;
         ret = js_alloc_body(ctx, b);
         if (!ret)
-            ret = pk_read_body(s, b, b->lazy_len);
+            ret = pk_read_body(s, b, before.lazy_len, before.lazy_atom);
     } else
 #endif
-    ret = JS_ReadFunctionBodyBounded(s, b, b->lazy_len, b->local_count,
+    ret = JS_ReadFunctionBodyBounded(s, b, before.lazy_len, js_vardef_count(b),
                                      layout.byte_code_offset,
                                      b->lazy_has_debug);
 
@@ -112803,7 +112826,6 @@ static int js_materialize_function_body1(JSContext *ctx, JSFunctionBytecode *b)
         if (!b->pos_waits)
 #endif
         {
-            b->lazy_off = b->lazy_len = 0;
             js_lazy_source_read(ctx->rt, src);
             read = true;
         }
