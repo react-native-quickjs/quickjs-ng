@@ -3,6 +3,8 @@ import { assert } from "./assert.js";
 
 const log = [];
 const say = (x) => { log.push(x); };
+// a host brings its own
+const queueMicrotask = globalThis.queueMicrotask ?? ((f) => { Promise.resolve().then(f); });
 
 async function order() {
     // two chains and other jobs take turns
