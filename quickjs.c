@@ -2368,6 +2368,7 @@ struct JSStringRope {
     uint32_t len;
     uint8_t is_wide_char; /* 0 = 8 bits, 1 = 16 bits characters */
     uint8_t depth;        /* max depth of the rope tree; 0: it was made flat, and its characters are all on the left */
+    uint16_t reads;       /* of single characters since it was made, see js_rope_char */
     JSValue left;
     JSValue right;        /* might be the empty string */
 };
@@ -13312,6 +13313,7 @@ static JSValue js_new_string_rope(JSContext *ctx, JSValue op1, JSValue op2)
     r->len = len;
     r->is_wide_char = is_wide_char;
     r->depth = depth + 1;
+    r->reads = 0;
     r->left = op1;
     r->right = op2;
     res = JS_MKPTR(JS_TAG_STRING_ROPE, r);
@@ -13536,6 +13538,28 @@ static JSValue js_linearize_string_rope(JSContext *ctx, JSValueConst rope)
     return ret;
  fail:
     return JS_EXCEPTION;
+}
+
+/* The character `idx` of a rope. A loop that appends and looks at the end must not copy the text every time, and gets a new rope with each append.
+   One rope that is read again and again is made flat once the ways through its parts have cost more than that. */
+static int js_rope_char(JSContext *ctx, JSValueConst rope, uint32_t idx)
+{
+    JSStringRope *r = JS_VALUE_GET_STRING_ROPE(rope);
+
+    if (r->depth != 0) {
+        if (r->reads != UINT16_MAX)
+            r->reads++;
+        if (unlikely(r->reads == UINT16_MAX || (r->reads >= 8 && r->reads >= r->len >> 8))) {
+            JSValue s = js_linearize_string_rope(ctx, rope);
+
+            r->reads = 0;
+            if (JS_IsException(s))
+                JS_FreeValue(ctx, JS_GetException(ctx));        /* there is no memory for it: the parts answer as well */
+            else
+                JS_FreeValue(ctx, s);
+        }
+    }
+    return string_rope_get(rope, idx);
 }
 
 /* flat string concatenation - used by rope when concatenating short strings */
@@ -24006,7 +24030,7 @@ static JSValue JS_GetPropertyInternal(JSContext *ctx, JSValueConst obj,
                     uint32_t idx, ch;
                     idx = __JS_AtomToUInt32(prop);
                     if (idx < r->len) {
-                        ch = string_rope_get(obj, idx);
+                        ch = js_rope_char(ctx, obj, idx);
                         return js_new_string_char(ctx, ch);
                     }
                 } else if (prop == JS_ATOM_length) {
@@ -25187,6 +25211,13 @@ static JSValue JS_GetPropertyValueConst(JSContext *ctx, JSValueConst this_obj,
         }
         JS_FreeAtom(ctx, atom);
         return JS_EXCEPTION;
+    }
+    if (tag_is_string(tag) && JS_VALUE_GET_TAG(prop) == JS_TAG_INT) {
+        /* a character is an own property, which nothing can change */
+        uint32_t idx = JS_VALUE_GET_INT(prop);
+
+        if (tag == JS_TAG_STRING ? idx < JS_VALUE_GET_STRING(this_obj)->len : idx < JS_VALUE_GET_STRING_ROPE(this_obj)->len)
+            return js_new_string_char(ctx, tag == JS_TAG_STRING ? string_get(JS_VALUE_GET_STRING(this_obj), idx) : js_rope_char(ctx, this_obj, idx));
     }
     if (JS_VALUE_GET_TAG(prop) == JS_TAG_STRING &&
         JS_VALUE_GET_STRING(prop)->atom_type == JS_ATOM_TYPE_STRING) {
