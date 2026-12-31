@@ -2134,6 +2134,11 @@ static int jw_prepare(JSRuntime *rt, JWModule *m, int only_check)
     for (i = 0; i < n; i++)
         if (!jw_validate(c->comp, i, m->err, sizeof(m->err)))
             return 0;
+#if !JW_COMPILER
+    /* there is nothing to compile later, for which it would be kept */
+    jw_comp_free(c->comp);
+    c->comp = NULL;
+#endif
     return 1;
 oom:
     snprintf(m->err, sizeof(m->err), "out of memory");

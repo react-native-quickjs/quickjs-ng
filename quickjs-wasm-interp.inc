@@ -122,8 +122,11 @@ static void jw_ifn_free(JWIFn *f)
     jw_free(f);
 }
 
+/* The interpreter's stack is as large as the thread's, within these. A host that counts what it gives can set a lower most. */
 #define JW_FRAMES_MIN   ((size_t)1 << 20)
+#ifndef JW_FRAMES_MAX
 #define JW_FRAMES_MAX   ((size_t)16 << 20)
+#endif
 
 /* ---- arithmetic that C has no operator for ---- */
 
