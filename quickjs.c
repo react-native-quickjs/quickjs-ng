@@ -107167,6 +107167,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 #endif
     if (!late) /* else they are with the waiting function */
         free_objlit_sites(ctx, fd);
+    js_free(ctx, fd->label_slots);  /* those of a constructor whose text was only skimmed */
     js_free(ctx, fd->tdz_names);
     js_free(ctx, fd->block_funcs);
     js_free(ctx, fd->lift_calls);
