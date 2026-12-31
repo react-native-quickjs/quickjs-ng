@@ -73,7 +73,20 @@ install: $(QJS) $(QJSC)
 clean:
 	cmake --build $(BUILD_DIR) --target clean
 
-codegen: $(QJSC)
+# Bytecode is written by the qjsc of the VM that is to read it, so each of these has a build of its own.
+QJSC_STACK=$(BUILD_DIR)/stack/qjsc
+QJSC_REGVM=$(BUILD_DIR)/regvm/qjsc
+
+$(QJSC_STACK):
+	cmake -B $(BUILD_DIR)/stack -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DQJS_REGVM=OFF
+	cmake --build $(BUILD_DIR)/stack --target qjsc -j $(JOBS)
+
+$(QJSC_REGVM):
+	cmake -B $(BUILD_DIR)/regvm -DCMAKE_BUILD_TYPE=$(BUILD_TYPE) -DQJS_REGVM=ON
+	cmake --build $(BUILD_DIR)/regvm --target qjsc -j $(JOBS)
+
+codegen: QJSC=$(QJSC_STACK)
+codegen: $(QJSC_STACK)
 	$(QJSC) -ss -o gen/repl.c -m repl.js
 	$(QJSC) -ss -o gen/standalone.c -m standalone.js
 	$(QJSC) -e -o gen/function_source.c tests/function_source.js
@@ -84,10 +97,15 @@ codegen: $(QJSC)
 	$(QJSC) -C -ss -o builtin-iterator-zip.h builtin-iterator-zip.js
 	$(QJSC) -C -ss -o builtin-iterator-zip-keyed.h builtin-iterator-zip-keyed.js
 
-# the same for the register VM, with a qjsc that has it
-codegen-regvm: $(QJSC)
+# the same for the register VM
+codegen-regvm: QJSC=$(QJSC_REGVM)
+codegen-regvm: $(QJSC_REGVM)
 	$(QJSC) -ss -N qjsc_repl_regvm -o gen/repl.regvm.h -m repl.js
 	$(QJSC) -ss -N qjsc_standalone_regvm -o gen/standalone.regvm.h -m standalone.js
+	$(QJSC) -e -o gen/function_source.regvm.c tests/function_source.js
+	$(QJSC) -e -o gen/hello.regvm.c examples/hello.js
+	$(QJSC) -e -o gen/hello_module.regvm.c -m examples/hello_module.js
+	$(QJSC) -e -o gen/test_fib.regvm.c -m examples/test_fib.js
 	$(QJSC) -C -ss -o builtin-array-fromasync.regvm.h builtin-array-fromasync.js
 	$(QJSC) -C -ss -o builtin-iterator-zip.regvm.h builtin-iterator-zip.js
 	$(QJSC) -C -ss -o builtin-iterator-zip-keyed.regvm.h builtin-iterator-zip-keyed.js
@@ -155,4 +173,4 @@ unicode_gen: $(BUILD_DIR)
 libunicode-table.h: unicode_gen
 	$(BUILD_DIR)/unicode_gen unicode $@
 
-.PHONY: codegen-regvm all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check microbench unicode_gen $(QJS) $(QJSC)
+.PHONY: codegen-regvm all amalgam ctest cxxtest debug fuzz jscheck install clean codegen distclean stats test test262 test262-update test262-check microbench unicode_gen $(QJS) $(QJSC) $(QJSC_STACK) $(QJSC_REGVM)

@@ -33,7 +33,7 @@ endif()
 qjs_tool(native-call-bench bench/calls.c)
 qjs_tool(qjs-run tests/differential/qjs-run.c)
 target_link_libraries(qjs-run PRIVATE Threads::Threads)
-if("${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1")
+if(qjs_regvm)
     qjs_tool(regvm-test tools/regvm/regvm-test.c)
 endif()
 

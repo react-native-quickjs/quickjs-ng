@@ -1,5 +1,22 @@
 cmake_minimum_required(VERSION 3.10)
 
+# The register VM needs Clang 19 or later. Where nobody has named a compiler, such a Clang is taken before the system's `cc`, which may be another one.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE AND NOT CMAKE_C_COMPILER AND NOT DEFINED ENV{CC} AND
+   NOT CMAKE_TOOLCHAIN_FILE AND NOT DEFINED ENV{CMAKE_TOOLCHAIN_FILE} AND NOT CMAKE_SYSTEM_NAME AND NOT "${QJS_REGVM}" MATCHES "^(OFF|0|NO|FALSE)$")
+    foreach(name clang-19 clang clang-23 clang-22 clang-21 clang-20)
+        find_program(QJS_CLANG_${name} ${name})
+        mark_as_advanced(QJS_CLANG_${name})
+        if(QJS_CLANG_${name})
+            execute_process(COMMAND ${QJS_CLANG_${name}} --version OUTPUT_VARIABLE text ERROR_QUIET)
+            # not the one of an Android NDK, which has no headers for this system
+            if(text MATCHES "clang version ([0-9]+)" AND NOT CMAKE_MATCH_1 LESS 19 AND NOT text MATCHES "Android")
+                set(CMAKE_C_COMPILER "${QJS_CLANG_${name}}" CACHE FILEPATH "C compiler")
+                break()
+            endif()
+        endif()
+    endforeach()
+endif()
+
 project(quickjs LANGUAGES C)
 
 include(CheckCCompilerFlag)
@@ -328,9 +345,57 @@ if(QJS_EMBED)
     target_compile_definitions(qjs PUBLIC QJS_EMBED=1 QJS_REGVM=1 QJS_NAN_BOXING64=1)
 endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
+# The interpreter: the register VM with values of one word, which is the fastest, wherever the compiler and the processor can have it, and the stack VM
+# elsewhere. What CMAKE_C_FLAGS says of QJS_REGVM is kept as it is, and then nothing is chosen here.
+set(qjs_regvm OFF)
+if("${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1")
+    set(qjs_regvm ON)
+elseif(NOT "${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=0")
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_FLAGS "-Werror")
+    check_c_source_compiles("
+        #ifndef __clang__
+        #error
+        #endif
+        typedef char words_of_64_bits[sizeof(void *) == 8 ? 1 : -1];
+        __attribute__((preserve_none, noinline)) static int g(int a, int b) { return a + b; }
+        __attribute__((preserve_none, noinline)) static int f(int a, int b) { __attribute__((musttail)) return g(b, a); }
+        int main(int argc, char **argv) { (void)argv; return f(argc, 1); }" QJS_CAN_REGVM)
+    unset(CMAKE_REQUIRED_FLAGS)
+    set(default ${QJS_CAN_REGVM})
+    if(MSVC OR EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "WASI")
+        set(default OFF)
+    endif()
+    if(default)
+        set(default ON)
+    else()
+        set(default OFF)
+    endif()
+    option(QJS_REGVM "The register VM (Clang 19 or later, x86-64 and arm64); OFF: the stack VM" ${default})
+    if(DEFINED ENV{QJS_REGVM})
+        set(QJS_REGVM $ENV{QJS_REGVM})
+    endif()
+    if(QJS_REGVM AND NOT QJS_CAN_REGVM)
+        message(FATAL_ERROR "QJS_REGVM needs Clang 19 or later (preserve_none, musttail) and a 64-bit x86-64 or arm64")
+    endif()
+    if(QJS_REGVM)
+        set(qjs_regvm ON)
+        option(QJS_NAN_BOXING64 "A JavaScript value is one word of 64 bits (OFF: two)" ON)
+        target_compile_definitions(qjs PUBLIC QJS_REGVM=1)
+        if(QJS_NAN_BOXING64)
+            target_compile_definitions(qjs PUBLIC QJS_NAN_BOXING64=1)
+        endif()
+    elseif(NOT default AND NOT QJS_EMBED AND NOT QJS_JIT)
+        message(WARNING "This build has the stack VM, which is slower: the register VM needs Clang 19 or later and a 64-bit x86-64 or arm64 (for example -DCMAKE_C_COMPILER=clang-19). -DQJS_REGVM=OFF says that the stack VM is meant.")
+    endif()
+endif()
+if(QJS_EMBED OR QJS_JIT)
+    set(qjs_regvm ON)
+endif()
+message(STATUS "  Register VM: ${qjs_regvm}")
 # The stack interpreter jumps from each instruction straight to the next one. Clang 19, and what Apple made of it, let all instructions share one jump unless they
 # are told that so many copies are meant: that is about 5 % slower. Later versions know such a jump. The register VM has a function for each instruction.
-if(NOT QJS_EMBED AND NOT QJS_SMALL AND NOT "${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1" AND
+if(NOT qjs_regvm AND NOT QJS_SMALL AND
    (CMAKE_C_COMPILER_ID STREQUAL "AppleClang" OR (CMAKE_C_COMPILER_ID STREQUAL "Clang" AND CMAKE_C_COMPILER_VERSION MATCHES "^19[.]")))
     check_c_compiler_flag("-mllvm -tail-dup-pred-size=5000" QJS_HAVE_TAIL_DUP_SIZE)
     if(QJS_HAVE_TAIL_DUP_SIZE)
@@ -616,16 +681,19 @@ add_executable(unicode_gen EXCLUDE_FROM_ALL
 )
 target_compile_definitions(unicode_gen PRIVATE ${qjs_defines})
 
-# its bytecode, like that of the examples, is the stack VM's
-if(NOT QJS_EMBED AND NOT "${CMAKE_C_FLAGS}" MATCHES "QJS_REGVM=1")
-    add_executable(function_source
-        gen/function_source.c
-    )
-    add_qjs_libc_if_needed(function_source)
-    target_include_directories(function_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_compile_definitions(function_source PRIVATE ${qjs_defines})
-    target_link_libraries(function_source PRIVATE qjs)
+# These programs contain bytecode, and each VM has its own.
+if(qjs_regvm)
+    set(qjs_gen .regvm.c)
+else()
+    set(qjs_gen .c)
 endif()
+add_executable(function_source
+    gen/function_source${qjs_gen}
+)
+add_qjs_libc_if_needed(function_source)
+target_include_directories(function_source PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(function_source PRIVATE ${qjs_defines})
+target_link_libraries(function_source PRIVATE qjs)
 
 # Examples
 #
@@ -641,7 +709,7 @@ if(QJS_BUILD_EXAMPLES)
     endif()
 
     add_executable(hello
-        gen/hello.c
+        gen/hello${qjs_gen}
     )
     add_qjs_libc_if_needed(hello)
     target_include_directories(hello PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -649,7 +717,7 @@ if(QJS_BUILD_EXAMPLES)
     target_link_libraries(hello PRIVATE qjs)
 
     add_executable(hello_module
-        gen/hello_module.c
+        gen/hello_module${qjs_gen}
     )
     add_qjs_libc_if_needed(hello_module)
     target_include_directories(hello_module PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -675,7 +743,7 @@ if(QJS_BUILD_EXAMPLES)
     endif()
 
     add_executable(test_fib
-        gen/test_fib.c
+        gen/test_fib${qjs_gen}
     )
     add_qjs_libc_if_needed(test_fib)
     target_include_directories(test_fib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -700,7 +768,19 @@ if (QJS_ENABLE_INSTALL)
         VERSION ${QJS_VERSION_MAJOR}.${QJS_VERSION_MINOR}.${QJS_VERSION_PATCH}
         SOVERSION ${QJS_VERSION_MAJOR}
     )
-    install(FILES quickjs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    # a program that includes the installed header has values of the size that the library was built with
+    get_target_property(defines qjs INTERFACE_COMPILE_DEFINITIONS)
+    if("${defines} ${CMAKE_C_FLAGS}" MATCHES "QJS_NAN_BOXING64=1")
+        file(READ quickjs.h quickjs_h)
+        string(REPLACE "#define QJS_NAN_BOXING64 0" "#define QJS_NAN_BOXING64 1" installed_h "${quickjs_h}")
+        if(installed_h STREQUAL quickjs_h)
+            message(FATAL_ERROR "quickjs.h has no default for QJS_NAN_BOXING64")
+        endif()
+        file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/installed/quickjs.h" "${installed_h}")
+        install(FILES "${CMAKE_CURRENT_BINARY_DIR}/installed/quickjs.h" DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    else()
+        install(FILES quickjs.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    endif()
     if(QJS_EMBED)
         install(FILES quickjs-embed.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     endif()

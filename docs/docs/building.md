@@ -10,6 +10,24 @@ QuickJS uses [CMake] as its main build system, with an additional helper [Makefi
 Windows users will need to run the CMake commands manually.
 :::
 
+### The interpreter
+
+A build without options has the register VM, with JavaScript values of one 64-bit word: the fastest interpreter of the engine. The JIT, code compiled ahead of
+time and WebAssembly are off until they are asked for (`-DQJS_JIT=ON`, `-DQJS_WASM=ON`).
+
+The register VM needs Clang 19 or later and a 64-bit x86-64 or arm64 processor. On Linux, CMake takes such a Clang where it finds one and no compiler was
+named. With another compiler or processor the build has the stack VM, and says so.
+
+| Option | Default | |
+| --- | --- | --- |
+| `QJS_REGVM` | `ON` where it can be | `OFF`: the stack VM. |
+| `QJS_NAN_BOXING64` | `ON` with the register VM | `OFF`: a value takes two words. |
+
+Each VM has its own bytecode: a file written by the `qjsc` of one is not read by the other. Meson builds have the stack VM.
+
+A program that uses the library has to be compiled with values of the same size. The installed `quickjs.h` and the CMake target `qjs` see to that; who
+includes `quickjs.h` from the source tree by other means defines `QJS_NAN_BOXING64=1`.
+
 ### The JIT and WebAssembly on Windows
 
 `-DQJS_JIT=ON` and `-DQJS_WASM=ON` work on x86-64 Windows with Clang 19 or later and its own command line (`-DCMAKE_C_COMPILER=clang`), for the

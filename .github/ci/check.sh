@@ -37,17 +37,18 @@ build() { # CONFIGURATION
     local flags="$regvm" target= asan="-DQJS_ENV_VARS=ON -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_ENABLE_UBSAN=ON"
     local extras="-DQJS_INTL=system -DQJS_BUILD_TEXT_ENCODING=ON -DQJS_BUILD_CDP=ON -DQJS_BUILD_NAPI=ON -DQJS_BUILD_TOOLS=ON -DQJS_BUILD_MODULE_TESTS=ON"
     case $1 in
-        stack) flags=; set --;;
+        stack) flags=; set -- -DQJS_REGVM=OFF;;
         # values of one word, no debugger, no inline caches, the library with the standard modules in it
-        stack-options) flags="-DQJS_NAN_BOXING64=1 -DJS_ENABLE_DEBUGGER=0 -DJS_ENABLE_IC=0"; set -- -DQJS_BUILD_LIBC=ON;;
+        stack-options) flags="-DQJS_NAN_BOXING64=1 -DJS_ENABLE_DEBUGGER=0 -DJS_ENABLE_IC=0"; set -- -DQJS_REGVM=OFF -DQJS_BUILD_LIBC=ON;;
         # with sanitizers most of the time goes into compiling, so these are optimized less
-        stack-asan) flags="-O1 -g1"; set -- $asan;;
-        register) set --;;
+        stack-asan) flags="-O1 -g1"; set -- -DQJS_REGVM=OFF $asan;;
+        # what a build has when nothing is said: the register VM, values of one word, no compilers
+        register) flags=; set --;;
         register-asan) flags="$regvm -O1 -g1"; set -- $asan;;
         # the compilers and their code over checked memory; the locals are left out, clang cannot do that for the threaded interpreter
         jit-asan) flags="$regvm -O1 -g1 -Xclang -mllvm -Xclang -asan-stack=0"; set -- -DCMAKE_C_FLAGS_RELEASE= -DQJS_ENABLE_ASAN=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # values of two words, with the debugger
-        register-plain) flags=-DQJS_REGVM=1; set --;;
+        register-plain) flags=; set -- -DQJS_REGVM=ON -DQJS_NAN_BOXING64=OFF;;
         # the compilers as a program ships them; the variables of the environment are for the tests
         jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON -DQJS_ENV_VARS=ON;;
         # assertions, the verifier, forced exits and all of WebAssembly
@@ -69,7 +70,7 @@ build() { # CONFIGURATION
         android-32) target=qjs; flags=; set -- "-DCMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24;;
         # Intl, the text encodings, the debugger and its protocol, Node-API, the programs of bench/ and tools/, and their tests
         modules) flags=; set -- $extras -DQJS_JIT=ON -DQJS_ENV_VARS=ON;;
-        modules-asan) flags="-O1 -g1"; set -- $extras $asan;;
+        modules-asan) flags="-O1 -g1"; set -- $extras -DQJS_REGVM=OFF $asan;;
         # with all languages in the program: ICU's source comes from QJS_INTL_ICU_DIR (modules/intl/icu/get-icu.sh)
         intl-compressed) flags=; set -- $extras -DQJS_INTL=compressed "-DQJS_INTL_ICU_DIR=$QJS_INTL_ICU_DIR";;
         # is only compiled: the Kotlin half and the app are not here
