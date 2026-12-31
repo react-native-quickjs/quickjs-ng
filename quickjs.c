@@ -99541,17 +99541,17 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
         uint8_t *lexical = lower_mallocz(ctx, (size_t)(fd->var_count + 1));
         int lb;
 
-        if (lexical) {
-            /* Every lexical binding is entered through
-               OP_set_loc_uninitialized, so one scan of that opcode names the
-               slots whose binding can change under a cached value (nested let
-               scopes share frame slots). */
-            for (lb = 0; lb + 1 < bc_len; lb += short_opcode_info(bc[lb]).size) {
-                if (bc[lb] == OP_set_loc_uninitialized) {
-                    int sl = get_u16(bc + lb + 1);
-                    if (sl >= 0 && sl <= fd->var_count)
-                        lexical[sl] = 1;
-                }
+        if (!lexical)
+            goto done;
+        /* Every lexical binding is entered through
+           OP_set_loc_uninitialized, so one scan of that opcode names the
+           slots whose binding can change under a cached value (nested let
+           scopes share frame slots). */
+        for (lb = 0; lb + 1 < bc_len; lb += short_opcode_info(bc[lb]).size) {
+            if (bc[lb] == OP_set_loc_uninitialized) {
+                int sl = get_u16(bc + lb + 1);
+                if (sl >= 0 && sl <= fd->var_count)
+                    lexical[sl] = 1;
             }
         }
         /*
@@ -99585,6 +99585,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
             lower_free(ctx, stk);
             lower_free(ctx, sval);
             lower_free(ctx, fwd_used);
+            lower_free(ctx, lexical);
             goto done;
         }
         for (b = 0; b < n_blocks; b++) {
@@ -99699,7 +99700,7 @@ static __exception int js_regvm_build_cfg(JSContext *ctx, JSFunctionDef *fd,
                  */
                 if (fwd_ok && !is_put && !is_kill && !is_uninit && slot >= 0 &&
                     slot < fd->var_count && ns == 1 && sval[slot] >= 0 &&
-                    !fwd_used[slot] && !(lexical && lexical[slot]) &&
+                    !fwd_used[slot] && !lexical[slot] &&
                     !fd->vars[slot].is_captured && !has_debug_trap &&
                     !fd->regvm_conservative &&
                     depth + ns <= bc_len + bias + 8) {
