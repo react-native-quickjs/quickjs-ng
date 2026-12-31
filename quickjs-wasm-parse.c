@@ -1325,7 +1325,7 @@ JWModule *jw_parse(uint8_t *bytes, uint32_t len)
     r.end = bytes + len;
     m->tables = calloc(JW_MAX_TABLES + 1, sizeof(JWTableT));
     m->mems = calloc(JW_MAX_MEMS + 1, sizeof(JWLimits));
-    if (m->tables == NULL)
+    if (m->tables == NULL || m->mems == NULL)
         jw_fail(&r, "out of memory");
     else if (len > JW_MAX_MODULE)
         jw_fail(&r, "module is too large");

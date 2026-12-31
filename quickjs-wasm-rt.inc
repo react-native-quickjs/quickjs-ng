@@ -663,6 +663,11 @@ static uint32_t jw_nasked;
 #endif
 static int jw_guarded;
 
+/* Code that cannot trap must not run. So that a lack of memory does not end the process at once, there is room for some more here. */
+#define JW_SPANS_SPARE 64
+static JWSpan jw_spans_spare[JW_SPANS_SPARE];
+static uint32_t jw_spans_spared;
+
 static void jw_span_add(uintptr_t lo, uintptr_t hi)
 {
     JWSpan *s;
@@ -680,8 +685,13 @@ static void jw_span_add(uintptr_t lo, uintptr_t hi)
         }
     }
     s = malloc(sizeof(*s));
-    if (s == NULL)
-        abort();                    /* code that cannot trap must not run */
+    if (s == NULL) {
+        uint32_t k = __atomic_fetch_add(&jw_spans_spared, 1, __ATOMIC_RELAXED);
+
+        if (k >= JW_SPANS_SPARE)
+            abort();
+        s = &jw_spans_spare[k];
+    }
     s->lo = lo;
     s->hi = hi;
     s->next = __atomic_load_n(&jw_spans, __ATOMIC_ACQUIRE);
@@ -842,6 +852,21 @@ static void jw_fault(int sig, siginfo_t *si, void *context)
     __atomic_store_n(&jw_asked[at].context, NULL, __ATOMIC_RELEASE);
 }
 
+/* An entry for such a list, which is never freed; as with jw_span_add there are some for when memory is out. The caller has the lock of jw_guard. */
+static JWOld *jw_old_new(void)
+{
+    static JWOld spare[8];
+    static uint32_t spared;
+    JWOld *o = malloc(sizeof(*o));
+
+    if (o == NULL) {
+        if (spared == countof(spare))
+            abort();
+        o = &spare[spared++];
+    }
+    return o;
+}
+
 /* The list with `now` in front. Without a handler nobody is asked any more. */
 static JWOld *jw_with(JWOld *list, const struct sigaction *now)
 {
@@ -851,13 +876,11 @@ static JWOld *jw_with(JWOld *list, const struct sigaction *now)
         return NULL;
     if (list != NULL && list->a.sa_flags == now->sa_flags && list->a.sa_sigaction == now->sa_sigaction && memcmp(&list->a.sa_mask, &now->sa_mask, sizeof(now->sa_mask)) == 0)
         return list;
-    if ((r = malloc(sizeof(*r))) == NULL)
-        abort();                    /* code that cannot trap must not run */
+    r = jw_old_new();
     r->a = *now;
     for (o = list, end = &r->next; o != NULL; o = o->next)
         if (o->a.sa_sigaction != now->sa_sigaction) {
-            if ((*end = malloc(sizeof(*o))) == NULL)
-                abort();
+            *end = jw_old_new();
             (*end)->a = o->a;
             end = &(*end)->next;
         }
@@ -2241,6 +2264,9 @@ static void js_wasm_list_older(JSContext *ctx, JSDebugScriptFunc *cb, void *opaq
 }
 #endif
 
+/* What is wrong with the module is that there was no memory to look at it: it may be a good one. */
+static int jw_no_memory(const JWModule *m) { return strstr(m->err, "out of memory") != NULL; }
+
 /* The bytes become the module's. NULL with an exception, or a module that can run. `what` names the function of the interface for the message. */
 static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, const char *what)
 {
@@ -2251,7 +2277,10 @@ static JWModule *jw_module_new(JSContext *ctx, uint8_t *bytes, uint32_t len, con
         return NULL;
     }
     if (!jw_prepare(ctx->rt, m, 0)) {
-        jw_throw(ctx, JO_COMPILE_ERROR, "%s: %s", what, m->err);
+        if (jw_no_memory(m))
+            JS_ThrowOutOfMemory(ctx);
+        else
+            jw_throw(ctx, JO_COMPILE_ERROR, "%s: %s", what, m->err);
         jw_module_put(ctx->rt, m);
         return NULL;
     }
@@ -2656,7 +2685,7 @@ static int jw_table_pairs(JSContext *ctx, JWTable *t, uint32_t nfuncs)
 
     if (n == 0 || n > JW_MAX_PAIRS)
         return 1;
-    v = js_realloc_rt(ctx->rt, t->v, jw_off_pairs(n) + n * sizeof(JWPair));
+    v = js_realloc(ctx, t->v, jw_off_pairs(n) + n * sizeof(JWPair));
     if (v == NULL)
         return 0;
     t->v = v;
@@ -2749,7 +2778,10 @@ static JWTable *jw_table_new(JSContext *ctx, JWVal type, uint32_t min, uint32_t 
     init_list_head(&t->users);
     if (jw_table_grow(ctx->rt, t, min, fill) < 0) {
         jw_table_put(ctx->rt, t);
-        JS_ThrowRangeError(ctx, "WebAssembly.Table(): could not allocate table");
+        if (min < JS_LARGE_REQUEST / sizeof(*t->v))
+            JS_ThrowOutOfMemory(ctx);
+        else
+            JS_ThrowRangeError(ctx, "WebAssembly.Table(): could not allocate table");
         return NULL;
     }
     return t;
@@ -5214,8 +5246,10 @@ static JSValue js_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc,
     if (m == NULL)
         return JS_ThrowOutOfMemory(ctx);
     ok = jw_prepare(ctx->rt, m, 1);
+    if (!ok && jw_no_memory(m))
+        ok = -1;
     jw_module_put(ctx->rt, m);
-    return js_bool(ok);
+    return ok < 0 ? JS_ThrowOutOfMemory(ctx) : js_bool(ok);
 }
 
 enum { JWJ_COMPILE, JWJ_INSTANTIATE, JWJ_STREAMING = 2 /* with one of these */ };
