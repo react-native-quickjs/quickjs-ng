@@ -105214,6 +105214,8 @@ static __exception int js_save_skimmed_function(JSContext *ctx, JSFunctionDef *f
     memcpy(l->data, fd->skim, sizeof(JSSkimPos));
     js_free(ctx, fd->skim);
     fd->skim = NULL;
+    js_free(ctx, fd->label_slots); /* a constructor has labels before its body */
+    fd->label_slots = NULL;
     b->is_lazy = 1;
     b->is_late = 1;
     b->late_names = 1;
