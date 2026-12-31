@@ -8619,6 +8619,14 @@ void JS_DropPendingJobs(JSRuntime *rt)
     js_free_job_list(rt, e);
 }
 
+/* The tool that looks for lost memory does not look into memory from mmap, where the nursery is: it is told of the chunks that a runtime leaves. */
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__has_feature) && defined(__has_include)
+#if __has_feature(address_sanitizer) && __has_include(<sanitizer/lsan_interface.h>)
+#include <sanitizer/lsan_interface.h>
+#define JS_LEFT_REGION(p, n) __lsan_register_root_region(p, n)
+#endif
+#endif
+
 void JS_LeaveRuntime(JSRuntime *rt)
 {
     JSRuntimeFinalizerState *fs;
@@ -8638,6 +8646,21 @@ void JS_LeaveRuntime(JSRuntime *rt)
         rt->finalizers = fs->next;
         fs->finalizer(rt, fs->arg);
     }
+#ifdef JS_LEFT_REGION
+    /* what the objects in the nursery's chunks hold, also in those with old ones, stays reachable through them */
+    if (rt->nursery != NULL) {
+        uint32_t i;
+
+        y_region_enter();
+        for (i = 0; i < y_region_next; i++) {
+            YChunk *c = (YChunk *)(Y_BASE + (uint64_t)i * y_chunk_sz);
+
+            if (c->nur == rt->nursery)
+                JS_LEFT_REGION(c, y_chunk_sz);
+        }
+        y_region_leave();
+    }
+#endif
 }
 
 void JS_FreeRuntime(JSRuntime *rt)
