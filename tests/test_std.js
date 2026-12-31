@@ -90,6 +90,33 @@ function test_getline()
     f.close();
 }
 
+function test_write_file()
+{
+    var fname = "tmp_write_file.txt";
+    var bytes = new Uint8Array([97, 98, 99, 100, 101, 102, 103, 104]);
+
+    // nothing to write is no error
+    for (const empty of ["", undefined, new ArrayBuffer(0), new Uint8Array(0), new Uint8Array(bytes.buffer, 4, 0)]) {
+        std.writeFile(fname, "before");
+        assert(std.writeFile(fname, empty), undefined);
+        assert(std.loadFile(fname), "");
+    }
+
+    // of a view, only what it shows
+    std.writeFile(fname, new Uint8Array(bytes.buffer, 4, 2));
+    assert(std.loadFile(fname), "ef");
+    std.writeFile(fname, new Uint16Array(bytes.buffer, 2, 2));
+    assert(std.loadFile(fname), "cdef");
+    std.writeFile(fname, new DataView(bytes.buffer, 1, 3));
+    assert(std.loadFile(fname), "bcd");
+    std.writeFile(fname, bytes.subarray(6));
+    assert(std.loadFile(fname), "gh");
+    std.writeFile(fname, bytes.buffer);
+    assert(std.loadFile(fname), "abcdefgh");
+
+    os.remove(fname);
+}
+
 function test_popen()
 {
     var str, f, fname = "tmp_file.txt";
@@ -362,6 +389,7 @@ test_printf();
 test_file1();
 test_file2();
 test_getline();
+test_write_file();
 test_popen();
 test_os();
 test_poll_handler_order();

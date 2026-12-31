@@ -582,13 +582,27 @@ static JSValue js_std_loadFile(JSContext *ctx, JSValueConst this_val,
     return ret;
 }
 
+/* The number in a property of an object that shows a part of a buffer; `*pval` stays as it is when there is no such property. */
+static int js_std_view_prop(JSContext *ctx, JSValueConst view, const char *name, int64_t *pval)
+{
+    JSValue val = JS_GetPropertyStr(ctx, view, name);
+    int ret;
+
+    if (JS_IsException(val))
+        return -1;
+    ret = JS_IsUndefined(val) ? 0 : JS_ToInt64(ctx, pval, val);
+    JS_FreeValue(ctx, val);
+    return ret;
+}
+
 static JSValue js_std_writeFile(JSContext *ctx, JSValueConst this_val,
                                 int argc, JSValueConst *argv)
 {
     const char *filename;
     const char *mode;
     const void *buf;
-    size_t len, n;
+    size_t len, size, n;
+    int64_t start, count;
     JSValueConst data;
     JSValue val, ret, unref;
     bool release;
@@ -596,6 +610,8 @@ static JSValue js_std_writeFile(JSContext *ctx, JSValueConst this_val,
 
     ret = JS_EXCEPTION;
     len = 0;
+    start = 0;
+    count = -1;
     buf = "";
     mode = "w";
     data = argv[1];
@@ -609,13 +625,31 @@ static JSValue js_std_writeFile(JSContext *ctx, JSValueConst this_val,
         if (JS_IsException(val))
             goto exception;
         if (JS_IsArrayBuffer(val)) {
-            data = unref = val;
+            unref = val;
+            if (js_std_view_prop(ctx, data, "byteOffset", &start) || js_std_view_prop(ctx, data, "byteLength", &count))
+                goto exception;
+            data = unref;
         } else {
             JS_FreeValue(ctx, val);
         }
     }
     if (JS_IsArrayBuffer(data)) {
-        buf = JS_GetArrayBuffer(ctx, &len, data);
+        buf = JS_GetArrayBuffer(ctx, &size, data);
+        if (!buf) {
+            /* an empty buffer has no bytes, and that is no error */
+            if (JS_HasException(ctx))
+                goto exception;
+            buf = "";
+            size = 0;
+        }
+        if (count < 0)
+            count = size;
+        if (start < 0 || (uint64_t)start > size || (uint64_t)count > size - start) {
+            JS_ThrowRangeError(ctx, "invalid byteOffset or byteLength");
+            goto exception;
+        }
+        buf = (const char *)buf + start;
+        len = count;
         mode = "wb";
     } else if (!JS_IsUndefined(data)) {
         buf = JS_ToCStringLen(ctx, &len, data);
@@ -628,9 +662,9 @@ static JSValue js_std_writeFile(JSContext *ctx, JSValueConst this_val,
         JS_ThrowPlainError(ctx, "error opening %s for writing", filename);
         goto exception;
     }
-    n = fwrite(buf, len, 1, fp);
+    n = fwrite(buf, 1, len, fp);
     fclose(fp);
-    if (n != 1) {
+    if (n != len) {
         JS_ThrowPlainError(ctx, "error writing to %s", filename);
         goto exception;
     }
