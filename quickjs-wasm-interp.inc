@@ -578,7 +578,10 @@ static __attribute__((noinline)) void jw_other(JWInstance *in, JWSlot *fp, const
     case JWOT_ATOMIC: a[0].u = jwh_ATOMIC(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
     case JWOT_WAIT: a[0].u = jwh_WAIT(in, i, (uint64_t)a[0].w + j, a[1].u, a[2].u); break;
     case JWOT_GLOBSET: jwh_GLOBAL_SET(in, i, a[0].u); break;
-    default: a[0].u = jwh_MEM_GROW(in, a[0].w, i); break;
+    default:
+        in->own->ctx->rt->wasm->ftop = fp + jw_ifn_at(in, pc)->frame;   /* a collection looks at the operands */
+        a[0].u = (uint32_t)jw_memory_grow_or_collect(in->own->ctx, in->own->memu[i].m, a[0].w);
+        break;
     }
 }
 

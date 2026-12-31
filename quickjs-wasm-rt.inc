@@ -2737,6 +2737,18 @@ static int64_t jw_memory_grow(JSContext *ctx, JWMemory *m, uint32_t pages)
     return old;
 }
 
+/* The same where garbage can be collected: when the host refuses, that makes room. */
+static int64_t jw_memory_grow_or_collect(JSContext *ctx, JWMemory *m, uint32_t pages)
+{
+    const uint32_t most = m->has_max && m->max < JW_MAX_PAGES ? m->max : JW_MAX_PAGES;
+    int64_t old = jw_memory_grow(ctx, m, pages);
+
+    if (old >= 0 || !m->host || m->sh != NULL || pages > most - (uint32_t)(m->size / JW_PAGE) || (size_t)pages * JW_PAGE > m->reserved - m->size)
+        return old;
+    JS_RunGC(ctx->rt);
+    return jw_memory_grow(ctx, m, pages);
+}
+
 /* ---- tables ---- */
 
 static void jw_table_put(JSRuntime *rt, JWTable *t)
@@ -4957,7 +4969,7 @@ static JSValue js_wasm_memory_grow(JSContext *ctx, JSValueConst this_val, int ar
         return jw_not_a(ctx, "Memory");
     if (jw_to_u32(ctx, argv[0], "WebAssembly.Memory.grow(): Argument 0", m->wide, &n))
         return JS_EXCEPTION;
-    r = jw_memory_grow(ctx, m, n);
+    r = jw_memory_grow_or_collect(ctx, m, n);
     if (r < 0)
         return JS_ThrowRangeError(ctx, "WebAssembly.Memory.grow(): Maximum memory size exceeded");
     return jw_size(ctx, m->wide, (uint32_t)r);

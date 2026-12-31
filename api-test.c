@@ -4946,6 +4946,12 @@ static void wasm_memory_of_the_host(void)
         /* garbage makes room */
         "i.m = null; for (let k = 0; k < 40; k++) { const m = new WebAssembly.Memory({ initial: 0, maximum: 4 }); m.self = m; if (m.grow(0) !== 0) throw 5; }"
         "let none = false; try { new WebAssembly.Memory({ initial: 4 }) } catch (e) { none = e instanceof RangeError } if (!none) throw 6;";
+    /* also for one that grows, by JavaScript or by its module */
+    static const char grows[] =
+        "for (let k = 0; k < 40; k++) { const m = new WebAssembly.Memory({ initial: 0, maximum: 4 }); m.self = m; if (m.grow(2) !== 0) throw 7; }"
+        /* (memory 0 4) (func (export "g") (result i32) i32.const 2 memory.grow) */
+        "{ const grows = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0, 1,5,1,96,0,1,127, 3,2,1,0, 5,4,1,1,0,4, 7,5,1,1,103,0,0, 10,8,1,6,0,65,2,64,0,11]));"
+        " for (let k = 0; k < 40; k++) { const g = new WebAssembly.Instance(grows).exports.g; g.self = g; if (g() !== 0) throw 8; } }";
     static const JSMallocFunctions mf = { wasm_host_calloc, wasm_host_malloc, wasm_host_free, wasm_host_realloc, NULL };
     WasmHost h = { .most = 3 * 65536 };
     const JSWasmMemoryFunctions from = { &h, wasm_host_reserve, wasm_host_grow, wasm_host_release };
@@ -4963,6 +4969,10 @@ static void wasm_memory_of_the_host(void)
         assert(!JS_IsException(v));
         JS_FreeValue(ctx, v);
         assert(h.refused == 2 && h.held == 3 * 65536);
+        h.most = 9 * 65536;
+        v = JS_Eval(ctx, grows, strlen(grows), "<input>", JS_EVAL_TYPE_GLOBAL);
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
     }
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
