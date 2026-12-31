@@ -704,7 +704,7 @@ typedef struct JSArenaState {
     /* Empty arenas kept rather than returned to the system allocator, each on
        its class's free_arena_list; see js_arena_free. */
     uint32_t n_empty;
-#if JS_ARENA_REGIONS
+    /* JS_ARENA_REGIONS. They are there without it, too: the templates of the JIT are compiled without the sanitizers, and read the same runtime. */
     struct list_head region_list; /* regions with room for an arena */
     uint32_t n_plain;             /* arenas from the backing allocator */
     struct list_head big_list;    /* JSBigRegion.link: the regions of large blocks */
@@ -713,7 +713,6 @@ typedef struct JSArenaState {
     uint64_t big_map[2];          /* the classes with a free block */
     struct JSBigFree *big_free[128];
     bool regions_on;
-#endif
     /* A LIFO cache of blocks freed by the flat plain-object release, per size class, in front of the arenas: a push or a pop is a
        few instructions where the arena's own free and pop update its bookkeeping (first free block, used count, the free arena list).
        A cached block stays "used" in its arena (its block index in the header is kept) and is already out of the malloc accounting;
