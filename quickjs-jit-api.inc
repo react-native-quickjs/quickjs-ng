@@ -357,13 +357,12 @@ static void js_jit_none(JSRuntime *rt)
 }
 
 /* The runtime is about to be freed: nothing is compiled from now on, and nothing is kept for it. */
-static void js_jit_stop(JSRuntime *rt)
+/* Nothing is compiled from now on, and the threads that compile are gone. */
+static void js_jit_stop_threads(JSRuntime *rt)
 {
     JSJit *J = rt->jit;
     int i;
 
-    if (J == NULL)
-        return;
     J->mode = JS_JIT_OFF;
     for (i = 0; i < JIT_JOBS; i++)
         jit_cancel(&J->jobs[i].in);
@@ -381,6 +380,16 @@ static void js_jit_stop(JSRuntime *rt)
         im_build_file(rt);
         J->mode = JS_JIT_OFF;
     }
+}
+
+static void js_jit_stop(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+    int i;
+
+    if (J == NULL)
+        return;
+    js_jit_stop_threads(rt);
     js_cells_end(rt);
     for (i = 0; i < JIT_FORIN_SPARES; i++) {
         JS_FreeValueRT(rt, J->forin_spare[i]);

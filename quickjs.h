@@ -854,6 +854,11 @@ JS_EXTERN int JS_GetCompileMode(JSRuntime *rt);
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
+/* In place of JS_FreeRuntime when the process ends right after it: the system takes the memory back at once, freeing it object by object takes longer the
+   more there is. The engine's threads are gone when it returns, no other thread wakes the runtime any more, and what JS_AddRuntimeFinalizer has been
+   given was called. The finalizers of objects and of buffers are not called: a host that needs them uses JS_FreeRuntime. Neither the contexts nor
+   any value have to be freed before, and nothing may be used after it, `rt` included. */
+JS_EXTERN void JS_LeaveRuntime(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,

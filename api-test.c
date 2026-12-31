@@ -4234,6 +4234,43 @@ static void collection_bound(void)
 }
 
 /* A collection that falls due while the program runs waits until the embedder calls for it, or until the memory in use reaches the ceiling. */
+static JSRuntime *left_runtimes[3];
+
+static void count_left(JSRuntime *rt, void *arg)
+{
+    int *n = arg;
+
+    *n = *n * 10 + (*n == 0 ? 1 : 2);
+}
+
+/* A runtime of a process that ends: with compiled code and functions that wait for it, values that nobody freed, jobs and waits that are open. */
+static void leave_runtime(void)
+{
+    static const char code[] =
+        "function f(n) { let s = 0, o = { a: 1 }; for (let i = 0; i < n; i++) { o = { a: o.a + i % 3, o: null }; s += o.a; } return s; }\n"
+        "globalThis.keep = []; for (let i = 0; i < 20000; i++) { const x = { i }; x.x = x; keep.push(x); }\n"
+        "Promise.resolve(1).then(() => f(10));\n"
+        "if (typeof SharedArrayBuffer === 'function' && Atomics.waitAsync) {\n"
+        "    try { Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(8)), 0, 0, 100000); } catch { } }\n"
+        "f(200000)";
+    int k;
+
+    for (k = 0; k < (int)countof(left_runtimes); k++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        int n = 0;
+        JSValue v;
+
+        assert(JS_AddRuntimeFinalizer(rt, count_left, &n) == 0);
+        assert(JS_AddRuntimeFinalizer(rt, count_left, &n) == 0);
+        v = JS_Eval(ctx, code, strlen(code), "<input>", JS_EVAL_TYPE_GLOBAL);
+        assert(!JS_IsException(v));
+        left_runtimes[k] = rt;          /* a tool that looks for lost memory finds it here */
+        JS_LeaveRuntime(rt);
+        assert(n == 12);
+    }
+}
+
 static void deferred_collection(void)
 {
     JSContext *ctx = new_list_program();
@@ -4941,5 +4978,6 @@ int main(void)
     array_iterator_two_contexts();
     collection_bound();
     deferred_collection();
+    leave_runtime();
     return 0;
 }

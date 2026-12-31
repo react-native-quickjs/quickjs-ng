@@ -1699,6 +1699,7 @@ static void js_jit_global_changed(JSRuntime *rt, JSObject *p, JSAtom atom);
 static void js_jit_const_lost(JSRuntime *rt, JSAtom atom);
 static void js_jit_credit(JSContext *ctx, struct JSFunctionBytecode *b);
 static void js_jit_stop(JSRuntime *rt);
+static void js_jit_stop_threads(JSRuntime *rt);
 static void js_jit_free(JSRuntime *rt);
 struct JSJitCo;
 static void js_jit_co_free(JSRuntime *rt, struct JSJitCo *r);
@@ -8615,6 +8616,27 @@ void JS_DropPendingJobs(JSRuntime *rt)
     rt->job_head = rt->job_tail = 0;
     rt->job_lost = false;
     js_free_job_list(rt, e);
+}
+
+void JS_LeaveRuntime(JSRuntime *rt)
+{
+    JSRuntimeFinalizerState *fs;
+
+#if JS_ENABLE_DEBUGGER
+    js_prof_free(rt);
+#endif
+#if QJS_JIT
+    if (rt->jit != NULL)
+        js_jit_stop_threads(rt);
+#endif
+#if QJS_FNSAMPLE && !defined(_WIN32)
+    fn_sample_stop(rt);
+#endif
+    js_drop_async_waits(rt);
+    while ((fs = rt->finalizers) != NULL) {
+        rt->finalizers = fs->next;
+        fs->finalizer(rt, fs->arg);
+    }
 }
 
 void JS_FreeRuntime(JSRuntime *rt)

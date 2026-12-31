@@ -878,6 +878,12 @@ start:
         JS_DumpMemoryUsage(stdout, &stats, rt);
     }
     js_std_free_handlers(rt);
+#if QJS_ENV_VARS
+    if (getenv("QJS_LEAVE") != NULL) {      /* as a host that ends with its process */
+        JS_LeaveRuntime(rt);
+        return 0;
+    }
+#endif
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 
