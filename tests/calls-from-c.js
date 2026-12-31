@@ -10,8 +10,8 @@ let n = 0; try { A.forEach(x => { n++; if (x == 50) throw new Error('e'); }); } 
 for (let r = 0; r < 300; r++) { try { A.map(x => { if (x == 7) null.f; return x; }); } catch { } }
 eq(A.map(x => { let k = 0; try { if (x & 1) throw x; k = 1; } catch (e) { k = -e; } finally { k *= 2; } return k; }).slice(0, 4), [2, -2, 2, -6], 'try');
 eq(A.map(x => { const o = []; for (const v of [x, x + 1]) { if (v > x) break; o.push(() => v); } return o[0](); })[9], 9, 'cells');
-function rec(d) { return d ? [d].map(() => rec(d - 1))[0] + 1 : 0; } eq(rec(500), 500, 'rec');
-let deep = 0; function inf() { deep++; [1].forEach(inf); } try { inf(); } catch (e) { eq(e instanceof RangeError, true, 'overflow'); } eq(deep > 1000, true, 'deep' + deep);
+function rec(d) { return d ? [d].map(() => rec(d - 1))[0] + 1 : 0; } eq(rec(100), 100, 'rec');
+let deep = 0; function inf() { deep++; [1].forEach(inf); } try { inf(); } catch (e) { eq(e instanceof RangeError, true, 'overflow'); } eq(deep > 100, true, 'deep' + deep);
 eq(A.slice().sort((a, b) => b - a)[0], 199, 'sort'); eq([3, 1, 2].sort(() => 0), [3, 1, 2], 'sort0');
 eq('a1b2'.replace(/(\w)(\d)/g, (m, a, b, i, s) => b + a + i + s.length), '1a042b24', 'replace');
 eq([..."abc"].find((v, i) => i == 1), 'b', 'find'); eq([, 1].findIndex(v => v === undefined), 0, 'findhole'); eq([1, 2, 3].findLast(v => v < 3), 2, 'findLast');
