@@ -169,7 +169,11 @@ static inline int regvm_rop_wsize(const JSRegRopInfo *ri, int op)
 {
     return ri[op].size[1] == 0xff ? -1 : ri[op].size[1];
 }
-static void js_regvm_rop_info_init(JSRegRopInfo *ri);
+static JSRegRopInfo js_regvm_rop_info[ROP_COUNT]; /* for all runtimes */
+static void js_regvm_rop_info_init(void);
+#if JS_HAVE_THREADS
+static js_once_t js_regvm_rop_info_once = JS_ONCE_INIT;
+#endif
 #endif
 
 /*
@@ -1092,7 +1096,8 @@ struct JSRuntime {
        `var loop = function() { ... loop() ... }` self-cycle), collected by
        `js_closcyc_frame` and resolved at the next reconcile once every live
        register is pinned. The list holds one reference on each cell. */
-    JSVarRef *closcyc_cand[1024];
+#define JS_CLOSCYC_MAX 1024
+    JSVarRef **closcyc_cand; /* room for JS_CLOSCYC_MAX, made for the first */
     int closcyc_n;
 #endif
     struct list_head tmp_obj_list; /* used during GC */
@@ -1419,7 +1424,7 @@ struct JSRuntime {
     bool ss_final;
     struct JSJoining *joining; /* the arrays that Array.prototype.join is at work on, the last one first */
 #if QJS_REGVM
-    JSRegRopInfo regvm_rop_info[ROP_COUNT];
+    const JSRegRopInfo *regvm_rop_info; /* js_regvm_rop_info */
 #endif
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
@@ -5324,10 +5329,14 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 {
     JSMallocBlockHeader *b;
     JSArena *ar;
-    int n_blocks, block_size, i;
+    struct list_head *list;
+    int n_blocks, block_size, size, i;
 
     block_size = arena_block_sizes[block_size_idx];
-    n_blocks = (JS_ARENA_SIZE - sizeof(JSArena)) / block_size;
+    /* the first ones are small: a small program has few blocks of most sizes */
+    list = &rt->arena_state.arena_list[block_size_idx];
+    size = list_empty(list) ? JS_ARENA_SIZE / 4 : list->next == list->prev ? JS_ARENA_SIZE / 2 : JS_ARENA_SIZE;
+    n_blocks = (size - (int)sizeof(JSArena)) / block_size;
     ar = js_arena_mem_new(rt, sizeof(JSArena) + (size_t)n_blocks * block_size);
     if (!ar)
         return NULL;
@@ -6576,7 +6585,12 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 #if QJS_AOT
 #endif
 #if QJS_REGVM
-    js_regvm_rop_info_init(rt->regvm_rop_info);
+#if JS_HAVE_THREADS
+    js_once(&js_regvm_rop_info_once, js_regvm_rop_info_init);
+#else
+    js_regvm_rop_info_init();
+#endif
+    rt->regvm_rop_info = js_regvm_rop_info;
 #endif
     rt->gc_young_streak = 0;
     rt->gc_need_full = false;
@@ -8884,6 +8898,8 @@ void JS_FreeRuntime(JSRuntime *rt)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zct); /* raw realloc pair */
     if (rt->zpark)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zpark);
+    if (rt->closcyc_cand)
+        rt->mf.js_free(rt->malloc_state.opaque, rt->closcyc_cand);
     rt->zpark = NULL;
     rt->zpark_len = rt->zpark_cap = 0;
     rt->zct = NULL;
@@ -17957,7 +17973,7 @@ static size_t js_drc_large_size(JSValue v)
    the object on the zero list. */
 static __attribute__((noinline)) int js_drc_zpark_grow(JSRuntime *rt)
 {
-    uint32_t ncap = rt->zpark_cap ? rt->zpark_cap * 2 : 1024;
+    uint32_t ncap = rt->zpark_cap ? rt->zpark_cap * 2 : 128;
     JSGCObjectHeader **nz = rt->mf.js_realloc(rt->malloc_state.opaque, rt->zpark,
                                               (size_t)ncap * sizeof(*nz));
     if (!nz)
@@ -39418,12 +39434,15 @@ js_closcyc_frame(JSRuntime *rt, JSStackFrame *sf, bool guarded)
             } else if (Y_IS(o) || !js_closcyc_refs(o, vr)) {
                 continue;
             }
-            if (rt->closcyc_n == (int)countof(rt->closcyc_cand)) {
+            if (rt->closcyc_n == JS_CLOSCYC_MAX) {
                 /* full: force a reconcile at the next safepoint and let this
                    cell wait */
                 rt->zct_limit = 0;
                 continue;
             }
+            if (unlikely(rt->closcyc_cand == NULL) &&
+                !(rt->closcyc_cand = rt->mf.js_malloc(rt->malloc_state.opaque, JS_CLOSCYC_MAX * sizeof(rt->closcyc_cand[0]))))
+                continue;               /* the collector finds the cycle */
             if (unlikely(gcp_gone(rt, vr)))
                 continue;               /* the frame of a coroutine does not count its cells: a search found this one to be garbage */
             JS_REF_COUNT(vr)++;
@@ -51803,7 +51822,8 @@ static inline void regvm_fill_unwritten(JSValue *regs, int n)
  * back through a raw pointer to the frame. regvm_arena_push grows only when the
  * arena is empty and returns NULL otherwise.
  */
-#define REGVM_ARENA_MIN (64 * 1024)
+#define REGVM_ARENA_MIN   (64 * 1024)
+#define REGVM_ARENA_FIRST (8 * 1024 - 64) /* enough for a small program; with what is in front of it no more than 8 KB */
 
 /*
  * The arena is a chain of chunks. A frame never moves, so a full chunk is not
@@ -51854,9 +51874,9 @@ static no_inline uint8_t *regvm_arena_push_slow(JSRuntime *rt, size_t need)
         }
         if (need > regvm_arena_budget(rt))
             return NULL;
-        cap = cur ? cur->size : REGVM_ARENA_MIN;
+        cap = cur ? cur->size : REGVM_ARENA_FIRST;
         while (cap < need)
-            cap *= 2;
+            cap = cap < REGVM_ARENA_MIN ? REGVM_ARENA_MIN : cap * 2;
         c = js_realloc_rt(rt, cur, REGVM_CHUNK_HDR + cap);
         if (!c)
             return NULL;
@@ -52815,6 +52835,19 @@ static __attribute__((always_inline)) inline void regvm_light_free(
 /* Room for `need` bytes of light frames in one chunk: a frame never lies in two, and a chunk opened between them would not be closed. */
 static int regvm_light_room(JSRuntime *rt, size_t need)
 {
+    JSRegArenaChunk *c = rt->regvm_chunk;
+
+    /* the first chunk was too small once: from now on the program begins in the next one, and so passes from one to the other less often */
+    if (rt->regvm_frames_top == 0 && c != NULL && unlikely(c->next != NULL && c->next->size > c->size) && !regvm_arena_busy(rt)) {
+        rt->regvm_chunks_bytes -= c->size;
+        rt->regvm_chunk = c->next;
+        rt->regvm_chunk->prev = NULL;
+        js_free_rt(rt, c);
+        c = rt->regvm_chunk;
+        rt->regvm_frames = regvm_chunk_data(c);
+        rt->regvm_frames_size = c->size;
+        rt->regvm_chunk_end = rt->regvm_frames + c->size;
+    }
     if (likely(rt->regvm_frames != NULL && ((rt->regvm_frames_top + 15) & ~(size_t)15) + need <= rt->regvm_frames_size))
         return 1;
     if (regvm_arena_push_slow(rt, need) == NULL)
@@ -88586,8 +88619,9 @@ static int regvm_ctl_delta_rop(uint16_t rop)
 #define LOWER_SCRATCH 1
 #endif
 #if LOWER_SCRATCH
-/* the first block stays for the next function */
-#define LOWER_SCRATCH_SIZE (32 * 1024)
+/* the last block stays for the next function */
+#define LOWER_SCRATCH_SIZE  (32 * 1024)
+#define LOWER_SCRATCH_FIRST (8 * 1024 - 64) /* the same */
 #define LOWER_LARGE        (8 * 1024)
 
 struct JSLowerBlock {
@@ -88599,12 +88633,13 @@ struct JSLowerBlock {
 static __attribute__((noinline)) bool lower_scratch_grow(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
-    struct JSLowerBlock *b = js_malloc(ctx, LOWER_SCRATCH_SIZE);
+    size_t size = rt->lower_block == NULL ? LOWER_SCRATCH_FIRST : LOWER_SCRATCH_SIZE;
+    struct JSLowerBlock *b = js_malloc(ctx, size);
 
     if (!b)
         return false;
     b->prev = rt->lower_block;
-    b->end = (uint8_t *)b + LOWER_SCRATCH_SIZE;
+    b->end = (uint8_t *)b + size;
     rt->lower_block = b;
     rt->lower_ptr = (uint8_t *)b->data;
     return true;
@@ -88720,9 +88755,10 @@ static void lower_scratch_reset(JSRuntime *rt)
 
     if (!b)
         return;
-    for (; (prev = b->prev) != NULL; b = prev)
-        js_free_rt(rt, b);
-    rt->lower_block = b;
+    while ((prev = b->prev) != NULL) {
+        b->prev = prev->prev;
+        js_free_rt(rt, prev);
+    }
     rt->lower_ptr = (uint8_t *)b->data;
 }
 #else
@@ -89415,8 +89451,9 @@ static bool regvm_rop_window(int op)
     }
 }
 
-static void js_regvm_rop_info_init(JSRegRopInfo *ri)
+static void js_regvm_rop_info_init(void)
 {
+    JSRegRopInfo *ri = js_regvm_rop_info;
     int op, k, n, at;
 
     for (op = 0; op < ROP_COUNT; op++) {
