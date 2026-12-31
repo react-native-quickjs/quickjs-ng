@@ -58,6 +58,39 @@ Makes a string from UTF-16 text.
 
 **Returns** The string, or `JS_EXCEPTION`. Free it with [`JS_FreeValue()`](./values#JS_FreeValue).
 
+### JS_NewStringExternal {#JS_NewStringExternal}
+
+```c
+typedef void JSFreeStringDataFunc(JSRuntime *rt, void *opaque, const char *buf);
+
+JSValue JS_NewStringExternal(
+    JSContext *ctx,
+    const char *buf,
+    size_t len,
+    JSFreeStringDataFunc *free_func,
+    void *opaque
+);
+```
+
+Makes a string whose text stays in memory of your own, for example a mapped file. The engine does not copy it.
+
+| Parameter | Description |
+|---|---|
+| `ctx` | The context. |
+| `buf` | The text in Latin-1: one byte for each character. No zero has to follow. It must not change while the string exists. |
+| `len` | The number of characters. |
+| `free_func` | Called when nothing needs the text any more. It can run whenever a value is freed, so it must not run JavaScript or free values. `NULL` if the text stays forever. |
+| `opaque` | Passed to `free_func`. |
+
+**Returns** The string, or `JS_EXCEPTION`, and then the text still belongs to you. Free it with [`JS_FreeValue()`](./values#JS_FreeValue).
+
+- A text of up to 1024 characters is copied, and `free_func` is called before the function returns.
+- A part that a script takes from the string (`slice`, a match of a regular expression) keeps all of the text when it is longer than 1024 characters. The last text that a regular expression matched is kept until the next match, because `RegExp.input` has it.
+- [`JS_ToCString()`](#JS_ToCString) makes a copy.
+- The process crashes when a mapped file gets shorter or cannot be read, as any program that maps files does. On iOS, a protected file cannot be read while the device is locked. Do not put decrypted private data into a file for this.
+
+[`JS_ParseJSONText()`](./objects#JS_ParseJSONText) reads such a text without copying it.
+
 ### JS_NewAtomString {#JS_NewAtomString}
 
 ```c

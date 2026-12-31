@@ -1322,7 +1322,7 @@ static JSValue JJ_CC jh_substr_here(JSContext *ctx, JSValue callee, JSValue this
     if (unlikely(!jit_cut(callee, this_obj, w, argc, &a, &b)))
         return jh_call_native(ctx, callee, this_obj, w, argc);
     p = JS_VALUE_GET_STRING(this_obj);
-    if (a == b || b - a == (int)p->len)
+    if (a == b || b - a == (int)p->len || p->kind == JS_STRING_KIND_INDIRECT)
         return jit_out(ctx, js_sub_string(ctx, p, a, b));
     if (unlikely(q == NULL)) {
         q = js_alloc_string(ctx, sizeof(*sl) / 2, 1);

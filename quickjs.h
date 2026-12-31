@@ -1779,6 +1779,12 @@ static inline JSValue JS_NewString(JSContext *ctx, const char *str) {
 // that is the responsibility of the caller
 JS_EXTERN JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf,
                                     size_t len);
+/* Gives the text of a JS_NewStringExternal string back. It may run whenever a value is freed: it must not run JavaScript or free values. */
+typedef void JSFreeStringDataFunc(JSRuntime *rt, void *opaque, const char *buf);
+/* A string whose text stays where it is, in memory of the host: `len` characters of Latin-1, one byte each. No zero has to follow, and the
+   text must not change until free_func is called (NULL: it stays forever). A short text is copied, and free_func called at once. With
+   JS_EXCEPTION the text still belongs to the caller. */
+JS_EXTERN JSValue JS_NewStringExternal(JSContext *ctx, const char *buf, size_t len, JSFreeStringDataFunc *free_func, void *opaque);
 JS_EXTERN JSValue JS_NewAtomString(JSContext *ctx, const char *str);
 JS_EXTERN JSValue JS_ToString(JSContext *ctx, JSValueConst val);
 JS_EXTERN JSValue JS_ToPropertyKey(JSContext *ctx, JSValueConst val);

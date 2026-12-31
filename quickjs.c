@@ -2401,6 +2401,14 @@ typedef struct JSStringSlice {
     uint32_t start; // in bytes, not characters
 } JSStringSlice;
 
+/* JS_STRING_KIND_INDIRECT: the characters are in other memory, which the string gives back with free_func. No zero follows them, and
+   what lies behind them may not be readable. */
+typedef struct JSStringAway {
+    void *chars;
+    JSFreeStringDataFunc *free_func;
+    void *opaque;
+} JSStringAway;
+
 struct JSStringRope {
     uint32_t len;
     uint8_t is_wide_char; /* 0 = 8 bits, 1 = 16 bits characters */
@@ -2413,15 +2421,13 @@ struct JSStringRope {
 static __attribute__((noinline)) void *strv_other(JSString *p)
 {
     JSStringSlice *slice;
-    void **indirect;
 
     switch (p->kind) {
     case JS_STRING_KIND_SLICE:
         slice = (void *)&p[1];
         return (char *)&slice->parent[1] + slice->start;
     case JS_STRING_KIND_INDIRECT:
-        indirect = (void *)&p[1];
-        return *indirect;
+        return ((JSStringAway *)&p[1])->chars;
     }
     abort();
     return NULL;
@@ -7425,6 +7431,29 @@ static inline void js_free_string(JSRuntime *rt, JSString *str)
     }
 }
 
+/* The free functions of characters that are no host's: a block of the engine, and a part of what the string `opaque` has */
+static void js_free_chars(JSRuntime *rt, void *opaque, const char *chars) { js_free_rt(rt, (void *)chars); }
+static void js_free_chars_of(JSRuntime *rt, void *opaque, const char *chars) { js_free_string(rt, opaque); }
+static void js_free_chars_none(JSRuntime *rt, void *opaque, const char *chars) { }
+
+/* The string that has the characters of `p`, which is a part of it, or NULL */
+static JSString *js_string_whole(const JSString *p)
+{
+    const JSStringAway *a = (const JSStringAway *)&p[1];
+
+    if (p->kind == JS_STRING_KIND_SLICE)
+        return ((const JSStringSlice *)&p[1])->parent;
+    return p->kind == JS_STRING_KIND_INDIRECT && a->free_func == js_free_chars_of ? a->opaque : NULL;
+}
+
+/* Whether the characters of `p` stay in memory without it */
+static inline bool js_string_is_shared(const JSString *p)
+{
+    const JSString *whole = likely(p->kind == JS_STRING_KIND_NORMAL) ? NULL : js_string_whole(p);
+
+    return whole != NULL && JS_REF_COUNT(whole) > 1;
+}
+
 static inline void js_free_string0(JSRuntime *rt, JSString *str)
 {
     JSStringSlice *slice;
@@ -7441,7 +7470,11 @@ static inline void js_free_string0(JSRuntime *rt, JSString *str)
             js_free_string(rt, slice->parent); // safe, recurses only 1 level
             break;
         case JS_STRING_KIND_INDIRECT:
-            js_free_rt(rt, strv(str));
+            {
+                JSStringAway *a = (void *)&str[1];
+
+                a->free_func(rt, a->opaque, a->chars);
+            }
             break;
         }
         js_free_rt(rt, str);
@@ -12417,6 +12450,23 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
             p = slice->parent;
             start += slice->start >> p->is_wide_char; // bytes -> chars
         }
+        if (p->kind == JS_STRING_KIND_INDIRECT) {
+            JSString *whole = js_string_whole(p);
+            JSStringAway *a;
+
+            q = js_alloc_string(ctx, sizeof(*a) / 2, /*is_wide_char*/true);
+            if (!q)
+                return JS_EXCEPTION;
+            q->is_wide_char = p->is_wide_char;
+            q->kind = JS_STRING_KIND_INDIRECT;
+            q->len = len;
+            a = (void *)&q[1];
+            a->chars = str8(p) + ((size_t)start << p->is_wide_char);
+            a->free_func = js_free_chars_of;
+            a->opaque = whole ? whole : p;
+            JS_REF_COUNT((JSString *)a->opaque)++;
+            return JS_MKPTR(JS_TAG_STRING, q);
+        }
         // allocate as 16 bit wide string to avoid wastage;
         // js_alloc_string allocates 1 byte extra for 8 bit strings;
         q = js_alloc_string(ctx, sizeof(*slice)/2, /*is_wide_char*/true);
@@ -12964,6 +13014,34 @@ JSValue JS_NewStringUTF16(JSContext *ctx, const uint16_t *buf, size_t len)
         return JS_EXCEPTION;
     memcpy(str16(str), buf, len * sizeof(*buf));
     return JS_MKPTR(JS_TAG_STRING, str);
+}
+
+JSValue JS_NewStringExternal(JSContext *ctx, const char *buf, size_t len, JSFreeStringDataFunc *free_func, void *opaque)
+{
+    JSStringAway *a;
+    JSString *p;
+
+    if (unlikely(len > JS_STRING_LEN_MAX))
+        return JS_ThrowRangeError(ctx, "invalid string length");
+    if (len <= JS_STRING_SLICE_LEN_MAX) {
+        /* a copy is smaller than what keeps track of the host's memory, and faster to read */
+        JSValue str = len == 0 ? js_empty_string(ctx->rt) : js_new_string8_len(ctx, buf, len);
+
+        if (!JS_IsException(str) && free_func != NULL)
+            free_func(ctx->rt, opaque, buf);
+        return str;
+    }
+    p = js_alloc_string(ctx, sizeof(*a) / 2, 1);
+    if (unlikely(p == NULL))
+        return JS_EXCEPTION;
+    p->is_wide_char = 0;
+    p->kind = JS_STRING_KIND_INDIRECT;
+    p->len = len;
+    a = (JSStringAway *)&p[1];
+    a->chars = (void *)buf;
+    a->free_func = free_func != NULL ? free_func : js_free_chars_none;
+    a->opaque = opaque;
+    return JS_MKPTR(JS_TAG_STRING, p);
 }
 
 static JSValue JS_ConcatString3(JSContext *ctx, const char *str1,
@@ -18009,7 +18087,7 @@ static size_t js_drc_large_size(JSValue v)
             if ((uint32_t)(p->len << p->is_wide_char) < JS_DRC_LARGE_VALUE_MIN)
                 return 0;
             /* a slice is a header and a reference to its parent: it retains the characters only when it alone owns the parent */
-            if (p->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&p[1])->parent) != 1)
+            if (js_string_is_shared(p))
                 return 0;
             return (size_t)p->len << p->is_wide_char;
         }
@@ -18165,7 +18243,7 @@ static no_inline void js_drc_zero_other(JSRuntime *rt, JSValue v)
 
         /* a slice of characters that something else keeps too is small, however long it is */
         if (likely((uint32_t)(s->len << s->is_wide_char) < JS_DRC_LARGE_VALUE_MIN) ||
-            (s->kind == JS_STRING_KIND_SLICE && JS_REF_COUNT(((JSStringSlice *)&s[1])->parent) > 1)) {
+            js_string_is_shared(s)) {
             if (!JS_GC_IN_ZCT(s)) {
                 JS_GC_IN_ZCT(s) = 1;
                 if (likely(rt->zct_len < rt->zct_cap))
@@ -21448,7 +21526,9 @@ JS_RARE_BEGIN
 static void compute_jsstring_size(JSString *str, JSMemoryUsage_helper *hp)
 {
     if (!str->atom_type) {  /* atoms are handled separately */
-        double s_ref_count = JS_REF_COUNT(str);
+        double s_ref_count = JS_REF_COUNT(str), part = 1;
+        JSString *whole = js_string_whole(str);
+
         hp->str_count += 1 / s_ref_count;
         hp->str_size += ((sizeof(*str) + (str->len << str->is_wide_char) +
                           1 - str->is_wide_char) / s_ref_count);
@@ -128737,6 +128817,8 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         JSString *p = JS_VALUE_GET_STRING(ret);
         p->kind = JS_STRING_KIND_INDIRECT;
         p->len = re_bytecode_len;
+        *(JSStringAway *)&p[1] = (JSStringAway){ re_bytecode_buf, js_free_chars, NULL };
+        ret = JS_MKPTR(JS_TAG_STRING, p);
 #if QJS_JIT
         if (known != NULL) {
             struct JSReText old = *known;

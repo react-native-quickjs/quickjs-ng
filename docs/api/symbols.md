@@ -370,6 +370,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_NewRuntime2`](./runtime#JS_NewRuntime2) | Creates a runtime that takes its memory from your own allocator. |
 | [`JS_NewSettledPromise`](./promises#JS_NewSettledPromise) | Makes a promise that is settled already, like `Promise.resolve()` and `Promise.reject()`. |
 | [`JS_NewStore`](./embed/buffers#JS_NewStore) | Creates a store for memory that you have. |
+| [`JS_NewStringExternal`](./strings#JS_NewStringExternal) | Makes a string whose text stays in memory of your own. |
 | [`JS_NewString`](./strings#JS_NewString) | Makes a string from a C string. |
 | [`JS_NewStringLatin1`](./embed/values#JS_NewStringLatin1) | Creates a string from Latin-1 text. |
 | [`JS_NewStringLen`](./strings#JS_NewStringLen) | Makes a string from UTF-8 text of a given length. |
@@ -669,6 +670,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JSEvalOptions`](./eval#JSEvalOptions) | Options for `JS_Eval2()` and `JS_EvalThis2()`. |
 | [`JSFieldType`](./functions#JSFieldType) | What a field read by `JS_NewFieldGetter()` holds. |
 | [`JSFreeBytecodeFunc`](./eval#JSFreeBytecodeFunc) | Frees a buffer that the engine was given to keep. |
+| [`JSFreeStringDataFunc`](./strings#JS_NewStringExternal) | Gives the text of a `JS_NewStringExternal()` string back. |
 | [`JSHeapSnapshotOptions`](./profiling#JSHeapSnapshotOptions) | Options for `JS_WriteHeapSnapshot()`. |
 | [`JSHeapSnapshotSink`](./profiling#JSHeapSnapshotSink) | The snapshot that is being written. |
 | [`JSHostPromiseRejectionTracker`](./promises#JSHostPromiseRejectionTracker) | Called when a promise without a handler is rejected, and again when it gets a handler later. |
