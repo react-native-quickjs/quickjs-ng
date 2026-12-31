@@ -111142,7 +111142,7 @@ static int regvm_wire_encode(BCWriterState *s, const JSFunctionBytecode *b)
     DynBuf wire;
     int p = 0, rc = -1;
 
-    dbuf_init(&wire);
+    js_dbuf_init(s->ctx, &wire);
     while (p < len) {
         int op = code[p];
         const char *fmt;
@@ -111220,6 +111220,8 @@ static int regvm_wire_encode(BCWriterState *s, const JSFunctionBytecode *b)
         }
         p = q;
     }
+    if (dbuf_error(&wire))
+        goto done;
     bc_put_leb128(s, (uint32_t)wire.size);
     dbuf_put(&s->dbuf, wire.buf, wire.size);
     rc = 0;

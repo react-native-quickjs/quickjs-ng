@@ -103,6 +103,7 @@ static void *own_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
 // An allocator that knows its blocks: memory of the C library given back to it, or the other way around, does not pass.
 typedef struct {
     size_t bytes, blocks, most;
+    size_t left; // of the requests until one is refused; 0: none is
 } OwnMem;
 typedef struct {
     OwnMem *mem;
@@ -112,8 +113,11 @@ typedef struct {
 static void *own_malloc(void *opaque, size_t size)
 {
     OwnMem *mem = opaque;
-    OwnHead *h = malloc(sizeof(*h) + size);
+    OwnHead *h;
 
+    if (mem->left != 0 && --mem->left == 0)
+        return NULL;
+    h = malloc(sizeof(*h) + size);
     if (h == NULL)
         return NULL;
     h->mem = mem;
@@ -160,11 +164,51 @@ static size_t own_size(const void *ptr)
     return ptr != NULL ? ((const OwnHead *)ptr - 1)->size : 0;
 }
 
+// Written code is whole or not there, whichever request for memory is refused.
+static void written_or_not(void)
+{
+    static const JSMallocFunctions mf = { own_calloc, own_malloc, own_free, own_resize, own_size };
+    static const char text[] = "function f(a) { let t = 'one'; for (const x of a) t += x.name + `<${x.size}>`; return t } class A { m(b) { return b?.c } } f([])";
+    OwnMem mem = { 0, 0, 0, 0 };
+    JSRuntime *rt = JS_NewRuntime2(&mf, &mem);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v = JS_Eval(ctx, text, sizeof(text) - 1, "written.js", JS_EVAL_FLAG_COMPILE_ONLY);
+    size_t size = 0, whole_size, at, refused = 0;
+    uint8_t *whole, *b;
+
+    CHECK(!JS_IsException(v));
+    js_free(ctx, JS_WriteObject(ctx, &size, v, JS_WRITE_OBJ_BYTECODE)); // compiles what waits for its first call
+    whole = JS_WriteObject(ctx, &whole_size, v, JS_WRITE_OBJ_BYTECODE);
+    CHECK(whole != NULL);
+    for (at = 1;; at++) {
+        bool all;
+
+        mem.left = at;
+        b = JS_WriteObject(ctx, &size, v, JS_WRITE_OBJ_BYTECODE);
+        all = mem.left != 0;
+        mem.left = 0;
+        if (b != NULL)
+            CHECK(size == whole_size && memcmp(b, whole, size) == 0);
+        else
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        js_free(ctx, b);
+        if (all)
+            break;
+        refused += b == NULL;
+    }
+    CHECK(refused > 2);
+    js_free(ctx, whole);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    CHECK(mem.blocks == 0);
+}
+
 // All that a runtime needs comes from the allocator it was given, and goes back there.
 static void own_allocator(void)
 {
     static const JSMallocFunctions mf = { own_calloc, own_malloc, own_free, own_resize, NULL };
-    OwnMem mem = { 0, 0, 0 };
+    OwnMem mem = { 0, 0, 0, 0 };
     JSMallocFunctions sized = mf;
     JSRuntime *rt;
     JSContext *ctx;
@@ -953,6 +997,7 @@ static void wasm(void)
 int main(void)
 {
     own_allocator();
+    written_or_not();
     buffers();
     no_memory();
     fast();
