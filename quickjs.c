@@ -12919,6 +12919,7 @@ static JSValue js_force_tostring(JSContext *ctx, JSValueConst val1)
         JS_FreeValue(ctx, val);
         return JS_EXCEPTION;
     }
+    JS_FreeValue(ctx, JS_GetException(ctx));    /* of the conversion: this call succeeds */
     return val;
 }
 
