@@ -1,5 +1,5 @@
-This repository is a fork of QuickJS-NG (https://github.com/quickjs-ng/quickjs). The licence of the engine and of everything not listed here is in
-LICENSE. These parts come from others and have licences of their own.
+TurboJS is a fork of QuickJS-NG (https://github.com/quickjs-ng/quickjs), which is a fork of QuickJS (https://bellard.org/quickjs).
+The licence of the engine and of everything not listed here is in LICENSE. These parts come from others and have licences of their own.
 
 --------------------------------------------------------------------------------
 Zstandard 1.5.7, https://github.com/facebook/zstd
