@@ -516,7 +516,6 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
         pr->u.getset = gs;
         if (p->is_prototype) {
             ic_watchpoint_bump(ctx->rt);
-            js_aot_proto_changed(ctx->rt, p, prop, false);
         }
     }
     JS_FreeValue(ctx, getter);

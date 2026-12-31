@@ -601,26 +601,6 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_WriteJITProfile`](./jit#JS_WriteJITProfile) | Writes what this run has learned about its hot functions. |
 | [`JS_WriteObject`](./eval#JS_WriteObject) | Turns a value or compiled code into bytes. |
 | [`JS_WriteObject2`](./eval#JS_WriteObject2) | Works like `JS_WriteObject()` and also lists the shared memory in the value. |
-| [`qjs_aot_fact_absent`](./jit#qjs_aot_fact_absent) | Makes a pending group expect that the object has no own property of this name. |
-| [`qjs_aot_fact_break`](./jit#qjs_aot_fact_break) | Breaks a group and clears the bits that depend on it. |
-| [`qjs_aot_fact_depend`](./jit#qjs_aot_fact_depend) | Ties bits of a 32-bit word to a group. |
-| [`qjs_aot_fact_depend64`](./jit#qjs_aot_fact_depend64) | Ties bits of a facts word to a group. |
-| [`qjs_aot_fact_expect`](./jit#qjs_aot_fact_expect) | Sets the value that a pending group expects of an own data property. |
-| [`qjs_aot_fact_expect_proto`](./jit#qjs_aot_fact_expect_proto) | Sets the prototype that a pending group expects. |
-| [`qjs_aot_fact_getter`](./jit#qjs_aot_fact_getter) | Makes a group that watches a getter |
-| [`qjs_aot_fact_method`](./jit#qjs_aot_fact_method) | Makes a group that watches a method |
-| [`qjs_aot_fact_new`](./jit#qjs_aot_fact_new) | Makes a group that watches an object. |
-| [`qjs_aot_fact_proto_is`](./jit#qjs_aot_fact_proto_is) | Makes a group that watches the prototype of an object. |
-| [`qjs_aot_fact_state`](./jit#qjs_aot_fact_state) | Returns the state of a group. |
-| [`qjs_aot_fact_validate`](./jit#qjs_aot_fact_validate) | Compares the object with what a pending group expects, and makes the group valid when it matches. |
-| [`qjs_aot_facts_breaks`](./jit#qjs_aot_facts_breaks) | Counts the groups of a runtime that were broken. |
-| [`qjs_aot_facts_commit`](./jit#qjs_aot_facts_commit) | Sets bits of a facts word if everything they depend on holds. |
-| [`QJS_AOT_FACTS_OK`](./jit#QJS_AOT_FACTS_OK) | Checks whether bits of a facts word are all set. |
-| [`qjs_aot_facts_undepend`](./jit#qjs_aot_facts_undepend) | Forgets everything that the bits of a facts word depend on. |
-| [`qjs_aot_layout_depend`](./jit#qjs_aot_layout_depend) | Ties bits of a facts word to a layout, which is broken when an object that has it is changed in a way it does not allow. |
-| [`qjs_aot_layouts_broken`](./jit#qjs_aot_layouts_broken) | Returns which layouts are broken. |
-| [`qjs_aot_runtime_bound`](./jit#qjs_aot_runtime_bound) | Counts the functions of a runtime that run code of a compiled unit. |
-| [`qjs_aot_runtime_bundle`](./jit#qjs_aot_runtime_bundle) | Returns which program the unit was made for. |
 | [`qjs_atom_of`](./embed/values#qjs_atom_of) | Returns the atom that a string or symbol is. |
 | [`qjs_class_id`](./embed/objects#qjs_class_id) | Returns the class id of an object. |
 | [`qjs_dup`](./embed/#qjs_dup) | Takes a count of a value. |
@@ -635,7 +615,6 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | Name | Summary |
 |---|---|
 | [`JS_MarkFunc`](./memory#JS_MarkFunc) | The collector's own function, handed to `gc_mark`. |
-| [`JSAotFact`](./jit#JSAotFact) | A group of facts about one object. |
 | [`JSAsyncWaitWakeFunc`](./promises#JSAsyncWaitWakeFunc) | Wakes the event loop of a runtime. |
 | [`JSAtom`](./strings#JSAtom) | A number that stands for a property name. |
 | [`JSCClosure`](./functions#JSCClosure) | Like `JSCFunction`, with a C pointer that the function keeps. |

@@ -137,7 +137,6 @@ typedef struct JJShape {
     const void *sh;
     const void *proto;
     uint32_t nprops;
-    uint16_t layout;                /* contracted layout of an AOT unit, or 0 */
     uint16_t ysite;                 /* where the nursery counts its objects, or 0 */
     uint32_t psize;                 /* fields an object of it has room for */
 } JJShape;

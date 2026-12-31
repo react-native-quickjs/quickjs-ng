@@ -654,7 +654,7 @@ static void prof_trivial(JSContext *ctx, JSObject *getter, JSValue recv)
     JSJitFn *cf;
     JSAtom atom;
 
-    if (cb == NULL || cb->aot_fn != NULL || !regvm_trivial_getter(ctx->rt, cb) || (cf = jit_fn(ctx->rt, cb)) == NULL)
+    if (cb == NULL || !regvm_trivial_getter(ctx->rt, cb) || (cf = jit_fn(ctx->rt, cb)) == NULL)
         return;
     c = cb->regvm_code;
     if (cb->acc_state == 3) {

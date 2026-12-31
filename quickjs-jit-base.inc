@@ -43,7 +43,7 @@ struct JSJitTpls {
 static __attribute__((noinline, cold)) void jit_base_hot(JSContext *ctx, JSFunctionBytecode *b)
 {
     b->jit->base->left = JIT_BASE_WORK;
-    if (b->jit_opt == NULL && b->aot_fn == NULL)
+    if (b->jit_opt == NULL)
         js_jit_credit(ctx, b);
 }
 
@@ -234,7 +234,7 @@ static void js_jit_base_make(JSJit *J, JSFunctionBytecode *b)
     uint32_t pc, len = (uint32_t)b->regvm_len, size = 0;
     int falls = 0, ok = 1;
 
-    if (J->tpls == NULL || code == NULL || b->aot_fn != NULL || len == 0 || len > JIT_BASE_MAX_LEN || !b->regvm_all_threaded)
+    if (J->tpls == NULL || code == NULL || len == 0 || len > JIT_BASE_MAX_LEN || !b->regvm_all_threaded)
         return;
     base = js_malloc_rt(rt, sizeof(*base) + ((size_t)len + 1) * sizeof(base->map[0]) + len + 1);
     if (base == NULL)

@@ -4505,7 +4505,6 @@ static uint8_t *REGVM_CC regvm_s_ROP_object_fill(uint8_t *ip, JSValue *fr, JSReg
                             vals[i2] = JS_UNDEFINED;
 #endif
                         }
-                        js_aot_content_enter(ctx->rt, po);
                         REGVM_NEXT();
                     }
                 }

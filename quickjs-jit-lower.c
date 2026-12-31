@@ -1202,7 +1202,7 @@ static int emit_add(L *l, uint32_t n, uint32_t slow)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
     /* the room is what lies above the flags in their word */
-    if (s == NULL || s->layout != 0 || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
+    if (s == NULL || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     rc_ld(l, JR_S0, o);
@@ -1239,7 +1239,7 @@ static int emit_adds(L *l, uint32_t n, uint32_t slow)
     for (k = 0; k < input->nshapes && s == NULL; k++)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
-    if (s == NULL || s->layout != 0 || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
+    if (s == NULL || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     rc_ld(l, JR_S0, o);

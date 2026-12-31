@@ -2068,7 +2068,7 @@ static JVObj *vobj_new(JB *jb, uint32_t shape, uint32_t n, int type)
 
 uint32_t jb_vobj(JB *jb, uint32_t shape, uint32_t nfields)
 {
-    JVObj *v = jb->g->in->shapes[shape].layout != 0 ? NULL : vobj_new(jb, shape, nfields, JT_OBJ);
+    JVObj *v = vobj_new(jb, shape, nfields, JT_OBJ);
     uint32_t i;
 
     if (v == NULL)
@@ -4601,7 +4601,6 @@ static uint32_t known_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom)
     return jb_join(jb, dom, e, n, vals);
 }
 
-static int layout_free(JB *jb, int32_t shape);
 
 /* Do all ways lead to an accessor of the receiver at one place, of one code? */
 static int own_accessors(const JJSite *s, int kind)
@@ -4625,7 +4624,7 @@ static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int 
     for (k = 0; k < s->n; k++) {
         const JJPicWay *w = &s->w[k];
 
-        use[k] = w->shape >= 0 && (put ? w->kind == JP_OWN_W && layout_free(jb, w->shape) :
+        use[k] = w->shape >= 0 && (put ? w->kind == JP_OWN_W :
                                    (w->kind == JP_OWN || w->kind == JP_OWN_W || w->kind == JP_ABSENT || (w->watched && way_readable(w))));
         if (!put && w->kind == JP_GETTER && w->shape >= 0 && !effect && s->n <= 2 && s->nmore == 0) {
             use[k] = 1;
@@ -4721,8 +4720,6 @@ static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int 
     return t;
 }
 
-static int layout_free(JB *jb, int32_t shape) { return shape >= 0 && jb->g->in->shapes[shape].layout == 0; }
-
 /* Store by the way `w` into an object that is known to have its shape. */
 static void put_way(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
 {
@@ -4742,7 +4739,7 @@ static void put_way(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
 
 static int way_writable(JB *jb, const JJPicWay *w)
 {
-    return layout_free(jb, w->shape) && (w->kind == JP_OWN_W || (w->kind == JP_ADD_W && layout_free(jb, w->hshape)));
+    return w->shape >= 0 && (w->kind == JP_OWN_W || (w->kind == JP_ADD_W && w->hshape >= 0));
 }
 
 /* One block per shape seen. Often all of them end in the same one, as in a constructor that is also called for an object that has the fields:
@@ -4836,8 +4833,7 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
                     vo->f[w->off / 8] = v;
                 return;
             }
-            if (w->kind == JP_ADD_W && w->hshape >= 0 && w->off / 8 == vo->n && vo->n < JJ_MAX_VFIELDS &&
-                g->in->shapes[w->hshape].layout == 0) {
+            if (w->kind == JP_ADD_W && w->hshape >= 0 && w->off / 8 == vo->n && vo->n < JJ_MAX_VFIELDS) {
                 if ((vo = jb_vset(jb, o)) == NULL)
                     return;
                 vo->shape = (uint32_t)w->hshape;
@@ -4913,7 +4909,7 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
         return;
     }
     for (k = 0; k < s->n; k++)
-        same &= s->w[k].kind == JP_OWN_W && s->w[k].off == s->w[0].off && layout_free(jb, s->w[k].shape);
+        same &= s->w[k].kind == JP_OWN_W && s->w[k].off == s->w[0].off && s->w[k].shape >= 0;
     w = &s->w[0];
     if (!same && s->n > 1) {
         for (k = 0; k < s->n && way_writable(jb, &s->w[k]); k++)
@@ -5621,12 +5617,12 @@ int jb_copy_props(JB *jb, const uint32_t *v, int n, int rest)
     for (i = 0; i < fn->naccs && fn->accs[i].pc != jb->pc; i++)
         ;
     if (i == fn->naccs || (a = &fn->accs[i])->map == NULL || a->s.n != n || jb->effect || (fn->fb[jb->pc] & (JF_SHAPE | JF_TYPE)) || a->nmap > JJ_MAX_VFIELDS ||
-        !layout_free(jb, a->s.w[0].hshape))
+        a->s.w[0].hshape < 0)
         return 0;
     for (k = 0; k < n; k++) {
         o[k] = v[k];
         vo[k] = jb_virt(jb, v[k]);
-        if (vo[k] != NULL ? (int32_t)vo[k]->shape != a->s.w[k].shape : k == 0 || (rest && k == 2) || !may_be(jb, v[k], JT_OBJ) || !layout_free(jb, a->s.w[k].shape))
+        if (vo[k] != NULL ? (int32_t)vo[k]->shape != a->s.w[k].shape : k == 0 || (rest && k == 2) || !may_be(jb, v[k], JT_OBJ) || a->s.w[k].shape < 0)
             return 0;
     }
     a->used = 1;
@@ -5673,7 +5669,7 @@ void jb_iterable(JB *jb, uint32_t o)
     int32_t sh = jb->g->in->array_shape;
     uint32_t c;
 
-    if (sh >= 0 && layout_free(jb, sh) && !(jb->inst->fn->fb[jb->pc] & JF_OVERFLOW) && jb_iter_plain(jb)) {
+    if (sh >= 0 && !(jb->inst->fn->fb[jb->pc] & JF_OVERFLOW) && jb_iter_plain(jb)) {
         if (known_shape(jb, o) != sh) {
             jb_check(jb, J_CHECK_SHAPE, R_NONE, 0, o, JN_NONE, (uint32_t)sh, JX_OVERFLOW);
             jb_know_shape(jb, o, (uint32_t)sh);
@@ -5766,7 +5762,7 @@ static int init_from_tpl(JB *jb, const JJTpl *t, uint32_t o)
         return 0;
     for (k = 0; k < t->nc && (!JV_PLAIN(v->shape) || t->from[k] != (int32_t)v->shape); k++)
         ;
-    if (k == t->nc || t->from[k] < 0 || t->to[k] < 0 || g->in->shapes[t->to[k]].layout != 0 || v->n + t->n > JJ_MAX_VFIELDS ||
+    if (k == t->nc || t->from[k] < 0 || t->to[k] < 0 || v->n + t->n > JJ_MAX_VFIELDS ||
         v->n != g->in->shapes[t->from[k]].nprops)
         return 0;
     if ((v = jb_vset(jb, o)) == NULL)
@@ -6950,7 +6946,7 @@ int jj_build(JGraph *g, JJInput *in)
         i = jb_raw(jb, J_POLL, R_NONE, 0, JN_NONE, JN_NONE, JN_NONE, 1);
         jj_at(g, i)->snap = jb_snap_at(jb, 0);
         g->reason[i] = JX_POLL;
-        if (in->ntrans != 0 && in->this_shape >= 0 && !(root.fn->flags & JFN_DERIVED) && layout_free(jb, in->this_shape) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
+        if (in->ntrans != 0 && in->this_shape >= 0 && !(root.fn->flags & JFN_DERIVED) && !(root.fn->fb[0] & (JF_SHAPE | JF_TYPE))) {
             /* a constructor: with the shape of the new object known, so is what each of its stores makes of it */
             uint32_t o;
 

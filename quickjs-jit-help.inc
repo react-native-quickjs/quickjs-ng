@@ -69,7 +69,7 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
     JSRegRun *prev = rt->regvm_cur, *up, *nf;
     JSValue *regs, ret, pad[JJ_MAX_CALL_ARGS];
 
-    if (!b->regvm_light || b->aot_fn != NULL || b->is_lazy || b->func_kind != JS_FUNC_NORMAL || b->arg_count > JJ_MAX_CALL_ARGS)
+    if (!b->regvm_light || b->is_lazy || b->func_kind != JS_FUNC_NORMAL || b->arg_count > JJ_MAX_CALL_ARGS)
         return JS_UNINITIALIZED;
     if (unlikely(js_check_stack_overflow(rt, 1024)))
         return JS_ThrowStackOverflow(ctx);
@@ -93,7 +93,6 @@ static JSValue jit_call_light(JSContext *ctx, JSObject *co, JSValue this_obj, JS
     up = regvm_light_head(prev);
     regvm_light_fill(b->realm, nf, co, b, up ? up : &rt->jit->none, 0, NULL, argv, argc, this_obj, &regs);
     nf->flags |= REGVM_FLAG_C_ENTRY;
-    nf->anchor = (uintptr_t)__builtin_frame_address(0);
     if (ctor) {
         nf->flags = (nf->flags & ~REGVM_FLAG_TRIVIAL_RET) | REGVM_FLAG_LIGHT_CTOR;
         nf->this_obj = js_dup(this_obj);
@@ -153,7 +152,7 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
 
         if (unlikely(b->jit_first))
             js_jit_first(ctx, b);
-        if (b->jit_opt == NULL && b->aot_fn == NULL && !b->is_lazy) {
+        if (b->jit_opt == NULL && !b->is_lazy) {
             if (unlikely(--ctx->interrupt_counter <= 0)) {
                 if (unlikely(__js_poll_interrupts(ctx)))
                     return JS_EXCEPTION;
@@ -165,14 +164,6 @@ static JSValue jit_call(JSContext *ctx, JSValue callee, JSValue this_obj, JSValu
             if (!JS_IsUninitialized(rv))
                 return js_dup(rv);
             goto interpret;
-        } else if (b->aot_fn != NULL) {
-            JSRegRun *up = regvm_light_head(ctx->rt->regvm_cur);
-            int k;
-
-            regvm_light_seal(ctx->rt, ctx->rt->regvm_cur);
-            k = qjs_aot_call_light(ctx, up ? up : &ctx->rt->jit->none, argc, callee, this_obj, argv, &rv);
-            if (k != 0)
-                return k < 0 ? JS_EXCEPTION : rv;
         } else {
         interpret:
             if (likely(b->regvm_call_ready) && !b->is_lazy && !JS_QUIET(ctx->rt)) {
@@ -1563,7 +1554,7 @@ static JSValue JJ_CC jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JS
         JSObject *co = JS_VALUE_GET_OBJ(callee);
         JSFunctionBytecode *b = co->u.func.function_bytecode;
 
-        if ((b->is_derived_class_constructor || js_jit_new_enters(b)) && b->aot_fn == NULL && b->realm == ctx) {
+        if ((b->is_derived_class_constructor || js_jit_new_enters(b)) && b->realm == ctx) {
             if (unlikely(--ctx->interrupt_counter <= 0)) {
                 if (unlikely(__js_poll_interrupts(ctx))) {
                     JIT_LEAVE(ctx);
@@ -2858,7 +2849,7 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
                 JSShape *nsh = pe->to_shape;
 
 #if QJS_DRC
-                if (Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap && (sh->layout_id | nsh->layout_id) == 0 &&
+                if (Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap &&
                     jit_hold_shape(rt, nsh)) {
                     p->shape = nsh;
                     p->prop[pe->off].u.value = v;
@@ -2952,7 +2943,7 @@ static JSValue JJ_CC jh_add_slot(JSContext *ctx, JSValue o, JSValue v, JSShape *
 
 #if QJS_DRC
     /* A nursery object stays one: it owns neither its shape, which the code holds, nor what its fields name. */
-    if (likely(Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap && (p->shape->layout_id | nsh->layout_id) == 0 && !p->gv_watched)) {
+    if (likely(Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap && !p->gv_watched)) {
         p->shape = nsh;
         *(JSValue *)((char *)p->prop + off) = v;
         return JS_UNDEFINED;
@@ -2976,7 +2967,7 @@ static JSValue JJ_CC jh_add_run(JSContext *ctx, JSValue o, JSShape *nsh, JSValue
     uint32_t off = (uint32_t)(nsh->prop_count - n), k;
     int r = 0;
 
-    if (likely((osh->layout_id | nsh->layout_id) == 0 && !p->gv_watched)) {
+    if (likely(!p->gv_watched)) {
 #if QJS_DRC
         if (likely(Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap)) {
             memcpy(p->prop + off, w, n * sizeof(JSValue));
@@ -3320,7 +3311,7 @@ static JSValue JJ_CC jh_put_global(JSContext *ctx, JSValue v, uint64_t a, uint64
             if (likely(p != NULL) &&
                 (get_shape_prop(p->shape)[slot - p->prop].flags & (JS_PROP_TMASK | JS_PROP_WRITABLE | JS_PROP_LENGTH)) == JS_PROP_WRITABLE &&
                 likely(!JS_IsUninitialized(slot->u.value))) {
-                js_aot_gwrite_val(ctx->rt, p, atom, v);
+                js_aot_gwrite(ctx->rt, atom);
                 set_value(ctx, &slot->u.value, js_dup(v));
                 return JS_UNDEFINED;
             }
@@ -3548,7 +3539,6 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
 #endif
             jit_fill_new(rt, &p->prop[0].u.value, w, k);
             jit_undef(&p->prop[k].u.value, m - k);
-            js_aot_content_filled(rt, p);
             return jit_out_new(ctx, p);
         }
     }
@@ -3564,7 +3554,6 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
     } else {
         js_dup_values(&p->prop[0].u.value, w, k);
         jit_undef(&p->prop[k].u.value, m - k);
-        js_aot_content_filled(ctx->rt, p);
     }
     return jit_out(ctx, r);
 }
@@ -4415,7 +4404,6 @@ static JSValue JJ_CC jh_loose(JSContext *ctx, JSFunctionBytecode *b, uint64_t pc
     f.this_obj = f.new_target = f.ret = f.set_v = JS_UNDEFINED;
     f.ctx = b->realm;
     f.caller_ctx = ctx;
-    f.deopt_pc = QJS_AOT_NO_DEOPT;
     f.jk = regvm_threaded;
     h.prev = J->vals;
     h.v = fr;

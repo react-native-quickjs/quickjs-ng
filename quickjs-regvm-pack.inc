@@ -4374,9 +4374,6 @@ static int pk_read_function_body(BCReaderState *s, JSFunctionBytecode *b)
 #endif
     regvm_set_call_desc_read(ctx->rt->regvm_rop_info, b, s->pack_light);
 #endif
-#if QJS_AOT && !QJS_REGVM_RECORD
-    js_aot_bind(b);
-#endif
     js_fnbc_gc_update(ctx->rt, b);
     return 0;
 }

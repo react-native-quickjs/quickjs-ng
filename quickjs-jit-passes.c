@@ -4387,7 +4387,7 @@ static int add_plain(JGraph *g, uint32_t n)
 
     for (k = 0; k < g->in->nshapes; k++)
         if ((uint64_t)(uintptr_t)g->in->shapes[k].sh == sh)
-            return g->in->shapes[k].layout == 0;
+            return 1;
     return 0;
 }
 

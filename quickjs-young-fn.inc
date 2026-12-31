@@ -213,10 +213,6 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
     uint32_t cls;
     int i;
 
-#if QJS_AOT
-    if (unlikely(b->is_lazy))
-        js_aot_closure_body(ctx, b);
-#endif
     if (b->func_kind != JS_FUNC_NORMAL || sf == NULL || sh == NULL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
         (cls = js_young_fn_class(ctx, b, sh)) == 0 || !js_cells_room(ctx->rt, b->closure_var_count))
         return NULL;

@@ -18,7 +18,7 @@ static int im_wants(const JSJitImage *M, const JSFunctionBytecode *b)
     if (M == NULL || b->jit_no == 0)
         return 0;
     n = &M->node[b->jit_no - 1];
-    return n->npiece != 0 && M->ok[b->jit_no - 1] != 2 && M->calls[b->jit_no - 1] < IM_TRIES && M->used[n->piece] < IM_TIMES && b->aot_fn == NULL;
+    return n->npiece != 0 && M->ok[b->jit_no - 1] != 2 && M->calls[b->jit_no - 1] < IM_TRIES && M->used[n->piece] < IM_TIMES;
 }
 
 /* Have the function look for its code when it is called, or not any more. */
@@ -205,7 +205,7 @@ static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size)
     JSShape *sh;
 
     for (sh = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh != NULL; sh = sh->shape_hash_next)
-        if (sh->hash == h && sh->proto == proto && sh->apart == 0 && sh->prop_count == 0 && sh->layout_id == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
+        if (sh->hash == h && sh->proto == proto && sh->apart == 0 && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
             return js_dup_shape(sh);
     return js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, size != 0 ? (int)size : JS_PROP_INITIAL_SIZE);
 }
@@ -238,7 +238,7 @@ static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int fla
     JSShape *s;
 
     for (s = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; s != NULL; s = s->shape_hash_next) {
-        if (s->hash != h || s->proto != sh->proto || (uint32_t)s->prop_count != n + 1 || (uint32_t)s->prop_size != size || s->layout_id != 0 || s->apart != 0 || gcp_gone(rt, s) ||
+        if (s->hash != h || s->proto != sh->proto || (uint32_t)s->prop_count != n + 1 || (uint32_t)s->prop_size != size || s->apart != 0 || gcp_gone(rt, s) ||
             get_shape_prop(s)[n].atom != atom || get_shape_prop(s)[n].flags != flags)
             continue;
         for (i = 0; i < n && get_shape_prop(s)[i].atom == get_shape_prop(sh)[i].atom && get_shape_prop(s)[i].flags == get_shape_prop(sh)[i].flags; i++)
@@ -375,7 +375,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             JS_FreeValue(ctx, JS_GetException(ctx));
             return IM_NONE;
         }
-        s = sh->is_hashed && sh->layout_id == 0 && (e->size == 0 || sh->prop_size == e->size) ? take_shape(ctx, M->job, sh) : -1;
+        s = sh->is_hashed && (e->size == 0 || sh->prop_size == e->size) ? take_shape(ctx, M->job, sh) : -1;
         js_free_shape(rt, sh);
         return s >= 0 ? (uint64_t)(uintptr_t)sh : IM_NONE;
     case IE_SHOF:

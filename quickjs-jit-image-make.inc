@@ -517,7 +517,7 @@ static uint32_t im_shape(JSImSave *K, const void *shape)
 
     if (no != 0 && K->name[no - 1].op == IE_SH0)
         return K->name[no - 1].ent;
-    if (!sh->is_hashed || sh->layout_id != 0 || sh->deleted_prop_count != 0 || n > IM_MAX_PROPS || sh->prop_size > 0xffff || jit_is_global(K->ctx, sh) ||
+    if (!sh->is_hashed || sh->deleted_prop_count != 0 || n > IM_MAX_PROPS || sh->prop_size > 0xffff || jit_is_global(K->ctx, sh) ||
         (sh->proto != NULL && (a = im_ent(K, sh->proto)) == 0))
         return 0;
     e = im_entity(K, IE_SH0, 0, n == 0 ? (uint32_t)sh->prop_size : 0, a, 0);

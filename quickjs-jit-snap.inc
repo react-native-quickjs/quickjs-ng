@@ -329,21 +329,18 @@ static int watch_dep(JSAotFact *g, JSJitCode *co)
     int i;
 
     for (i = g->ndep; i-- > 0;)
-        if (g->dep[i].wide == 2 && g->dep[i].word == co)
+        if (g->dep[i] == co)
             return 1;
     if (g->ndep == g->depcap) {
         int cap = g->depcap ? g->depcap * 2 : 4;
-        struct JSAotFactDep *d = js_realloc_rt(g->rt, g->dep, sizeof(d[0]) * (size_t)cap);
+        JSJitCode **d = js_realloc_rt(g->rt, g->dep, sizeof(d[0]) * (size_t)cap);
 
         if (d == NULL)
             return 0;
         g->dep = d;
         g->depcap = cap;
     }
-    g->dep[g->ndep].word = co;
-    g->dep[g->ndep].mask = 0;
-    g->dep[g->ndep].wide = 2;
-    g->ndep++;
+    g->dep[g->ndep++] = co;
     return 1;
 }
 
@@ -375,7 +372,6 @@ static int watch_value(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom, 
         g = qjs_aot_fact_new(ctx, JIT_OBJVAL(p), JS_UNDEFINED, 0, &atom, 1);
         if (g == NULL)
             return 0;
-        g->by_jit = 1;
         if (qjs_aot_fact_validate(ctx, g) != QJS_AOT_FACT_VALID || !js_aot_fact_same(g->props[0].val, v)) {
             qjs_aot_fact_break(ctx, g);
             return 0;
@@ -394,10 +390,9 @@ static int watch_accessor(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom ato
         return 0;
     g = watch_find(ctx->rt, p, atom, JIT_OBJVAL(fn), which);
     if (g == NULL) {
-        g = js_aot_fact_accessor(ctx, JIT_OBJVAL(p), atom, JIT_OBJVAL(fn), NULL, which);
+        g = js_aot_fact_accessor(ctx, JIT_OBJVAL(p), atom, JIT_OBJVAL(fn), which);
         if (g == NULL)
             return 0;
-        g->by_jit = 1;
         js_aot_facts_list(ctx->rt->aot_facts, g);
     }
     return watch_dep(g, co);
@@ -416,7 +411,6 @@ static int watch_link(JSContext *ctx, JSJitCode *co, JSObject *p, JSAtom atom)
         g = qjs_aot_fact_new(ctx, JIT_OBJVAL(p), next ? JIT_OBJVAL(next) : JS_NULL, QJS_AOT_FACT_PROTO, NULL, 0);
         if (g == NULL)
             return 0;
-        g->by_jit = 1;
         if (qjs_aot_fact_absent(ctx, g, atom) != 0 || qjs_aot_fact_validate(ctx, g) != QJS_AOT_FACT_VALID) {
             qjs_aot_fact_break(ctx, g);
             return 0;
@@ -806,7 +800,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[c] = arena_block_sizes[bsi];
         l->y_head[c] = (uint64_t)Y_CHUNK_IDX | (uint64_t)bsi << 16 | (i < 3 ? JS_PLAIN_GCBYTE() : jit_cell_gcbyte()) << 24 | (uint64_t)Y_RCB << 32;
     }
-    if (y_gate_want || qjs_aot_form_v != 0)
+    if (y_gate_want)
         l->y_stride[Y_CLS_CELL] = 0;
     /* what a class not used yet will have, so that code does not depend on what ran before */
     static_assert(JJ_PLAIN_ROOM_MAX == JS_OBJ_LEARNED_INLINE_MAX, "the room an object is given at most");
@@ -888,7 +882,6 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     s->sh = sh;
     s->proto = sh->proto;
     s->nprops = (uint32_t)sh->prop_count;
-    s->layout = (uint16_t)(sh->layout_id != 0 ? 1 : 0);
     s->psize = (uint32_t)sh->prop_size;
     s->ysite = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, sh);
     return (int32_t)in->nshapes++;
@@ -1708,7 +1701,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     JSShapeProperty *prs;
     int32_t sh = -1;
 
-    if (JS_AOT_LAYOUT_CTOR(b) || co->is_exotic)
+    if (co->is_exotic)
         return -1;
     o = js_create_from_ctor_cap_y(ctx, JIT_OBJVAL(co), JS_CLASS_OBJECT, b->inst_inline_cap, 1);
     if (JS_IsException(o)) {
@@ -1719,7 +1712,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     if (prs != NULL && !(prs->flags & JS_PROP_TMASK)) {
         pv = pr->u.value;
         if (JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT && JS_VALUE_GET_OBJ(o)->class_id == JS_CLASS_OBJECT &&
-            JS_VALUE_GET_OBJ(o)->shape->prop_count == 0 && JS_VALUE_GET_OBJ(o)->shape->layout_id == 0 &&
+            JS_VALUE_GET_OBJ(o)->shape->prop_count == 0 && 
             JS_VALUE_GET_OBJ(o)->shape->proto == JS_VALUE_GET_OBJ(pv) && watch_value(ctx, job->co, co, JS_ATOM_prototype, pv))
             sh = take_shape(ctx, job, JS_VALUE_GET_OBJ(o)->shape);
     }
@@ -1987,10 +1980,6 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     uint32_t cls = sh != NULL ? js_young_fn_class(ctx, c, sh) : 0;
     JSObject p;
 
-#if QJS_AOT
-    if (c->is_lazy && !c->aot_not_in_unit && !c->is_late)
-        return;                     /* a compiled unit may have its body */
-#endif
     if (cls == 0 || c->func_kind != JS_FUNC_NORMAL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
         (c->y_site == 0 && yn->site_n >= countof(yn->site)))
         return;
@@ -2131,7 +2120,7 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
         JSShape *sh = (JSShape *)in->shapes[i].sh;
         JSObject o;
 
-        if (in->shapes[i].layout != 0 || (int32_t)i == in->array_shape || jit_is_global(ctx, sh))
+        if ((int32_t)i == in->array_shape || jit_is_global(ctx, sh))
             continue;
         if (in->ntrans + na > room) {
             uint32_t cap = max_uint32(2 * room, 128);
@@ -2166,7 +2155,7 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
                 t->off = pe->off * (uint32_t)sizeof(JSProperty);
                 t->writable = 1;
                 t->to = take_shape(ctx, job, pe->to_shape);
-                if (t->to >= 0 && in->shapes[t->to].layout == 0)
+                if (t->to >= 0)
                     in->ntrans++;
             }
         }
@@ -2266,7 +2255,7 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
     for (k = 0; k < b->objlit_count; k++) {
         const JSObjLitTemplate *t = &b->objlit_tab[k];
 
-        tm[k] = t->shape != NULL && t->shape->prop_count == (int)t->prop_count && t->shape->layout_id == 0 ? take_shape(ctx, job, t->shape) : -1;
+        tm[k] = t->shape != NULL && t->shape->prop_count == (int)t->prop_count ? take_shape(ctx, job, t->shape) : -1;
     }
     fn->tmpl = tm;
     fn->tmused = jj_alloc(a, (size_t)b->objlit_count + 1);
@@ -2720,8 +2709,7 @@ static void jit_log_open(JSJit *J, JSJitJob *job, JSJitCode *co)
                 continue;
             fprintf(to, "ic %u%s%s", pc, s->mega ? " many" : "", s->open ? " open" : "");
             for (k = 0; k < s->n; k++)
-                fprintf(to, " %s:%d%s%s>%d+%u", kind[s->w[k].kind], s->w[k].shape,
-                        s->w[k].shape >= 0 && job->in.shapes[s->w[k].shape].layout != 0 ? "L" : "", s->w[k].watched ? "w" : "", s->w[k].hshape, s->w[k].off);
+                fprintf(to, " %s:%d%s>%d+%u", kind[s->w[k].kind], s->w[k].shape, s->w[k].watched ? "w" : "", s->w[k].hshape, s->w[k].off);
             fputc('\n', to);
         }
         for (pc = 0; pc < job->in.fns[i].ncalls; pc++) {
