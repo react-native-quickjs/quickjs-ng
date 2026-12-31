@@ -309,6 +309,12 @@ function test_os_exec()
     ret = os.exec(["/bin/sh", "-c", "exit 1"], { usePath: false });
     assert(ret, 1);
 
+    // only root can become somebody else, and has to change the group while it still is root
+    if (os.exec(["sh", "-c", "test $(id -u) = 0"]) === 0) {
+        ret = os.exec(["sh", "-c", "test $(id -u) = 12 && test $(id -g) = 34"], { uid: 12, gid: 34 });
+        assert(ret, 0);
+    }
+
     fds = os.pipe();
     pid = os.exec(["sh", "-c", "echo $FOO"], {
         stdout: fds[1],
