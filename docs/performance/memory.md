@@ -162,6 +162,24 @@ What it costs, measured with fixed work of Octane programs (JIT build, x86-64, p
 
 A target just above what lives costs the most: the engine then collects all the time. Without a target, nothing here costs anything.
 
+### Fixed memory for a runtime
+
+On a small device the host can hand over one region, and the runtime never asks for more. Give [`JS_NewRuntime2()`](../api/runtime#JS_NewRuntime2) the functions of an allocator over that region:
+
+```c
+JSRuntime *rt = JS_NewRuntime2(&region_functions, &region);
+
+JS_SetNursery(rt, false);                       /* the nursery has memory of its own */
+JS_SetMemoryTarget(rt, size - size / 8);        /* so that it is collected before the region is full */
+JSContext *ctx = JS_NewContext(rt);
+```
+
+- Use a build of the stack VM without the JIT and WebAssembly. It asks the system for nothing. The other builds take a few KB, and machine code, from the system.
+- The runtime with one context takes about 230 KB (x86-64). Small objects are in pages of 4 KB, so an allocator that is good at blocks of that size is enough.
+- When the region is full, the engine collects everything, gives empty pages back and goes on. If what lives leaves no room, the handler is asked, and without one the script ends with an out of memory error. The runtime stays usable.
+
+[`tests/fixed-memory.c`](https://github.com/streetwriters/quickjs-turbo/blob/develop/tests/fixed-memory.c) has a complete allocator of about 100 lines.
+
 ## Hard limits and diagnostics
 
 ### Hard memory cap and GC threshold

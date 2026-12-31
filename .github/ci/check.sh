@@ -24,6 +24,8 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
     run "API, roots of the nurseries" env QJS_Y_CHECK=1 QJS_Y_AFTER=0 "$b/api-test$exe"
     run "regular expressions" "$b/lre-test$exe"
     run "memory target" memory_target
+    # in one region, and no request to the system from the VM for small devices
+    case $name in stack|stack-options) run "fixed memory" "$b/fixed-memory-test$exe" 1024 none;; *) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; esac
     run "waits of threads" "$b/qjs$exe" tests/atomics-wait-async.js
     [ $# != 0 ] || run "console" env TMPDIR="$b" sh tests/console.sh "$b/qjs$exe"
 }

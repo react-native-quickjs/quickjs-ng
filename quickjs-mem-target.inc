@@ -10,7 +10,9 @@
 static const uint8_t js_mem_stage_at[4] = { 0, 70, 85, 95 };
 #define JS_MEM_STAGE_BACK 5
 #define JS_MEM_LEAST ((size_t)64 << 10)         /* of a target, and of the growth between two collections */
-#define JS_MEM_RESERVE ((size_t)64 << 10)
+/* The reserve: blocks as large as an arena, so that they fit where one did. The last ones are for the error alone. */
+#define JS_MEM_RESERVE 16
+#define JS_MEM_RESERVE_LAST 4
 
 /* What counts towards the target: what the engine has allocated, with the array buffers that are its own and the chunks of the nursery; machine code;
    the memories of WebAssembly that no other thread shares; and what the host said it has for the runtime (JS_AdjustExternalMemory). */
@@ -114,30 +116,58 @@ static void js_memory_enter(JSRuntime *rt, int stage)
 
 /* ---- the host is asked ---- */
 
-/* The block that is given back when the system has no more, so that there is memory for the error and for what is done after it */
+/* What is given back when the system (or the host's allocator) has no more: to go on until the collector may run, and for the error and what is done after it */
 static no_inline void js_memory_reserve(JSRuntime *rt)
 {
-    if (rt->mem.reserve == NULL)
-        rt->mem.reserve = rt->mf.js_malloc(rt->malloc_state.opaque, JS_MEM_RESERVE);
-    rt->mem.reserve_due = rt->mem.reserve == NULL;
+    while (rt->mem.reserve_n < JS_MEM_RESERVE) {
+        void **b = js_table_malloc(rt, JS_ARENA_SIZE);
+
+        if (b == NULL)
+            break;
+        *b = rt->mem.reserve;
+        rt->mem.reserve = b;
+        rt->mem.reserve_n++;
+    }
+    rt->mem.reserve_due = rt->mem.reserve_n < JS_MEM_RESERVE;
+}
+
+static void js_memory_reserve_give(JSRuntime *rt, uint32_t left)
+{
+    while (rt->mem.reserve_n > left) {
+        void **b = rt->mem.reserve;
+
+        rt->mem.reserve = *b;
+        rt->mem.reserve_n--;
+        rt->mem.reserve_due = true;
+        js_table_free(rt, b);
+    }
 }
 
 static void js_memory_reserve_drop(JSRuntime *rt)
 {
-    if (rt->mem.reserve != NULL)
-        rt->mf.js_free(rt->malloc_state.opaque, rt->mem.reserve);
-    rt->mem.reserve = NULL;
+    js_memory_reserve_give(rt, 0);
     rt->mem.reserve_due = false;
 }
 
-/* The system has no memory. */
+/* The system has no memory for a request, not even after js_memory_gives. */
 static no_inline void *js_memory_none(JSRuntime *rt)
 {
-    if (rt->mem.reserve != NULL) {
-        js_memory_reserve_drop(rt);
-        rt->mem.reserve_due = true;
-    }
+    js_memory_reserve_give(rt, 0);
     return NULL;
+}
+
+/* The system has no memory: true when some of the reserve is there for it now. The collector is asked at the next place where it may run (js_memory_was_out). */
+static no_inline bool js_memory_gives(JSRuntime *rt)
+{
+    if (rt->mem.reserve_n <= JS_MEM_RESERVE_LAST || rt->mem.stopping || rt->malloc_gc_threshold >= (SIZE_MAX >> 3))
+        return false;
+    js_memory_reserve_give(rt, JS_MEM_RESERVE_LAST);
+    rt->mem.out = true;
+    rt->malloc_gc_threshold = 0;
+#if QJS_DRC
+    rt->drc_malloc_mark = 0;
+#endif
+    return true;
 }
 
 /* `more` bytes do not fit under the target or, else, under the limit, which is *limit. Whether they do after the host was asked. */
@@ -250,6 +280,28 @@ static bool js_memory_look_off(JSRuntime *rt)
         ;
 }
 
+/* The system had no memory (js_memory_gives). Pages that are empty after a collection go back to it, and the reserve is taken again. If there is not even that,
+   the host is asked to free something, and else the script ends. */
+static void js_memory_was_out(JSRuntime *rt, bool ended)
+{
+    size_t limit = rt->malloc_state.malloc_limit, size;
+
+    js_memory_collect(rt, ended, true);
+    js_memory_reserve(rt);
+    if (rt->mem.reserve_n <= JS_MEM_RESERVE_LAST) {
+        if (js_memory_ask(rt, &limit, 0, false))
+            js_memory_reserve(rt);
+        if (rt->mem.reserve_n <= JS_MEM_RESERVE_LAST)
+            js_memory_stop(rt);
+    }
+    rt->mem.out = false;
+    size = rt->malloc_state.malloc_size;
+    rt->malloc_gc_threshold = size + max_int64(size >> 3, rt->mem.step);
+#if QJS_DRC
+    js_drc_rearm_malloc_mark(rt);
+#endif
+}
+
 /* The collector was asked, or has been at work: is it time for another stage? From the second one on all is collected first. `ended`: that has just been done. */
 static no_inline void js_memory_look(JSRuntime *rt, bool ended)
 {
@@ -258,8 +310,16 @@ static no_inline void js_memory_look(JSRuntime *rt, bool ended)
     if (js_memory_look_off(rt))
         return;
     rt->mem.looking = true;
-    if (rt->mem.reserve_due)
+    if (rt->mem.out) {
+        js_memory_was_out(rt, ended);
+        ended = true;
+    } else if (rt->mem.reserve_due) {
         js_memory_reserve(rt);
+    }
+    if (rt->mem.target == 0) {
+        rt->mem.looking = false;
+        return;
+    }
     stage = js_memory_stage_of(rt, js_memory_used(rt));
 #if QJS_ENV_VARS
     if (js_env("QJS_MEM_SAY") != NULL)

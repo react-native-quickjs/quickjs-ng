@@ -1453,6 +1453,8 @@ struct JSRuntime {
         bool stopping;          /* the script is to end: malloc_limit is 1, and was limit_was */
         bool asking;            /* the handler runs */
         bool reserve_due;       /* the reserve was given back */
+        bool out;               /* the system had no more: all is to be collected (js_memory_gives) */
+        uint8_t reserve_n;
         void *reserve;
         size_t limit_was;
         size_t last_at;         /* all is collected again when so much is in use */
@@ -4905,6 +4907,18 @@ JSValue JS_DupValueRT(JSRuntime *rt, JSValueConst v)
 }
 
 static no_inline bool js_limit_moves(JSRuntime *rt, size_t size);
+/* Memory for the tables of the collector: from the host's functions, and in no count of what the program has. The collector goes on without. */
+static inline void *js_table_calloc(JSRuntime *rt, size_t count, size_t size) { return rt->mf.js_calloc(rt->malloc_state.opaque, count, size); }
+static inline void *js_table_malloc(JSRuntime *rt, size_t size) { return rt->mf.js_malloc(rt->malloc_state.opaque, size); }
+static inline void *js_table_realloc(JSRuntime *rt, void *p, size_t size)
+{
+    return p != NULL ? rt->mf.js_realloc(rt->malloc_state.opaque, p, size) : js_table_malloc(rt, size);
+}
+static inline void js_table_free(JSRuntime *rt, void *p)
+{
+    if (p != NULL)
+        rt->mf.js_free(rt->malloc_state.opaque, p);
+}
 #if QJS_EMBED
 static bool js_embed_limit_moves(JSRuntime *rt, size_t size);
 #endif
@@ -4914,6 +4928,7 @@ static void js_memory_stopped(JSRuntime *rt);
 static void js_memory_reserve(JSRuntime *rt);
 static void js_memory_reserve_drop(JSRuntime *rt);
 static void *js_memory_none(JSRuntime *rt);
+static bool js_memory_gives(JSRuntime *rt);
 static bool js_memory_room(JSRuntime *rt, size_t size);
 #if QJS_JIT
 static void js_jit_memory_tight(JSRuntime *rt, bool tight);
@@ -5138,7 +5153,7 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
     uint32_t runs = rt->gc_runs;
 
     js_trigger_gc_now(rt, size);
-    if (unlikely(rt->mem.target != 0))
+    if (unlikely(rt->mem.target != 0 || rt->mem.out))
         js_memory_look(rt, rt->gc_runs != runs);
 }
 
@@ -6134,6 +6149,8 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
     }
 
     ptr = js_arena_calloc(rt, count, size);
+    if (unlikely(!ptr) && js_memory_gives(rt))
+        ptr = js_arena_calloc(rt, count, size);
     if (!ptr)
         return js_memory_none(rt);
 
@@ -6196,6 +6213,8 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
             b->enrolled = 0;
         } else {
             ptr = js_arena_pop(rt, block_size_idx, block_size);
+            if (unlikely(!ptr) && js_memory_gives(rt))
+                ptr = js_arena_pop(rt, block_size_idx, block_size);
             if (!ptr)
                 return js_memory_none(rt);
         }
@@ -6207,6 +6226,8 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
     }
 
     ptr = js_arena_malloc(rt, size);
+    if (unlikely(!ptr) && js_memory_gives(rt))
+        ptr = js_arena_malloc(rt, size);
     if (!ptr)
         return js_memory_none(rt);
 
@@ -6314,7 +6335,13 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
         ptr = js_arena_realloc(rt, ptr, size);
     } else
 #endif
-    ptr = js_arena_realloc(rt, ptr, size);
+    {
+        void *was = ptr;
+
+        ptr = js_arena_realloc(rt, was, size);
+        if (unlikely(!ptr) && js_memory_gives(rt))
+            ptr = js_arena_realloc(rt, was, size);
+    }
     if (!ptr)
         return js_memory_none(rt);
 
@@ -6691,9 +6718,6 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     rt->gc_yield_ok = true;
     rt->drc_pace.lim = js_drc_minlim;
     rt->drc_pace.next_wait = 16;
-#if QJS_DRC
-    y_nursery_new(rt);
-#endif
     init_list_head(&rt->gc_notrace_list);
     rt->gc_notrace_ok = 1;
     init_list_head(&rt->gc_zero_ref_count_list);
@@ -8224,10 +8248,9 @@ int JS_SetNursery(JSRuntime *rt, bool on)
 {
     if (!list_empty(&rt->context_list))
         return -1;
+    rt->nursery_off = !on;
     if (!on)
         y_nursery_free(rt);
-    else if (rt->nursery == NULL)
-        y_nursery_new(rt);
     return 0;
 }
 /* So many of its cells are free that new objects are made in them. */
@@ -9014,13 +9037,13 @@ void JS_FreeRuntime(JSRuntime *rt)
 #if QJS_REGVM
     js_free_retired_programs(rt); /* there may have been no memory to reconcile */
 #endif
-    __builtin_free(rt->ss_vec);
-    __builtin_free(rt->gcp.dead);
-    __builtin_free(rt->gcp.part);
-    __builtin_free(rt->gcp.hold);
+    js_table_free(rt, rt->ss_vec);
+    js_table_free(rt, rt->gcp.dead);
+    js_table_free(rt, rt->gcp.part);
+    js_table_free(rt, rt->gcp.hold);
     gcp_table_free(rt);
-    __builtin_free(rt->ss_sw);
-    __builtin_free(rt->ss_hash);
+    js_table_free(rt, rt->ss_sw);
+    js_table_free(rt, rt->ss_hash);
     if (rt->zct)
         rt->mf.js_free(rt->malloc_state.opaque, rt->zct); /* raw realloc pair */
     if (rt->zpark)
@@ -9208,8 +9231,8 @@ void JS_FreeRuntime(JSRuntime *rt)
     js_free_rt(rt, rt->weak_tab.key);
     js_free_rt(rt, rt->weak_tab.head);
     js_free_rt(rt, rt->shape_hash);
-    __builtin_free(rt->young.set);
-    __builtin_free(rt->young.stk);
+    js_table_free(rt, rt->young.set);
+    js_table_free(rt, rt->young.stk);
 #if !JS_MEGA_DISABLE
     js_free_rt(rt, rt->mega_cache);
     js_free_rt(rt, rt->put_add_cache);
@@ -9302,6 +9325,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     JSContext *ctx;
     int i;
 
+#if QJS_DRC
+    if (rt->nursery == NULL && !rt->nursery_off)
+        y_nursery_new(rt);
+#endif
     ctx = js_mallocz_rt(rt, sizeof(JSContext));
     if (!ctx)
         return NULL;
@@ -12651,7 +12678,7 @@ static no_inline int string_buffer_realloc(StringBuffer *s, int new_len, int c)
     new_size_bytes = sizeof(JSString) + ((size_t)new_size << s->is_wide_char) + 1 - s->is_wide_char;
     new_str = s->spare ? string_buffer_move(s, new_size, false) : js_realloc_rt(s->ctx->rt, s->str, new_size_bytes);
     if (!new_str) {
-        bool thrown = s->spare != NULL;
+        bool thrown = s->spare;
 
         string_buffer_set_error(s);
         if (!thrown)
@@ -18370,12 +18397,13 @@ static _Thread_local int ss_on = -1;
 static _Thread_local JSValue *ss_vec; static _Thread_local uint32_t ss_n, ss_cap;
 /* A table of the scan could not grow: the scan is incomplete, and js_drc_pin gives up. */
 static _Thread_local bool ss_failed;
+static _Thread_local JSRuntime *ss_rt;     /* whose tables they are */
 /* counts a reference to `v` and lists it for the unpin */
 static inline void ss_pin(JSValue v)
 {
     if (unlikely(ss_n >= ss_cap)) {
         uint32_t cap = ss_cap ? ss_cap * 2 : 4096;
-        JSValue *t = __builtin_realloc(ss_vec, cap * sizeof(JSValue));
+        JSValue *t = js_table_realloc(ss_rt, ss_vec, cap * sizeof(JSValue));
         if (!t) {
             ss_failed = true;
             return;
@@ -18410,10 +18438,11 @@ static _Thread_local SSHash *ss_hash;
 /* The tables stay with the runtime between two scans: the thread it runs on may be another one then, or have ended. */
 static void ss_take_tables(JSRuntime *rt)
 {
+    ss_rt = rt;
     ss_vec = rt->ss_vec; ss_cap = rt->ss_cap; ss_n = 0;
     ss_sw = rt->ss_sw; ss_sw_cap = rt->ss_sw_cap; ss_sw_n = 0; ss_sw_sorted = 0;
     if (unlikely(!rt->ss_hash))
-        rt->ss_hash = __builtin_calloc(1, sizeof(SSHash));
+        rt->ss_hash = js_table_calloc(rt, 1, sizeof(SSHash));
     ss_hash = rt->ss_hash;
 }
 static void ss_leave_tables(JSRuntime *rt)
@@ -19501,7 +19530,7 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     }
     if (unlikely(rt->gc_last || js_gc_last_chance(rt)) && !rt->gcp.ending)
         js_gc_in_one(rt);
-    if (unlikely(rt->mem.target != 0))
+    if (unlikely(rt->mem.target != 0 || rt->mem.out))
         js_memory_look(rt, false);
 }
 /* One that is due anyway: it does as much as three pieces, for it is a stop in any case and what it empties the nursery for is paid already. */
@@ -20845,7 +20874,7 @@ gc_young_edges(JSRuntime *rt, JSObject *o, int mode, size_t *sp)
 #define GC_YOUNG_PF 8
 
 /* Room for `need` objects in a table of gc_young. Without memory the table stays as it is and the result is false. */
-static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
+static bool gc_young_room(JSRuntime *rt, JSObject ***t, size_t *cap, size_t need)
 {
     size_t c = *cap ? *cap : 4096;
     JSObject **p;
@@ -20854,7 +20883,7 @@ static bool gc_young_room(JSObject ***t, size_t *cap, size_t need)
         return true;
     while (c < need)
         c *= 2;
-    p = __builtin_realloc(*t, c * sizeof(JSObject *));
+    p = js_table_realloc(rt, *t, c * sizeof(JSObject *));
     if (!p)
         return false;
     *t = p;
@@ -20890,7 +20919,7 @@ static void gc_young(JSRuntime *rt)
         if (o->has_weak_ref || (o->class_id != JS_CLASS_OBJECT && o->class_id != JS_CLASS_ARRAY))
             continue;
         /* each member is on the stack once at most, so both have their room before a count changes */
-        if (!gc_young_room(&rt->young.set, &rt->young.cap, rt->young.n + 1) || !gc_young_room(&rt->young.stk, &rt->young.stk_cap, rt->young.n + 1)) {
+        if (!gc_young_room(rt, &rt->young.set, &rt->young.cap, rt->young.n + 1) || !gc_young_room(rt, &rt->young.stk, &rt->young.stk_cap, rt->young.n + 1)) {
             while (rt->young.n)
                 rt->young.set[--rt->young.n]->gc_young = 0;
             return;
@@ -21339,7 +21368,7 @@ void JS_RunGC(JSRuntime *rt)
     due = after + (after >> 1 > rt->mem.step ? after >> 1 : rt->mem.step);
     if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
         rt->malloc_gc_threshold = due;
-    if (unlikely(rt->mem.target != 0))
+    if (unlikely(rt->mem.target != 0 || rt->mem.out))
         js_memory_look(rt, true);
 }
 
@@ -21533,8 +21562,16 @@ static void compute_jsstring_size(JSString *str, JSMemoryUsage_helper *hp)
         JSString *whole = js_string_whole(str);
 
         hp->str_count += 1 / s_ref_count;
-        hp->str_size += ((sizeof(*str) + (str->len << str->is_wide_char) +
-                          1 - str->is_wide_char) / s_ref_count);
+        hp->str_size += sizeof(*str) / s_ref_count;
+        if (str->kind == JS_STRING_KIND_SLICE) {
+            hp->str_size += sizeof(JSStringSlice) / s_ref_count;
+            part = JS_REF_COUNT(whole);     /* its share of the characters */
+            str = whole;
+        }
+        if (str->kind == JS_STRING_KIND_INDIRECT)
+            hp->str_size += sizeof(JSStringAway) / s_ref_count;     /* the characters are the host's */
+        else
+            hp->str_size += (((size_t)str->len << str->is_wide_char) + 1 - str->is_wide_char) / s_ref_count / part;
     }
 }
 
@@ -69989,6 +70026,7 @@ static int update_var_htab(JSContext *ctx, JSFunctionDef *fd)
     fd->vars_htab = p;
     k = 0;
 insert:
+    m = fd->var_count + fd->var_count/5;
     m = UINT32_MAX >> clz32(m);
     do {
         i = var_htab_hash(fd->vars[k].var_name, fd->vars[k].scope_level != 0);
@@ -128823,12 +128861,14 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
         return JS_EXCEPTION;
     }
 
-    ret = js_new_string8_len(ctx, (void *)&re_bytecode_buf,
-                             sizeof(re_bytecode_buf));
-    if (JS_IsException(ret)) {
-        js_free(ctx, re_bytecode_buf);
-    } else {
-        JSString *p = JS_VALUE_GET_STRING(ret);
+    {
+        JSString *p = js_alloc_string(ctx, sizeof(JSStringAway) / 2, 1);
+
+        if (p == NULL) {
+            js_free(ctx, re_bytecode_buf);
+            return JS_EXCEPTION;
+        }
+        p->is_wide_char = 0;
         p->kind = JS_STRING_KIND_INDIRECT;
         p->len = re_bytecode_len;
         *(JSStringAway *)&p[1] = (JSStringAway){ re_bytecode_buf, js_free_chars, NULL };
@@ -134597,9 +134637,6 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val,
             return obj;
         if (!jp->is_wide_char && jp->kind != JS_STRING_KIND_INDIRECT && str8(jp)[jp->len] == 0) {
             JSValue exc;
-            obj = json_fast_parse(ctx, (const char *)str8(jp), jp->len, true, NULL);
-            if (!JS_IsUninitialized(obj))
-                return obj;
             obj = JS_ParseJSON_internal2(ctx, (const char *)str8(jp), jp->len, "<input>", NULL, true);
             if (!JS_IsException(obj))
                 return obj;

@@ -187,7 +187,7 @@ static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p)
     JS_REF_COUNT(p)++;
     if (unlikely(rt->gcp.hold_n == rt->gcp.hold_cap)) {
         uint32_t cap = rt->gcp.hold_cap ? rt->gcp.hold_cap * 2 : 1024;
-        JSGCObjectHeader **t = __builtin_realloc(rt->gcp.hold, cap * sizeof(*t));
+        JSGCObjectHeader **t = js_table_realloc(rt, rt->gcp.hold, cap * sizeof(*t));
 
         if (t == NULL)
             return;                 /* no memory: it stays */
@@ -533,16 +533,26 @@ static void gcp_stats(JSRuntime *rt)
 /* A part of the table has its own pages, so that its memory goes back to the system at once: malloc would keep it from there. Not when a sanitizer is to see who
    writes behind it. */
 #if JS_HAVE_MMAP && !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
-static GCMember *gcp_seg_new(void)
+static GCMember *gcp_seg_new(JSRuntime *rt)
 {
-    void *p = mmap(NULL, sizeof(GCMember) << GCP_SEG_BITS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p;
+
+    if (unlikely(rt->mf.js_malloc != js_def_malloc))      /* the memory is the host's to give */
+        return js_table_malloc(rt, sizeof(GCMember) << GCP_SEG_BITS);
+    p = mmap(NULL, sizeof(GCMember) << GCP_SEG_BITS, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
     return p == MAP_FAILED ? NULL : p;
 }
-static void gcp_seg_free(GCMember *seg) { munmap(seg, sizeof(GCMember) << GCP_SEG_BITS); }
+static void gcp_seg_free(JSRuntime *rt, GCMember *seg)
+{
+    if (unlikely(rt->mf.js_malloc != js_def_malloc))
+        js_table_free(rt, seg);
+    else
+        munmap(seg, sizeof(GCMember) << GCP_SEG_BITS);
+}
 #else
-static GCMember *gcp_seg_new(void) { return __builtin_malloc(sizeof(GCMember) << GCP_SEG_BITS); }
-static void gcp_seg_free(GCMember *seg) { __builtin_free(seg); }
+static GCMember *gcp_seg_new(JSRuntime *rt) { return js_table_malloc(rt, sizeof(GCMember) << GCP_SEG_BITS); }
+static void gcp_seg_free(JSRuntime *rt, GCMember *seg) { js_table_free(rt, seg); }
 #endif
 
 /* Room for more objects in the table: so many can follow at the pointer. */
@@ -551,14 +561,14 @@ static GCMember *gcp_room(JSRuntime *rt, uint32_t *count)
     uint32_t i = rt->gcp.n, s = i >> GCP_SEG_BITS;
 
     if (s == rt->gcp.nseg) {
-        GCMember **seg = s == rt->gcp.cseg ? __builtin_realloc(rt->gcp.seg, (s * 2 + 16) * sizeof(*seg)) : rt->gcp.seg;
+        GCMember **seg = s == rt->gcp.cseg ? js_table_realloc(rt, rt->gcp.seg, (s * 2 + 16) * sizeof(*seg)) : rt->gcp.seg;
 
         if (seg == NULL)
             return NULL;
         if (s == rt->gcp.cseg)
             rt->gcp.cseg = s * 2 + 16;
         rt->gcp.seg = seg;
-        if ((seg[s] = gcp_seg_new()) == NULL)
+        if ((seg[s] = gcp_seg_new(rt)) == NULL)
             return NULL;
         rt->gcp.nseg++;
     }
@@ -728,8 +738,8 @@ static void gcp_free(JSRuntime *rt)
 static void gcp_table_free(JSRuntime *rt)
 {
     while (rt->gcp.nseg != 0)
-        gcp_seg_free(rt->gcp.seg[--rt->gcp.nseg]);
-    __builtin_free(rt->gcp.seg);
+        gcp_seg_free(rt, rt->gcp.seg[--rt->gcp.nseg]);
+    js_table_free(rt, rt->gcp.seg);
     rt->gcp.seg = NULL;
     rt->gcp.cseg = 0;
 }
@@ -1076,7 +1086,7 @@ static bool gcp_dead_add(JSRuntime *rt, JSValue v)
 {
     if (rt->gcp.dead_n == rt->gcp.dead_cap) {
         uint32_t cap = rt->gcp.dead_cap ? rt->gcp.dead_cap * 2 : 1024;
-        JSValue *t = __builtin_realloc(rt->gcp.dead, cap * sizeof(*t));
+        JSValue *t = js_table_realloc(rt, rt->gcp.dead, cap * sizeof(*t));
 
         if (t == NULL)
             return false;
@@ -1101,7 +1111,7 @@ static bool gcp_tree_wait(JSRuntime *rt, const JSFreeNode *stk, int n, JSObject 
 
     if (rt->gcp.part_n + (uint32_t)n + 1 > rt->gcp.part_cap) {
         uint32_t cap = rt->gcp.part_cap * 2 + (uint32_t)n + 64;
-        JSFreeNode *t = __builtin_realloc(rt->gcp.part, cap * sizeof(*t));
+        JSFreeNode *t = js_table_realloc(rt, rt->gcp.part, cap * sizeof(*t));
 
         if (t == NULL)
             return false;
@@ -1555,17 +1565,17 @@ static int gcp_when(JSRuntime *rt)
 static void gcp_lists_rest(JSRuntime *rt)
 {
     if (rt->gcp.hold_n == 0) {
-        __builtin_free(rt->gcp.hold);
+        js_table_free(rt, rt->gcp.hold);
         rt->gcp.hold = NULL;
         rt->gcp.hold_cap = 0;
     }
     if (rt->gcp.dead_n == 0) {
-        __builtin_free(rt->gcp.dead);
+        js_table_free(rt, rt->gcp.dead);
         rt->gcp.dead = NULL;
         rt->gcp.dead_cap = 0;
     }
     if (rt->gcp.part_n == 0) {
-        __builtin_free(rt->gcp.part);
+        js_table_free(rt, rt->gcp.part);
         rt->gcp.part = NULL;
         rt->gcp.part_cap = 0;
     }
