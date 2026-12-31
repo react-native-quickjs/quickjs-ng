@@ -3329,6 +3329,23 @@ typedef struct JSShapeProperty {
     JSAtom atom; /* JS_ATOM_NULL = free property entry */
 } JSShapeProperty;
 
+typedef struct JSShapeNames {
+    /* Set to the runtime's noenum_gen + 1 when a for-in found no enumerable string-keyed
+       property among the noenum_count properties here; the verdict holds while both stay
+       equal (an in-place add moves the count, an enumerable-bit change moves the runtime's
+       generation, a copy of the shape into a new block clears the stamp). */
+    uint32_t noenum_gen;
+    int noenum_count;
+    /* Object.keys of an object with this shape: its enumerable string keys in order, the atoms' own strings, borrowed from the
+       shape's entries. Valid while keys_gen is the runtime's noenum_gen + 1 and keys_count the prop_count (an add moves the count, an
+       enumerable-bit change the generation); a delete or a compaction sets keys_count to -1. */
+    uint32_t keys_gen;
+    int keys_count;
+    int n; /* keys here */
+    int cap;
+    JSString *keys[];
+} JSShapeNames;
+
 struct JSShape {
     /* hash table of size hash_mask + 1 before the start of the
        structure (see prop_hash_end()). */
@@ -3343,10 +3360,10 @@ struct JSShape {
     uint8_t has_index;
     /* Of objects whose class answers for names itself, as a proxy does. They share shapes only among themselves: that an ordinary object with a shape
        does not have a name would not be true of them. */
-    uint8_t apart;
+    uint8_t apart : 1;
+    uint8_t y_waits : 1; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
-    struct JSShape *y_next; /* the next of those that wait for the nursery's collection to be freed (js_shape_wait) */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -3356,20 +3373,7 @@ struct JSShape {
     JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
     JSShape *parent; /* strong reference to the shape this one was derived from */
     JSObject *proto;
-    /* Set to the runtime's noenum_gen + 1 when a for-in found no enumerable string-keyed
-       property among the noenum_count properties here; the verdict holds while both stay
-       equal (an in-place add moves the count, an enumerable-bit change moves the runtime's
-       generation, a copy into a new block clears the stamp). */
-    uint32_t noenum_gen;
-    int noenum_count;
-    /* Object.keys of an object with this shape: its enumerable string keys in order, the atoms' own strings, borrowed from the
-       shape's entries (js_malloc'd array, owned by the shape). Valid while ekeys_gen is the runtime's noenum_gen + 1 and
-       ekeys_count the prop_count (an add moves the count, an enumerable-bit change the generation); a delete or a compaction
-       sets ekeys_count to -1. A copy of the struct into a new block keeps the array, a clone starts without one. */
-    JSString **ekeys;
-    int ekeys_n;
-    int ekeys_count;
-    uint32_t ekeys_gen;
+    JSShapeNames *names; /* what for-in and Object.keys found out, or NULL: few shapes are ever asked */
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
 
@@ -7485,8 +7489,10 @@ typedef struct YNursery {
     uint16_t long_site[Y_NLONG];    /* the allocation sites of long arrays */
     YChunk **nurs;              /* the chunks new cells come from */
     uint32_t nurs_n, nurs_cap, nurs_cells;
-    JSShape *shapes;            /* that wait for the nursery to be empty (js_shape_wait), and how many */
-    uint32_t shapes_n;
+    JSShape **shapes;           /* that wait for the nursery to be empty (js_shape_wait) */
+    uint32_t shapes_n, shapes_cap;
+    JSShape *shapes_plain;      /* those there was no memory for in `shapes`, and are not in the table of shapes; */
+    bool shapes_lost;           /* there are such that are in it, and have y_waits */
     uint32_t max;               /* how many before a collection; grows to Y_NURSERY_LIMIT */
     YChunk *pool;               /* empty chunks, linked by `scan` */
     uint32_t pool_n, owned;     /* how many those are, and all chunks of this nursery */
@@ -14105,12 +14111,9 @@ static inline JSShape *js_new_shape_nohash(JSContext *ctx, JSObject *proto,
     sh->stub_named = 0;
     sh->y_let_go = 0;
     sh->looks = 0;
-    sh->y_next = NULL;
+    sh->y_waits = 0;
     sh->y_site = 0;
-    sh->noenum_gen = 0;
-    sh->ekeys = NULL;
-    sh->ekeys_n = 0;
-    sh->ekeys_count = -1;
+    sh->names = NULL;
     return sh;
 }
 
@@ -14201,12 +14204,11 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
     sh->y_site = 0;
     sh->y_let_go = 0;
     sh->looks = 0;
-    sh->y_next = NULL;
+    sh->y_waits = 0;
     sh->stub_named = 0;
     sh->looks = 0;
     sh->parent = NULL;
-    sh->ekeys = NULL;
-    sh->ekeys_count = -1;
+    sh->names = NULL;
     if (sh->proto) {
         js_dup(JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     }
@@ -14214,6 +14216,37 @@ static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
         JS_DupAtom(ctx, pr->atom);
     }
     return sh;
+}
+
+/* The block of a shape for what for-in and Object.keys find out about it, with room for `n` keys, or NULL when there is no memory for it. */
+static no_inline JSShapeNames *js_shape_names(JSRuntime *rt, JSShape *sh, int n)
+{
+    JSShapeNames *t = sh->names;
+
+    if (t != NULL && t->cap >= n)
+        return t;
+    t = js_realloc_rt(rt, t, sizeof(*t) + n * sizeof(t->keys[0]));
+    if (t == NULL)
+        return NULL;
+    if (sh->names == NULL) {
+        t->noenum_gen = t->keys_gen = 0;
+        t->keys_count = -1;
+        t->n = 0;
+    }
+    t->cap = n;
+    return sh->names = t;
+}
+
+/* Is it known that the shape has no enumerable property with a string for a name? */
+static inline bool js_shape_no_names(JSRuntime *rt, const JSShape *sh)
+{
+    return sh->names != NULL && sh->names->noenum_gen == rt->noenum_gen + 1 && sh->names->noenum_count == sh->prop_count;
+}
+
+/* Are the names Object.keys gives for the shape in its block? */
+static inline bool js_shape_has_keys(JSRuntime *rt, const JSShape *sh)
+{
+    return sh->names != NULL && sh->names->keys_count == sh->prop_count && sh->names->keys_gen == rt->noenum_gen + 1;
 }
 
 static JSShape *js_dup_shape(JSShape *sh)
@@ -14232,9 +14265,27 @@ static bool js_shape_wait(JSRuntime *rt, JSShape *sh)
     if (likely(yn == NULL || yn->nurs_n == 0))
         return false;
     JS_REF_COUNT(sh) = 1;
-    sh->y_next = yn->shapes;
-    yn->shapes = sh;
-    if (++yn->shapes_n == 4096) {
+    if (yn->shapes_n == yn->shapes_cap) {
+        const uint32_t cap = yn->shapes_cap ? 2 * yn->shapes_cap : 32;
+        JSShape **t = js_realloc_rt(rt, yn->shapes, cap * sizeof(*t));
+
+        if (t != NULL) {
+            yn->shapes = t;
+            yn->shapes_cap = cap;
+        }
+    }
+    if (yn->shapes_n < yn->shapes_cap) {
+        yn->shapes[yn->shapes_n++] = sh;
+    } else if (sh->is_hashed) {
+        sh->y_waits = 1;                /* js_shapes_waited looks for it in the table */
+        yn->shapes_lost = true;
+    } else {
+        sh->shape_hash_next = yn->shapes_plain;
+        yn->shapes_plain = sh;
+    }
+    /* no object edits it where it stands: it stays in the table, or out of it */
+    sh->y_let_go = (uint16_t)yn->epoch;
+    if (yn->shapes_n == 4096) {
         rt->zct_limit = 0;              /* enough of them: the next safepoint collects, also when nothing else waits for it */
         rt->zct_nobj++;
     }
@@ -14244,16 +14295,35 @@ static bool js_shape_wait(JSRuntime *rt, JSShape *sh)
 /* The nursery is empty: the shapes that waited for that lose the reference that kept them. */
 static void js_shapes_waited(JSRuntime *rt, YNursery *yn)
 {
-    JSShape *sh = yn->shapes;
+    JSShape *sh = yn->shapes_plain, *next;
+    uint32_t i;
 
-    yn->shapes = NULL;
+    /* those that lose their last reference here do not wait again: the nursery is empty */
+    for (i = 0; i < yn->shapes_n; i++)
+        js_free_shape(rt, yn->shapes[i]);
     yn->shapes_n = 0;
-    while (sh != NULL) {
-        JSShape *next = sh->y_next;
-
-        sh->y_next = NULL;
+    if (yn->shapes_cap > 64 || rt->nursery == NULL) {
+        js_free_rt(rt, yn->shapes);
+        yn->shapes = NULL;
+        yn->shapes_cap = 0;
+    }
+    yn->shapes_plain = NULL;
+    for (; sh != NULL; sh = next) {
+        next = sh->shape_hash_next;
         js_free_shape(rt, sh);
-        sh = next;
+    }
+    if (unlikely(yn->shapes_lost)) {
+        yn->shapes_lost = false;
+        for (i = 0; i < rt->shape_hash_size;) {
+            for (sh = rt->shape_hash[i]; sh != NULL && !sh->y_waits; sh = sh->shape_hash_next)
+                ;
+            if (sh == NULL) {
+                i++;
+            } else {                    /* others of its bucket may go with it: from the start again */
+                sh->y_waits = 0;
+                js_free_shape(rt, sh);
+            }
+        }
     }
 }
 
@@ -14392,8 +14462,7 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
         if (parent)
             js_free_shape(rt, parent);
     }
-    if (sh->ekeys)
-        js_free_rt(rt, sh->ekeys);
+    js_free_rt(rt, sh->names);
     js_free_rt(rt, get_alloc_from_shape(sh));
 }
 
@@ -15282,7 +15351,8 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
         JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
         JS_GC_NOTRACE(sh) = 0; /* shapes are never untraced */
-    sh->noenum_gen = 0;
+        if (sh->names)
+            sh->names->noenum_gen = 0;
         new_hash_mask = new_hash_size - 1;
         sh->prop_hash_mask = new_hash_mask;
         memcpy(get_shape_prop(sh), get_shape_prop(old_sh),
@@ -15360,8 +15430,10 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     JS_GC_TYPE(sh) = JS_GC_TYPE(old_sh);
     JS_GC_MARK(sh) = JS_GC_MARK(old_sh);
     JS_GC_NOTRACE(sh) = 0; /* shapes are never untraced */
-    sh->noenum_gen = 0;
-    sh->ekeys_count = -1;
+    if (sh->names) {
+        sh->names->noenum_gen = 0;
+        sh->names->keys_count = -1;
+    }
 
     /* set the new hash mask before prop_hash_end()/get_shape_prop() are used,
        as their locations depend on it in the merged-header layout */
@@ -19295,7 +19367,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
 #ifdef QJS_DRC_STATS
     list_for_each(el, &rt->gc_zero_ref_count_list) drc_st_freed++;
 #endif
-    if (rt->nursery != NULL && rt->nursery->shapes != NULL)
+    if (rt->nursery != NULL && (rt->nursery->shapes_n != 0 || rt->nursery->shapes_plain != NULL || rt->nursery->shapes_lost))
         js_shapes_waited(rt, rt->nursery);
     if (!list_empty(&rt->gc_zero_ref_count_list))
         free_zero_refcount(rt);
@@ -21806,6 +21878,8 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
             int hash_size = sh->prop_hash_mask + 1;
             s->shape_count++;
             s->shape_size += get_shape_size(hash_size, sh->prop_size);
+            if (sh->names != NULL)
+                s->shape_size += sizeof(*sh->names) + sh->names->cap * sizeof(sh->names->keys[0]);
         }
     }
 
@@ -25662,7 +25736,8 @@ static int delete_property(JSContext *ctx, JSObject *p, JSAtom atom)
                 prop_hash_end(sh)[-h1 - 1] = pr->hash_next;
             }
             sh->deleted_prop_count++;
-            sh->ekeys_count = -1;
+            if (sh->names)
+                sh->names->keys_count = -1;
             /* free the entry */
             pr1 = &p->prop[h - 1];
             free_property(ctx->rt, pr1, pr->flags);
@@ -35335,6 +35410,7 @@ static __attribute__((noinline)) int
 js_proto_has_enum_string_prop(JSContext *ctx, JSObject *p1)
 {
     JSShape *psh;
+    JSShapeNames *names;
     JSShapeProperty *pprs;
     int pi;
 
@@ -35348,7 +35424,7 @@ js_proto_has_enum_string_prop(JSContext *ctx, JSObject *p1)
     psh = p1->shape;
     JSRuntime *rt = ctx->rt;
 
-    if (psh->noenum_gen == rt->noenum_gen + 1 && psh->noenum_count == psh->prop_count)
+    if (js_shape_no_names(rt, psh))
         return 0;
     for (pi = 0, pprs = get_shape_prop(psh); pi < psh->prop_count; pi++, pprs++) {
         if (pprs->atom == JS_ATOM_NULL || !(pprs->flags & JS_PROP_ENUMERABLE))
@@ -35359,8 +35435,11 @@ js_proto_has_enum_string_prop(JSContext *ctx, JSObject *p1)
             rt->atom_array[pprs->atom]->atom_type == JS_ATOM_TYPE_STRING)
             return 1;
     }
-    psh->noenum_gen = rt->noenum_gen + 1;
-    psh->noenum_count = psh->prop_count;
+    names = js_shape_names(rt, psh, 0);
+    if (names != NULL) {
+        names->noenum_gen = rt->noenum_gen + 1;
+        names->noenum_count = psh->prop_count;
+    }
     return 0;
 }
 
@@ -114410,7 +114489,7 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
     if (p->is_exotic || kind == JS_ITERATOR_KIND_KEY)
         return JS_UNINITIALIZED;
     /* the shape was found to have no names that are array indexes */
-    named = sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1;
+    named = js_shape_has_keys(ctx->rt, sh);
     if (!named && kind == JS_ITERATOR_KIND_KEY_AND_VALUE && sh->is_hashed && sh->prop_count != 0) {
         /* Object.keys leaves them there */
         JSValueConst o = JS_MKPTR(JS_TAG_OBJECT, p);
@@ -114419,7 +114498,7 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
         if (JS_IsException(r))
             return r;
         JS_FreeValue(ctx, r);
-        named = sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1;
+        named = js_shape_has_keys(ctx->rt, sh);
     }
     for (i = 0, prs = get_shape_prop(sh); i < sh->prop_count; i++, prs++) {
         if (prs->atom == JS_ATOM_NULL || !(prs->flags & JS_PROP_ENUMERABLE) || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING)
@@ -114439,9 +114518,9 @@ static JSValue js_own_list(JSContext *ctx, JSObject *p, int kind)
         uint32_t k = JS_VALUE_GET_INT(t[i]);
 
         pair[1] = p->prop[k].u.value;
-        if (named && sh->ekeys_n == n) {
+        if (named && sh->names->n == n) {
             /* the shape has the names as strings */
-            pair[0] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[i]);
+            pair[0] = JS_MKPTR(JS_TAG_STRING, sh->names->keys[i]);
             t[i] = js_create_array(ctx, 2, vc(pair));
         } else {
             pair[0] = JS_AtomToValue(ctx, get_shape_prop(sh)[k].atom);
@@ -114492,15 +114571,15 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
         /* one walk of the shape into an array sized for every live property; the length is then
            cut to the keys that qualified. Allocation runs no JavaScript: the shape is still
            the one walked. */
-        if (sh->ekeys_count == sh->prop_count && sh->ekeys_gen == ctx->rt->noenum_gen + 1) {
+        if (js_shape_has_keys(ctx->rt, sh)) {
             /* the shape's cached keys: copy them, nothing to look up */
-            uint32_t n = (uint32_t)sh->ekeys_n;
+            uint32_t n = (uint32_t)sh->names->n;
 #if QJS_REGVM && !QJS_PACKED_ARRAYS
             if (n <= 32) {
                 JSValue t[32];
 
                 for (j = 0; j < n; j++)
-                    t[j] = JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]);
+                    t[j] = JS_MKPTR(JS_TAG_STRING, sh->names->keys[j]);
                 r = js_young_list(ctx, (int)n, t);
                 if (JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED)
                     return r;
@@ -114511,7 +114590,7 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
                 return r;
             rp = JS_VALUE_GET_OBJ(r);
             for (j = 0; j < n; j++)
-                JS_ARR_VALS(rp)[j] = js_dup(JS_MKPTR(JS_TAG_STRING, sh->ekeys[j]));
+                JS_ARR_VALS(rp)[j] = js_dup(JS_MKPTR(JS_TAG_STRING, sh->names->keys[j]));
             return r;
         }
         if (cap == 0)
@@ -114537,17 +114616,14 @@ static JSValue js_object_keys(JSContext *ctx, JSValueConst this_val,
         }
         /* remember the keys on the shape (the allocation above ran no JavaScript: the shape is still the one walked) */
         if (j > 0 && sh == p->shape) {
-            JSString **ek = sh->ekeys;
-            if (ek == NULL || sh->ekeys_n < (int)j)
-                ek = js_realloc_rt(ctx->rt, sh->ekeys, sizeof(ek[0]) * j);
-            if (ek != NULL) {
+            JSShapeNames *names = js_shape_names(ctx->rt, sh, (int)j);
+            if (names != NULL) {
                 uint32_t k;
                 for (k = 0; k < j; k++)
-                    ek[k] = JS_VALUE_GET_STRING(JS_ARR_VALS(rp)[k]);
-                sh->ekeys = ek;
-                sh->ekeys_n = (int)j;
-                sh->ekeys_count = sh->prop_count;
-                sh->ekeys_gen = ctx->rt->noenum_gen + 1;
+                    names->keys[k] = JS_VALUE_GET_STRING(JS_ARR_VALS(rp)[k]);
+                names->n = (int)j;
+                names->keys_count = sh->prop_count;
+                names->keys_gen = ctx->rt->noenum_gen + 1;
             }
         }
         return r;

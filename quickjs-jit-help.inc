@@ -4219,7 +4219,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     if (p->class_id != JS_CLASS_OBJECT || p->fast_array || p->is_exotic || !sh->is_hashed || rt->pin_memo_shape[slot] != sh || !rt->pin_memo_ok[slot])
         return false;
     for (t = sh->proto; t != NULL; t = t->shape->proto)
-        if (t->is_exotic || t->shape->noenum_gen != rt->noenum_gen + 1 || t->shape->noenum_count != t->shape->prop_count)
+        if (t->is_exotic || !js_shape_no_names(rt, t->shape))
             return false;
     old = it->obj;
     it->obj = js_dup(o);
