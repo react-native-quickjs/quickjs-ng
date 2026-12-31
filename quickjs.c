@@ -700,26 +700,31 @@ typedef struct JSMallocBlockHeader {
 typedef struct JSObjHead {
     union {
         uint32_t word;
-        struct { uint32_t is_exotic : 1, fast_array : 1, holey : 1, is_prototype : 1, gv_watched : 1, shape_bits : 25, gc_notrace : 1, is_object : 1; };
+        struct { uint32_t is_exotic : 1, fast_array : 1, holey : 1, is_prototype : 1, gv_watched : 1, shape_bits : 25, in_zct : 1, is_object : 1; };
     };
     int ref_count;
 } JSObjHead;
 /* The rest, in a table at the start of the page or beside the chunk. All are 0 in a new ordinary object. A young cell that stayed has gc_old. */
 typedef struct JSObjSide {
-    uint16_t mark : 1, enrolled : 1, in_zct : 1, free_mark : 1, gc_old : 1, gc_young : 1, gc_live : 1, gc_pure : 1, gc_cut : 1, has_weak_ref : 1, is_kept : 1,
-        inextensible : 1, is_constructor : 1, is_HTMLDDA : 1, is_uncatchable_error : 1, values_inline : 1;
+    uint16_t mark : 1, enrolled : 1, gc_notrace : 1, free_mark : 1, gc_old : 1, gc_young : 1, gc_live : 1, gc_pure : 1, gc_cut : 1, has_weak_ref : 1, is_kept : 1,
+        inextensible : 1, is_constructor : 1, is_HTMLDDA : 1, is_uncatchable_error : 1;
 } JSObjSide;
 #define JS_HEAD_OBJECT 0x80000000u
 #define JS_HEAD_SHAPE  0x3fffffe0u
 typedef struct JSObjPage JSObjPage;
 #define OM_SPARES 16
 typedef struct JSObjMem {
+    void *cache[JS_ARENA_BLOCK_SIZE_COUNT];     /* free blocks that count as used in their pages, by size; the next one is where the object was */
+    uint32_t cache_n[JS_ARENA_BLOCK_SIZE_COUNT];
     struct list_head partial[JS_ARENA_BLOCK_SIZE_COUNT];        /* pages with a free block, by size */
     struct list_head regions;   /* OMRegion with a free page */
+    uint32_t n_regions;
 } JSObjMem;
 static inline JSObjSide *js_side(const void *p);
 static inline uint32_t js_obj_room(const void *p);
 static void *om_malloc(JSRuntime *rt, size_t size);
+static void *om_malloc_idx(JSRuntime *rt, unsigned int idx);
+static void om_cache_flush(JSRuntime *rt);
 static void js_obj_free(JSRuntime *rt, void *p);
 static size_t om_usable(const void *p);
 #endif
@@ -1704,6 +1709,7 @@ static int js_jit_on_poll(JSContext *ctx);
 static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj, JSValue *argv, int argc, int js);
 static void js_jit_invalidate(JSRuntime *rt, void *code);
 static void js_jit_shape_wants(JSRuntime *rt, JSShape *sh);
+static JSValue js_jit_new_object(JSContext *ctx, const struct JSFunctionBytecode *b, const uint8_t *ip);
 static void js_jit_lone_lost(struct JSFunctionBytecode *b);
 static void js_jit_flipped(JSRuntime *rt, JSObject *p, JSAtom atom);
 #if QJS_JIT_DEBUG
@@ -1917,10 +1923,10 @@ static inline void js_set_gc_type(void *p, unsigned int type)
     static inline bool js_get_##name(const void *p) { return js_is_obj(p) ? js_side(p)->field : js_rc(p)->field; } \
     static inline bool js_set_##name(void *p, bool v) { if (js_is_obj(p)) js_side(p)->field = v; else js_rc(p)->field = v; return v; }
 JS_BLOCK_BIT(mark, mark)
-JS_BLOCK_BIT(in_zct, in_zct)
+JS_BLOCK_BIT(notrace, gc_notrace)
 JS_BLOCK_BIT(enrolled, enrolled)
-static inline bool js_get_notrace(const void *p) { return js_is_obj(p) ? js_head(p)->gc_notrace : js_rc(p)->gc_notrace; }
-static inline bool js_set_notrace(void *p, bool v) { if (js_is_obj(p)) js_head(p)->gc_notrace = v; else js_rc(p)->gc_notrace = v; return v; }
+static inline bool js_get_in_zct(const void *p);
+static inline bool js_set_in_zct(void *p, bool v);
 #define JS_GC_MARK(p) js_get_mark(p)
 #define JS_GC_IN_ZCT(p) js_get_in_zct(p)
 #define JS_GC_ENROLLED(p) js_get_enrolled(p)
@@ -3494,6 +3500,7 @@ struct JSShape {
     uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
+    uint8_t is_dda; /* the one object that has it is_HTMLDDA */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -3681,11 +3688,26 @@ static inline JSObjSide *jo_t(const JSObject *p) { return js_side(p); }
 #define JO_T(p) jo_t(p)
 #define JS_EXTENSIBLE(p) (!JO_T(p)->inextensible)
 #define JS_SET_EXTENSIBLE(p, v) (JO_T(p)->inextensible = !(v))
+/* Compiled code makes functions and arrays without a look at the table: what it holds is zero for these. */
+#define JS_IS_CTOR(p) js_get_ctor(p)
+#define JS_SET_CTOR(p, v) js_set_ctor((p), (v))
+#define JS_SET_CTOR_NEW(p, v) ((void)0)        /* before a new function has its bytecode: the bit is zero, which is right */
+#define JS_VALUES_INSIDE(p) js_in_block((p), JS_ARR_RAW(p))
+#define JS_REFS_INSIDE(p) js_in_block((p), (p)->u.func.var_refs)
+#define JS_SET_VALUES_INSIDE(p, v) ((void)0)
+#define JS_SET_REFS_INSIDE(p, v) ((void)0)
 #else
 #define JO_W(p) (p)
 #define JO_T(p) (p)
 #define JS_EXTENSIBLE(p) (JO_T(p)->extensible)
 #define JS_SET_EXTENSIBLE(p, v) (JO_T(p)->extensible = (v))
+#define JS_IS_CTOR(p) (JO_T(p)->is_constructor)
+#define JS_SET_CTOR(p, v) (JO_T(p)->is_constructor = (v))
+#define JS_SET_CTOR_NEW(p, v) JS_SET_CTOR(p, v)
+#define JS_VALUES_INSIDE(p) (JO_T(p)->values_inline)
+#define JS_REFS_INSIDE(p) (JO_T(p)->values_inline)
+#define JS_SET_VALUES_INSIDE(p, v) (JO_T(p)->values_inline = (v))
+#define JS_SET_REFS_INSIDE(p, v) (JO_T(p)->values_inline = (v))
 #endif
 #if QJS_ONE_HEAD
 #define JS_ROOM(p) (JS_SHAPE(p)->class_id == JS_CLASS_OBJECT ? js_obj_room(p) : (uint32_t)JS_SHAPE(p)->room)
@@ -4873,7 +4895,12 @@ void qjs_y_note_slow(void *p);
 #define Y_YOUNG(p) ((int)JS_REF_COUNT(p) < 0) /* an unpromoted nursery cell */
 #endif
 #define Y_RCB 0x80000000u /* a young cell's count carries this bias until it is promoted: the sign bit marks it */
+#if QJS_ONE_HEAD
+#define Y_RCN(rc) ((int)((uint32_t)(rc) & (Y_RC_NOTED - 1)))
+#define Y_RC_NOTED 0x20000000u      /* of a young object that is on the list of roots: with it a count is above rc_noted */
+#else
 #define Y_RCN(rc) ((int)((uint32_t)(rc) - Y_RCB))
+#endif
 /* A linked unit without young-cell forms: the heap and compiled code never see a nursery cell. A counted reference promotes the cell, and the places a
    register-held cell reaches compiled code (a call into a compiled body, the return of a call) promote it. */
 static int y_formless;
@@ -6057,6 +6084,9 @@ static void js_blk_cache_flush(JSRuntime *rt)
         }
         s->cache_n[i] = 0;
     }
+#if QJS_ONE_HEAD
+    om_cache_flush(rt);
+#endif
 }
 
 /* After a collection: the cached blocks go back to their arenas when they are more than the allocations up to the next collection are
@@ -6091,6 +6121,11 @@ static void *om_mem_page(JSRuntime *rt)
     if (list_empty(&rt->obj_mem.regions)) {
         if (posix_memalign(&p, (size_t)2 << 20, (size_t)2 << 20))
             return NULL;
+#if JS_ARENA_REGIONS
+        if (rt->obj_mem.n_regions != 0)
+            madvise(p, (size_t)2 << 20, MADV_HUGEPAGE);     /* a small program takes no more than it uses */
+#endif
+        rt->obj_mem.n_regions++;
         g = p;
         g->free = NULL;
         g->n_fresh = 1;
@@ -6118,6 +6153,7 @@ static void om_mem_give(JSRuntime *rt, void *p)
     if (g->n_used == 0) {
         list_del(&g->link);
         free(g);
+        rt->obj_mem.n_regions--;
         return;
     }
     *(void **)p = g->free;
@@ -7827,9 +7863,18 @@ typedef struct YSide {
 } YSide;
 #define Y_SIDE_SZ (Y_REGION_SZ / 65536 * sizeof(YSide) + Y_BITS_SZ)
 #if QJS_ONE_HEAD
+/* With QJS_SIDE_SHIFT the place of an object's JSObjSide is told by its address alone, one for each 16 bytes, which takes a little more memory. */
+#ifndef QJS_SIDE_SHIFT
+#define QJS_SIDE_SHIFT 0
+#endif
 /* The JSObjSide of the cells, behind those */
 #define Y_BITS_STEP 8192
-#define Y_BITS_SZ (Y_REGION_SZ / 65536 * Y_BITS_STEP)
+#define Y_BITS_SZ (Y_REGION_SZ / 65536 * Y_BITS_STEP + Y_TAGS_SZ)
+/* And behind those the number of the site that made a plain object, while it is young: it may have got another shape since. The place follows from the address
+   of the object, by a constant that compiled code knows. */
+#define Y_TAGS_SZ (Y_REGION_SZ / 8)
+#define Y_TAGS_AT ((uint64_t)Y_BASE + Y_REGION_SZ + Y_OCC_SZ + Y_REGION_SZ / 65536 * (sizeof(YSide) + Y_BITS_STEP) - (uint64_t)Y_BASE / 8)
+#define Y_TAG_OF(p) (*(uint16_t *)(uintptr_t)(Y_TAGS_AT + ((uint64_t)(uintptr_t)(p) >> 3)))
 #define Y_BITS_OF(c) ((JSObjSide *)(uintptr_t)(Y_BASE + Y_REGION_SZ + Y_OCC_SZ + Y_REGION_SZ / 65536 * sizeof(YSide) + ((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536 * Y_BITS_STEP))
 #else
 #define Y_BITS_SZ 0
@@ -7937,7 +7982,7 @@ static void y_roots_compact(YNursery *yn);
 static inline uint32_t y_site_of(const void *p);
 #define Y_SITE_OF(p) y_site_of(p)
 #define Y_SITE_NONE(p) (js_is_obj(p) ? (void)(js_side(p)->gc_old = 0) : (void)(js_rc(p)->u.block_idx = Y_CHUNK_IDX))
-#define Y_SITE_SET(p, i) ((void)(i))    /* y_site_of finds it */
+#define Y_SITE_SET(p, i) (JS_CLASS((const JSObject *)(p)) == JS_CLASS_OBJECT ? (void)(Y_TAG_OF(p) = (uint16_t)(i)) : (void)0)  /* y_site_of finds that of the others */
 #define Y_SITE_KEEP(p) (js_is_obj(p) ? (void)(js_side(p)->gc_old = 1) : (void)(js_rc(p)->u.block_idx |= Y_KEPT))
 #define Y_NEW_HEAD(c, h) (*(uint64_t *)(c) = ((h) >> 32 << 32) | JS_HEAD_OBJECT)
 #else
@@ -8160,6 +8205,10 @@ static inline uint32_t y_site_of(const void *p)
     if (!js_is_obj(p))
         return js_rc(p)->u.block_idx;
     if (JS_CLASS((const JSObject *)p) == JS_CLASS_OBJECT) {
+        site = Y_TAG_OF(p);
+    } else if (JS_CLASS((const JSObject *)p) == JS_CLASS_BYTECODE_FUNCTION) {
+        site = ((const JSObject *)p)->u.func.function_bytecode->y_site;
+    } else if (JS_CLASS((const JSObject *)p) != JS_CLASS_ARRAY) {
         site = JS_SHAPE(p)->y_site;
     } else {
         const YChunk *c = Y_CHUNK_OF(p);
@@ -8384,7 +8433,10 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
                 for (t = 0; t < j - i && t < 8; t++)
                     __builtin_prefetch(p + (size_t)t * k->stride, 1);
 #if QJS_ONE_HEAD
-                memset(Y_BITS_OF(c) + i, 0, (j - i) * sizeof(JSObjSide));
+                if (QJS_SIDE_SHIFT)
+                    memset(Y_BITS_OF(c) + ((size_t)(p + 8 - (uint8_t *)c) >> 4), 0, (((size_t)(q + 8 - (uint8_t *)c) >> 4) - ((size_t)(p + 8 - (uint8_t *)c) >> 4)) * sizeof(JSObjSide));
+                else
+                    memset(Y_BITS_OF(c) + i, 0, (j - i) * sizeof(JSObjSide));
 #endif
                 k->bump = k->run0 = p; k->end = q; c->scan = q; yn->budget += (uint64_t)(q - p); yn->cnt[7]++;
                 goto claimed;
@@ -8441,7 +8493,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     k->cur = c;
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
 #if QJS_ONE_HEAD
-    memset(Y_BITS_OF(c), 0, Y_SIDE_OF(c)->n * sizeof(JSObjSide));
+    memset(Y_BITS_OF(c), 0, QJS_SIDE_SHIFT ? Y_BITS_STEP : Y_SIDE_OF(c)->n * sizeof(JSObjSide));
 #endif
     yn->budget += (uint64_t)(k->end - k->bump);
     rt->malloc_state.malloc_count++; rt->malloc_state.malloc_size += y_chunk_sz;
@@ -16398,13 +16450,20 @@ static inline __attribute__((always_inline)) void *js_plain_block_cached(JSRunti
 #ifdef QJS_DRC_STRESS_ALLOC
     JS_DRC_STRESS_POINT(rt);
 #endif
-#if QJS_ONE_HEAD
-    return NULL;
-#endif
     JSMallocState *ms_ = &rt->malloc_state;
     unsigned int bsi_ = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
     void *p;
 
+#if QJS_ONE_HEAD
+    if (QJS_FAIL_ALLOC || bsi_ == 0xff || (p = rt->obj_mem.cache[bsi_]) == NULL ||
+        unlikely(ms_->malloc_size + arena_block_sizes[bsi_] > ms_->malloc_limit - 1))
+        return NULL;
+    ms_->malloc_count++;
+    ms_->malloc_size += arena_block_sizes[bsi_];
+    rt->obj_mem.cache[bsi_] = *(void **)p;
+    rt->obj_mem.cache_n[bsi_]--;
+    return p;
+#endif
     if (QJS_FAIL_ALLOC || bsi_ == 0xff || (p = rt->arena_state.cache[bsi_]) == NULL)
         return NULL;
     {
@@ -16439,7 +16498,9 @@ static inline __attribute__((always_inline)) void *js_plain_block_ready(JSRuntim
     unsigned int bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
 
 #if QJS_ONE_HEAD
-    return used + sizeof(JSObject) > rt->malloc_gc_threshold ? NULL : om_malloc(rt, cap * sizeof(JSProperty));
+    if (p == NULL && used + sizeof(JSObject) <= rt->malloc_gc_threshold)
+        p = bsi != 0xff ? om_malloc_idx(rt, bsi) : om_malloc(rt, cap * sizeof(JSProperty));
+    return p;
 #endif
     if (p != NULL || JS_ARENA_LARGE_BLOCKS_ONLY || QJS_FAIL_ALLOC || bsi == 0xff || used + sizeof(JSObject) > rt->malloc_gc_threshold ||
         used + offsetof(JSObject, u) + cap * sizeof(JSProperty) > ms->malloc_limit - 1 || (p = js_arena_pop(rt, bsi, arena_block_sizes[bsi])) == NULL)
@@ -16512,6 +16573,9 @@ static inline __attribute__((always_inline)) JSValue js_new_plain_object_ex(JSCo
             JS_SET_ARR_KIND(p, 0x80);
             Y_STAMP(p, yn);
             JS_SET_SHAPE(p, sh);
+#if QJS_ONE_HEAD
+            Y_SITE_SET(p, si_);
+#endif
             JS_REF_COUNT(sh)--;
             return JS_MKPTR(JS_TAG_OBJECT, p);
         }
@@ -16528,7 +16592,7 @@ y_old:
         p = NULL;
 #if QJS_ONE_HEAD
         if (used_ + sizeof(JSObject) <= rt->malloc_gc_threshold)
-            p = om_malloc(rt, sz_);
+            p = bsi_ != 0xff ? om_malloc_idx(rt, bsi_) : om_malloc(rt, sz_);
 #else
         /* A block from the cache is accounted like one from the arena (the release took it out of the accounting, so cached
            blocks do not count toward the collector trigger), but it skips the arena's own bookkeeping and the trigger test. */
@@ -16611,7 +16675,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
         JS_SET_ROOM(p, inline_cap);
     }
     JS_SET_CLASS(p, class_id);
-    JO_T(p)->values_inline = 0;
+    JS_SET_VALUES_INSIDE(p, 0);
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
     JS_SET_EXTENSIBLE(p, true);
     JO_T(p)->free_mark = 0;
@@ -16662,7 +16726,7 @@ static JSValue JS_NewObjectFromShapeCapExtra(JSContext *ctx, JSShape *sh,
                 JS_ARR_VALS_RD(p) = (JSValue *)((JSProperty *)(p + 1) +
                                                   JS_ROOM(p));
                 p->u.array.u1.size = extra_values;
-                JO_T(p)->values_inline = 1;
+                JS_SET_VALUES_INSIDE(p, 1);
             }
             if (!props) {
                 /* XXX: remove */
@@ -17005,7 +17069,7 @@ static inline void js_young_array_flags(JSObject *p, int props)
     JO_W(p)->fast_array = 1;
     JS_SET_ROOM(p, props);
     JS_SET_CLASS(p, JS_CLASS_ARRAY);
-    JO_T(p)->values_inline = 1;
+    JS_SET_VALUES_INSIDE(p, 1);
     JS_SET_ARR_KIND(p, 0x80);
 }
 
@@ -17173,7 +17237,7 @@ static JSValue regvm_array_from_regs_old(JSContext *ctx, const JSValue *src, int
             int32_t i32;
             size_t esz = kind == JS_ARR_KIND_INT32 ? sizeof(int32_t) : sizeof(double);
             void *buf;
-            if (!JO_T(p)->values_inline) {
+            if (!JS_VALUES_INSIDE(p)) {
                 buf = js_malloc(ctx, esz * count);
                 if (!buf) {
                     JS_FreeValue(ctx, obj);
@@ -17200,7 +17264,7 @@ static JSValue regvm_array_from_regs_old(JSContext *ctx, const JSValue *src, int
         }
     }
 #endif
-    if (!JO_T(p)->values_inline && expand_fast_array(ctx, p, count)) {
+    if (!JS_VALUES_INSIDE(p) && expand_fast_array(ctx, p, count)) {
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
@@ -17447,10 +17511,10 @@ JSValue JS_NewCFunction3(JSContext *ctx, JSCFunction *func,
     p->u.cfunc.lean = 0;
     p->u.cfunc.lean_i = 0;
     p->u.cfunc.hidden = false;
-    JO_T(p)->is_constructor = (cproto == JS_CFUNC_constructor ||
+    JS_SET_CTOR(p, (cproto == JS_CFUNC_constructor ||
                          cproto == JS_CFUNC_constructor_magic ||
                          cproto == JS_CFUNC_constructor_or_func ||
-                         cproto == JS_CFUNC_constructor_or_func_magic);
+                         cproto == JS_CFUNC_constructor_or_func_magic));
     name_atom = JS_ATOM_empty_string;
     if (name && *name) {
         name_atom = JS_NewAtom(ctx, name);
@@ -17875,12 +17939,11 @@ static void free_property(JSRuntime *rt, JSProperty *pr, int prop_flags)
     }
 }
 
-static inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom)
+/* The property `atom` of the objects with the shape `sh` */
+static inline JSShapeProperty *find_shape_property(JSShape *sh, JSAtom atom)
 {
-    JSShape *sh;
     JSShapeProperty *pr, *prop;
     intptr_t h;
-    sh = JS_SHAPE(p);
     h = hash_atom(atom, sh->prop_hash_mask);
     h = prop_hash_end(sh)[-h - 1];
     prop = get_shape_prop(sh);
@@ -17893,6 +17956,7 @@ static inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom)
     }
     return NULL;
 }
+static inline JSShapeProperty *find_own_property1(JSObject *p, JSAtom atom) { return find_shape_property(JS_SHAPE(p), atom); }
 
 static inline JSShapeProperty *find_own_property(JSProperty **ppr,
                                                  JSObject *p,
@@ -17977,7 +18041,7 @@ static void js_array_finalizer(JSRuntime *rt, JSValueConst val)
 
 #if QJS_PACKED_ARRAYS
     if (JS_ARR_KIND_OF(p) != JS_ARR_KIND_GENERIC) {   /* holds no references */
-        if (!JO_T(p)->values_inline)
+        if (!JS_VALUES_INSIDE(p))
             js_free_rt(rt, JS_ARR_RAW(p));
         return;
     }
@@ -17993,7 +18057,7 @@ static void js_array_finalizer(JSRuntime *rt, JSValueConst val)
             js_drop(v))
             js_free_value_rt(rt, v);
     }
-    if (!JO_T(p)->values_inline)
+    if (!JS_VALUES_INSIDE(p))
         js_free_rt(rt, JS_ARR_VALS(p));
 }
 
@@ -18082,7 +18146,7 @@ static void js_bytecode_function_finalizer(JSRuntime *rt, JSValueConst val)
                 __builtin_prefetch(var_refs[i], 1, 3);
             for(i = 0; i < b->closure_var_count; i++)
                 free_var_ref(rt, var_refs[i]);
-            if (!JO_T(p)->values_inline)
+            if (!JS_REFS_INSIDE(p))
                 js_free_rt(rt, var_refs);
         }
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
@@ -18450,7 +18514,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
 #if QJS_PACKED_ARRAYS
             if (JS_ARR_KIND_OF(p) != JS_ARR_KIND_GENERIC) {   /* holds no references */
-                if (!JO_T(p)->values_inline)
+                if (!JS_VALUES_INSIDE(p))
                     js_free_rt(rt, JS_ARR_RAW(p));
             } else
 #endif
@@ -18484,7 +18548,7 @@ static inline __attribute__((always_inline)) void free_tree_as(JSRuntime *rt, JS
                     k = c.k;
                     continue;
                 }
-                if (!JO_T(p)->values_inline && e != NULL)
+                if (!JS_VALUES_INSIDE(p) && e != NULL)
                     js_free_block_acc(rt, e, acc);
             }
         }
@@ -20872,11 +20936,11 @@ static void gc_free_cycle_plain(JSRuntime *rt, JSObject *p, bool pure)
                 if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT && --JS_REF_COUNT(JS_VALUE_GET_PTR(v)) <= 0)
                     js_free_value_rt(rt, v);
             });
-            if (!JO_T(p)->values_inline)
+            if (!JS_VALUES_INSIDE(p))
                 js_free_rt(rt, JS_ARR_VALS(p));
         } else {
 #if QJS_PACKED_ARRAYS
-            if (!JO_T(p)->values_inline)
+            if (!JS_VALUES_INSIDE(p))
                 js_free_rt(rt, JS_ARR_RAW(p));
 #endif
         }
@@ -21237,7 +21301,7 @@ static void gc_sweep_all(JSRuntime *rt)
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
             if (JS_ARR_GENERIC(p))
                 JS_EACH_COUNTED(JS_ARR_VALS(p), js_array_held(p), v, gc_sweep_value(rt, v););
-            if (!JO_T(p)->values_inline && JS_ARR_RAW(p) != NULL && !js_blk_in_arena(JS_ARR_RAW(p)))
+            if (!JS_VALUES_INSIDE(p) && JS_ARR_RAW(p) != NULL && !js_blk_in_arena(JS_ARR_RAW(p)))
                 js_free_rt(rt, JS_ARR_RAW(p));
         } else if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode != NULL) {
             JSFunctionBytecode *b = p->u.func.function_bytecode;
@@ -21252,7 +21316,7 @@ static void gc_sweep_all(JSRuntime *rt)
                 for (i = 0; i < (uint32_t)b->closure_var_count; i++)
                     if (var_refs[i] != NULL && !var_refs[i]->is_detached)
                         free_var_ref(rt, var_refs[i]);
-                if (!JO_T(p)->values_inline && !js_blk_in_arena(var_refs))
+                if (!JS_REFS_INSIDE(p) && !js_blk_in_arena(var_refs))
                     js_free_rt(rt, var_refs);
             }
             JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
@@ -21586,7 +21650,7 @@ static void gc_young(JSRuntime *rt)
         gc_young_edges(rt, o, 2, NULL);
         if (JS_OUTGROWN(o))
             js_free_rt(rt, JS_PROPS(o));
-        if (JS_CLASS(o) == JS_CLASS_ARRAY && !JO_T(o)->values_inline)
+        if (JS_CLASS(o) == JS_CLASS_ARRAY && !JS_VALUES_INSIDE(o))
 #if QJS_PACKED_ARRAYS
             js_free_rt(rt, JS_ARR_RAW(o));
 #else
@@ -22426,7 +22490,7 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
                 JSVarRef **var_refs = p->u.func.var_refs;
                 /* home_object: object will be accounted for in list scan */
                 if (var_refs) {
-                    s->memory_used_count += !JO_T(p)->values_inline;
+                    s->memory_used_count += !JS_REFS_INSIDE(p);
                     s->js_func_size += b->closure_var_count * sizeof(*var_refs);
                     for (i = 0; i < b->closure_var_count; i++) {
                         if (var_refs[i]) {
@@ -25773,6 +25837,11 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
     if (unlikely(js_is_wasm_object(ctx->rt, p)))
         return false;               /* although it is not extensible: nothing is done to it */
 #endif
+#if QJS_ONE_HEAD && QJS_JIT
+    /* compiled code knows by its shape that an object can get a property (jit_add_shape) */
+    if (JS_SHAPE(p)->is_hashed && js_shape_prepare_update(ctx, p, NULL))
+        return -1;
+#endif
     JS_SET_EXTENSIBLE(p, false);
     return true;
 }
@@ -26361,9 +26430,9 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
             pr->u.value = v;
         }
     }
-    if (!JO_T(p)->values_inline)
+    if (!JS_VALUES_INSIDE(p))
         js_free(ctx, JS_ARR_VALS(p));
-    JO_T(p)->values_inline = 0;
+    JS_SET_VALUES_INSIDE(p, 0);
     p->u.array.count = 0;
     p->u.array.hole_count = 0;
     JS_ARR_VALS(p) = NULL; /* fail safe */
@@ -26668,13 +26737,13 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
         if (!js_memory_room(ctx->rt, sizeof(JSValue) * new_size))
             goto no_memory;
     }
-    if (JO_T(p)->values_inline) {
+    if (JS_VALUES_INSIDE(p)) {
         new_array_prop = js_malloc_rt(ctx->rt, sizeof(JSValue) * new_size);
         if (!new_array_prop)
             goto no_memory;
         memcpy(new_array_prop, JS_ARR_VALS(p),
                sizeof(JSValue) * p->u.array.count);
-        JO_T(p)->values_inline = 0;
+        JS_SET_VALUES_INSIDE(p, 0);
     } else {
         new_array_prop = js_realloc_rt(ctx->rt, JS_ARR_VALS(p), sizeof(JSValue) * new_size);
         if (!new_array_prop)
@@ -26784,9 +26853,9 @@ static int js_array_unpack(JSContext *ctx, JSObject *p)
             return -1;
         for (i = 0; i < count; i++)
             tab[i] = js_arr_packed_get(p, i);
-        if (!JO_T(p)->values_inline)
+        if (!JS_VALUES_INSIDE(p))
             js_free(ctx, old);
-        JO_T(p)->values_inline = 0;
+        JS_SET_VALUES_INSIDE(p, 0);
         p->u.array.u.values_raw = tab;
     }
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
@@ -26847,9 +26916,9 @@ static bool js_array_pack(JSContext *ctx, JSObject *p)
             ((double *)buf)[i] = JS_VALUE_GET_TAG(src[i]) == JS_TAG_INT ?
                 (double)JS_VALUE_GET_INT(src[i]) : JS_VALUE_GET_FLOAT64(src[i]);
     }
-    if (!JO_T(p)->values_inline)
+    if (!JS_VALUES_INSIDE(p))
         js_free(ctx, JS_ARR_VALS(p));
-    JO_T(p)->values_inline = 0;
+    JS_SET_VALUES_INSIDE(p, 0);
     p->u.array.u.values_raw = buf;
     p->arr_kind = all_int ? JS_ARR_KIND_INT32 : JS_ARR_KIND_FLOAT64;
     js_packed_n_pack++;
@@ -26937,9 +27006,9 @@ static int js_arr_packed_widen(JSContext *ctx, JSObject *p)
             return -1;
         for (i = 0; i < count; i++)
             nb[i] = (double)ob[i];
-        if (!JO_T(p)->values_inline)
+        if (!JS_VALUES_INSIDE(p))
             js_free(ctx, ob);
-        JO_T(p)->values_inline = 0;
+        JS_SET_VALUES_INSIDE(p, 0);
         p->u.array.u.values_raw = nb;
     }
     p->arr_kind = JS_ARR_KIND_FLOAT64;
@@ -26963,12 +27032,12 @@ static int js_arr_packed_reserve(JSContext *ctx, JSObject *p, uint32_t new_len)
         return -1;
     }
     new_size = max_uint32(new_len, max_uint32(new_size, 4));
-    if (JO_T(p)->values_inline) {
+    if (JS_VALUES_INSIDE(p)) {
         nb = js_malloc(ctx, esz * new_size);
         if (!nb)
             return -1;
         memcpy(nb, p->u.array.u.values_raw, esz * p->u.array.count);
-        JO_T(p)->values_inline = 0;
+        JS_SET_VALUES_INSIDE(p, 0);
     } else {
         nb = js_realloc(ctx, p->u.array.u.values_raw, esz * new_size);
         if (!nb)
@@ -29951,7 +30020,7 @@ bool JS_IsConstructor(JSContext *ctx, JSValueConst val)
     if (JS_VALUE_GET_TAG(val) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(val);
-    return JO_T(p)->is_constructor;
+    return JS_IS_CTOR(p);
 }
 
 bool JS_SetConstructorBit(JSContext *ctx, JSValueConst func_obj, bool val)
@@ -29960,7 +30029,7 @@ bool JS_SetConstructorBit(JSContext *ctx, JSValueConst func_obj, bool val)
     if (JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(func_obj);
-    JO_T(p)->is_constructor = val;
+    JS_SET_CTOR(p, val);
     return true;
 }
 
@@ -30185,6 +30254,8 @@ void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj)
         return;
     p = JS_VALUE_GET_OBJ(obj);
     JO_T(p)->is_HTMLDDA = true;
+    if (QJS_ONE_HEAD && js_shape_prepare_update(ctx, p, NULL) == 0)
+        JS_SHAPE(p)->is_dda = 1;        /* where compiled code looks */
 #if QJS_JIT
     if (ctx->rt->jit != NULL)
         js_jit_invalidate_kind(ctx->rt, JIT_USES_ALL);
@@ -38267,7 +38338,7 @@ static JSValue js_closure2(JSContext *ctx, JSValue func_obj,
     if (b->closure_var_count) {
         if (room) {
             var_refs = room;
-            JO_T(p)->values_inline = 1;
+            JS_SET_REFS_INSIDE(p, 1);
         } else {
             var_refs = js_malloc(ctx, sizeof(var_refs[0]) * b->closure_var_count);
             if (!var_refs)
@@ -38466,7 +38537,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
                 JS_PROPS(p)[1] = props[1];
                 if (has_proto) {
                     JS_PROPS(p)[2] = props[2];
-                    JO_T(p)->is_constructor = true;
+                    JS_SET_CTOR_NEW(p, true);
                 }
                 return js_closure2(ctx, JS_MKPTR(JS_TAG_OBJECT, p), b, cur_var_refs, sf, cap_args, cap_argc,
                                    nref == 0 ? NULL : (JSVarRef **)js_object_record(p));
@@ -38480,7 +38551,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         }
         p = JS_VALUE_GET_OBJ(func_obj);
         if (has_proto && !(b->func_kind & JS_FUNC_GENERATOR))
-            JO_T(p)->is_constructor = true;
+            JS_SET_CTOR_NEW(p, true);
         return js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc, nref == 0 ? NULL :
                            (JSVarRef **)js_object_record(p));
     }
@@ -43929,6 +44000,12 @@ static uint8_t *REGVM_CC regvm_t_put_local_check(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_2(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_get_local_field_3(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS);
+#if QJS_JIT
+/* With the room that the objects made here turned out to need, so that compiled code and the interpreter give them the same shapes */
+#define REGVM_NEW_OBJECT(ctx, b, at) js_jit_new_object(ctx, b, at)
+#else
+#define REGVM_NEW_OBJECT(ctx, b, at) JS_NewObject(ctx)
+#endif
 static uint8_t *REGVM_CC regvm_t_for_in_start(REGVM_ARGS);
 static uint8_t *REGVM_CC regvm_t_for_in_next(REGVM_ARGS);
 static JSContext *regvm_caller_realm(JSRegRun *f, JSContext *ctx);
@@ -47513,7 +47590,7 @@ static uint8_t *REGVM_CC regvm_t_new_object(REGVM_ARGS)
     JSValue val;
 
     REGVM_CAPTURE_IP();
-    val = JS_NewObject(ctx);
+    val = REGVM_NEW_OBJECT(ctx, f->b, ip);
     if (JS_IsException(val))
         T_FAIL();
     T_SET_NEXT_P(d, val, T_SZ_R);
@@ -48764,7 +48841,7 @@ static uint8_t *REGVM_CC regvm_t_construct(REGVM_ARGS)
     if (likely(JS_VALUE_GET_TAG(cf) == JS_TAG_OBJECT)) {
         JSObject *co = JS_VALUE_GET_OBJ(cf);
         if (likely(JS_CLASS(co) == JS_CLASS_BYTECODE_FUNCTION &&
-                   JO_T(co)->is_constructor)) {
+                   JS_IS_CTOR(co))) {
             JSFunctionBytecode *cb = co->u.func.function_bytecode;
             /* A light-eligible plain constructor with new.target equal to
                itself and every declared argument runs in a light frame that
@@ -57287,8 +57364,9 @@ static uint8_t *regvm_exec_one(uint8_t *ip, JSValue *regs, JSRegRun *f,
 
         case ROP_new_object:
      {
+                    const uint8_t *at = rpc - 1;
                     int d = RD_REG();
-                    JSValue val = JS_NewObject(ctx);
+                    JSValue val = REGVM_NEW_OBJECT(ctx, b, at);
                     if (JS_IsException(val))
                         goto exception;
                     SET_REG_P(d, val);
@@ -63056,7 +63134,7 @@ static JSValue JS_CallConstructorInternal(JSContext *ctx,
     if (unlikely(JS_VALUE_GET_TAG(func_obj) != JS_TAG_OBJECT))
         goto not_a_function;
     p = JS_VALUE_GET_OBJ(func_obj);
-    if (unlikely(!JO_T(p)->is_constructor))
+    if (unlikely(!JS_IS_CTOR(p)))
         return JS_ThrowTypeErrorNotAConstructor(ctx, func_obj);
     if (unlikely(JS_CLASS(p) != JS_CLASS_BYTECODE_FUNCTION)) {
         JSClassCall *call_func;
@@ -89558,7 +89636,7 @@ static JSValue qjs_aot_new_from_shape(JSContext *ctx, JSShape *sh)
     JS_HEAD_CLEAR(p);
     JS_SET_ROOM(p, cap);
     JS_SET_CLASS(p, JS_CLASS_OBJECT);
-    JO_T(p)->values_inline = 0;
+    JS_SET_VALUES_INSIDE(p, 0);
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
     JS_SET_EXTENSIBLE(p, true);
     JO_T(p)->free_mark = 0;
@@ -115696,7 +115774,7 @@ static int js_array_freeze_elements(JSContext *ctx, JSObject *p)
         y_promote_now(p);
     if (js_array_ensure_generic(ctx, p) < 0)
         return -1;
-    if (!JO_T(p)->values_inline && p->u.array.u1.size - n >= 8) {
+    if (!JS_VALUES_INSIDE(p) && p->u.array.u1.size - n >= 8) {
         /* it grows no more; without memory for a smaller block it keeps this one */
         tab = js_realloc_rt(ctx->rt, JS_ARR_VALS(p), n * sizeof(*tab));
         if (tab != NULL)
@@ -116707,7 +116785,7 @@ static int js_function_bind_shaped(JSContext *ctx, JSValueConst this_val, int ar
 
         JS_PROPS(p)[0] = props[0];
         JS_PROPS(p)[1] = props[1];
-        JO_T(p)->is_constructor = JS_IsConstructor(ctx, this_val);
+        JS_SET_CTOR(p, JS_IsConstructor(ctx, this_val));
         bf->func_obj = unsafe_unconst(this_val);
         bf->this_val = unsafe_unconst(argv[0]);
         bf->argc = arg_count;
@@ -116723,7 +116801,7 @@ static int js_function_bind_shaped(JSContext *ctx, JSValueConst this_val, int ar
     if (JS_IsException(func_obj))
         return -1;
     p = JS_VALUE_GET_OBJ(func_obj);
-    JO_T(p)->is_constructor = JS_IsConstructor(ctx, this_val);
+    JS_SET_CTOR(p, JS_IsConstructor(ctx, this_val));
     js_bound_function_fill(ctx, p, this_val, arg_count, argv);
     *out = func_obj;
     return 1;
@@ -116768,7 +116846,7 @@ static JSValue js_function_bind(JSContext *ctx, JSValueConst this_val,
     if (JS_IsException(func_obj))
         return JS_EXCEPTION;
     p = JS_VALUE_GET_OBJ(func_obj);
-    JO_T(p)->is_constructor = JS_IsConstructor(ctx, this_val);
+    JS_SET_CTOR(p, JS_IsConstructor(ctx, this_val));
     js_bound_function_fill(ctx, p, this_val, arg_count, argv);
 
     /* A target that owns `length` and `name` as data properties (every function no one has redefined them on): the

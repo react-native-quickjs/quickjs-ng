@@ -4400,7 +4400,7 @@ static uint8_t *REGVM_CC regvm_s_ROP_new_object(uint8_t *ip, JSValue *fr, JSRegR
     (void)b; (void)p; (void)pic; (void)rpc; (void)op; (void)ret_val; (void)regs; (void)arg_buf; (void)argc;
  {
                 int d = RD_REG();
-                JSValue val = JS_NewObject(ctx);
+                JSValue val = REGVM_NEW_OBJECT(ctx, b, ip);
                 if (JS_IsException(val))
                     goto exception;
                 SET_REG_P(d, val);

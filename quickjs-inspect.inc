@@ -1429,7 +1429,7 @@ static uint64_t hs_object_size(JSRuntime *rt, JSObject *p)
     switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
-        if (JO_W(p)->fast_array && !JO_T(p)->values_inline)
+        if (JO_W(p)->fast_array && !JS_VALUES_INSIDE(p))
             n += p->u.array.count * (JS_ARR_GENERIC(p) ? sizeof(JSValue) : 8);
         break;
     case JS_CLASS_ARRAY_BUFFER:

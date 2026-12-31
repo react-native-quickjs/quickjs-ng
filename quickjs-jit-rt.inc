@@ -774,7 +774,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
                 return r;
             p = JS_VALUE_GET_OBJ(r);
         }
-        JO_T(p)->is_constructor = c->has_prototype;
+        JS_SET_CTOR_NEW(p, c->has_prototype);
         to = js_object_record(p);
         for (i = 0; i < (int)nref; i++) {
             const JSClosureVar *v = &c->closure_var[i];
@@ -789,7 +789,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
             }
             JS_VAR_REF_DUP(to[i]);
         }
-        JO_T(p)->values_inline = nref != 0;
+        JS_SET_REFS_INSIDE(p, nref != 0);
         p->u.func.function_bytecode = JS_VALUE_GET_PTR(js_dup(JIT_BCVAL(c)));
         js_jit_closure_made(c, p);
         p->u.func.home_object = NULL;
@@ -1129,7 +1129,7 @@ static int js_jit_bt_builtins(JSRuntime *rt, JSRegBtFrame *bt, int nb)
             continue;
         bt[i].func = J->selfb[k];
         /* the one of a constructor is for `new` alone */
-        if (JO_T(JS_VALUE_GET_OBJ(J->selfb[k]))->is_constructor)
+        if (JS_IS_CTOR(JS_VALUE_GET_OBJ(J->selfb[k])))
             bt[i].is_constructor = true;
         bt[i].bc = NULL;
         bt[i].program = NULL;
@@ -2149,7 +2149,7 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
     uint32_t i, n;
 
     if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(args) != JS_TAG_OBJECT || jit_bc_of((JSValue)new_target) == NULL ||
-        JS_CLASS(co = JS_VALUE_GET_OBJ(func)) != JS_CLASS_BYTECODE_FUNCTION || !JO_T(co)->is_constructor)
+        JS_CLASS(co = JS_VALUE_GET_OBJ(func)) != JS_CLASS_BYTECODE_FUNCTION || !JS_IS_CTOR(co))
         return JS_UNINITIALIZED;
     b = co->u.func.function_bytecode;
     p = JS_VALUE_GET_OBJ(args);
@@ -3694,6 +3694,18 @@ static void js_jit_invalidate_kind(JSRuntime *rt, int uses)
 }
 
 /* Objects made with `sh` get more room from now on: code that makes some is made again. That is not held against its functions, it happens a few times at most. */
+/* The interpreter's `{}`: with as much room as the objects compiled code made at the same place needed (jh_new_object). */
+static JSValue js_jit_new_object(JSContext *ctx, const JSFunctionBytecode *b, const uint8_t *ip)
+{
+    const JSJit *J = ctx->rt->jit;
+    const YNursery *yn = ctx->rt->nursery;
+    uint32_t no;
+
+    if (J == NULL || yn == NULL || (no = J->objsite[JJ_PLACE(ip - b->regvm_code, b->regvm_len)]) == 0 || yn->site[no].pad == 0)
+        return JS_NewObject(ctx);
+    return JS_NewObjectFromShapeCap(ctx, js_dup_shape(ctx->object_shape), JS_CLASS_OBJECT, NULL, yn->site[no].pad);
+}
+
 static no_inline void js_jit_shape_wants(JSRuntime *rt, JSShape *sh)
 {
     struct list_head *el, *el1;

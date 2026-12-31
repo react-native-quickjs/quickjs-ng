@@ -1569,7 +1569,7 @@ static JSValue JJ_CC jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JS
     JIT_ENTER_W(ctx, w, n, 3, callee, nt, JS_UNDEFINED);
 
     if (likely(JS_VALUE_GET_TAG(callee) == JS_TAG_OBJECT && (callee == nt || jit_bc_of(nt) != NULL) &&
-               JS_CLASS(JS_VALUE_GET_OBJ(callee)) == JS_CLASS_BYTECODE_FUNCTION && JO_T(JS_VALUE_GET_OBJ(callee))->is_constructor)) {
+               JS_CLASS(JS_VALUE_GET_OBJ(callee)) == JS_CLASS_BYTECODE_FUNCTION && JS_IS_CTOR(JS_VALUE_GET_OBJ(callee)))) {
         JSObject *co = JS_VALUE_GET_OBJ(callee);
         JSFunctionBytecode *b = co->u.func.function_bytecode;
 
@@ -3558,6 +3558,7 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
     if (unlikely(JS_IsException(r)))
         return r;
     p = JS_VALUE_GET_OBJ(r);
+    assert(cap == 0 || JS_SHAPE_OUTGROWN(sh) || JS_ROOM(p) >= cap);     /* compiled code counts on it (is_fresh) */
     if (Y_YOUNG(p)) {
         memcpy(JS_PROPS(p), w, k * sizeof(JSValue));
         jit_undef(&JS_PROPS(p)[k].u.value, m - k);
@@ -5185,7 +5186,7 @@ static int jk_last(JSContext *ctx, JSValue *at, JSValue v)
     JSValue old = *at;
 
 #define JK_RC(v) (*(int32_t *)(void *)((char *)(uintptr_t)((v) & 0xffffffffffffull) + lay->off_rc))
-    if (old >> 48 == JJ_TAG_OBJECT && (*((const uint8_t *)(uintptr_t)old + lay->off_parked) & lay->parked_bit)) {
+    if (old >> 48 == JJ_TAG_OBJECT && JS_GC_IN_ZCT((void *)(uintptr_t)(old & 0xffffffffffffull))) {
         JK_RC(old)--;
         *at = v;
         return 1;

@@ -128,10 +128,10 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     Y_NEW_HEAD(cell, head + si);
     JS_HEAD_CLEAR(p);
     JS_SET_EXTENSIBLE(p, true);
-    JO_T(p)->is_constructor = c->has_prototype;
+    JS_SET_CTOR_NEW(p, c->has_prototype);
     JS_SET_ROOM(p, sh->room);
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
-    JO_T(p)->values_inline = c->closure_var_count != 0;
+    JS_SET_REFS_INSIDE(p, c->closure_var_count != 0);
     JS_SET_ARR_KIND(p, 0x80);
     Y_STAMP(p, ctx->rt->nursery);
     JS_SET_SHAPE(p, sh);

@@ -4410,7 +4410,8 @@ static void add_runs(JGraph *g)
                 if (x->op == J_NOP || x->op == J_PATCH || x->op == J_LOAD_ABS || x->op == J_BOX || jj_is_const(x))
                     continue;
                 /* the look at the room for the first ones is one for all of them */
-                if (x->op == J_CHECK_PLAIN && plain != JN_NONE && jj_at(g, plain)->in[0] == x->in[0] && x->in[0] == jj_inputs(g, jj_at(g, c))[0])
+                if (x->op == J_CHECK_PLAIN && plain != JN_NONE && jj_at(g, plain)->in[0] == x->in[0] && x->in[0] == jj_inputs(g, jj_at(g, c))[0] &&
+                    ((x->aux | jj_at(g, plain)->aux) & JJ_NO_ROOM) == 0)        /* that there is no room says nothing about less of it */
                     continue;
                 if (!is_add(x) || jj_inputs(g, x)[0] != jj_inputs(g, jj_at(g, c))[0] ||
                     add_const(g, d, 3) != add_const(g, at[n - 1], 3) + 8 || !add_plain(g, d))

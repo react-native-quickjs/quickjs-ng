@@ -601,7 +601,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             /* a new property: where the shape led last time, when nothing it inherits from was in the way */
             JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
 
-            if (e != NULL) {
+            if (e != NULL && JS_LEADS(p, e->to_shape)) {
                 to = e->to_shape;
                 off = e->off;
             } else {
@@ -692,12 +692,12 @@ static int prof_store(JSContext *ctx, JSJitFn *jf, JSObject *p, JSShape **psh, J
         if (!JS_EXTENSIBLE(p))
             return 0;
         if (b->regvm_pic != NULL && b->regvm_pic[n + site].kind == REG_PIC_ADD_W && b->regvm_pic[n + site].shape == sh &&
-            b->regvm_pic[n + site].misses == (uint16_t)rt->ic_put_epoch) {
+            b->regvm_pic[n + site].misses == (uint16_t)rt->ic_put_epoch && JS_LEADS(p, REGVM_PIC_HOLDERS(b)[n + site])) {
             *psh = REGVM_PIC_HOLDERS(b)[n + site];
             return 0;
         }
         e = js_putadd_probe(rt, sh, atom);
-        if (e == NULL)
+        if (e == NULL || !JS_LEADS(p, e->to_shape))
             return 0;
         to = e->to_shape;
         off = e->off;

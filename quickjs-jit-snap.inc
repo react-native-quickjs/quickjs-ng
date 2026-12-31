@@ -40,8 +40,10 @@ _Static_assert(sizeof(JSProperty) == 8 && sizeof(JSRegCtl) == 32 && sizeof(JSVal
 /* 0: something is not where it is expected; -1: there is no memory to look. */
 static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 {
+#if !QJS_ONE_HEAD
     JSObject o;
     uint8_t *raw = (uint8_t *)&o;
+#endif
     char *any = (char *)4096;
     int op;
 
@@ -57,6 +59,30 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     }
     l->dec = dec;
     jj_decode_init(l, dec);
+#if QJS_ONE_HEAD
+    l->one_head = l->shape32 = l->small_head = 1;
+    l->off_shape = l->off_flags = l->off_fast_byte = -(int32_t)sizeof(JSObjHead);
+    l->shape_mask = JS_HEAD_SHAPE;
+    l->off_class = offsetof(JSShape, class_id);
+    l->off_shape_dda = offsetof(JSShape, is_dda);
+    l->off_chunk_stride = offsetof(YChunk, stride);
+    l->off_page_block = offsetof(JSObjPage, block_size);
+    static_assert(Y_REGION_SZ == (uint64_t)1 << 30 && (uint64_t)Y_BASE % Y_REGION_SZ == 0, "ob_room tells an address in it by its upper bits");
+    l->off_opaque = offsetof(JSObject, u.opaque);
+    {
+        JSObjHead h = { .word = 0 };
+
+        h.fast_array = 1; l->fast_mask = (uint8_t)h.word; h.word = 0;
+        h.holey = 1; l->holey_mask = (uint8_t)h.word; h.word = 0;
+        h.is_exotic = 1; l->flags_arr = h.word;
+        if (h.word != JJ_FLAG_EXOTIC)
+            return 0;
+        h.is_prototype = 1; l->flags_plain = h.word; h.is_exotic = 0;
+        h.gv_watched = 1; l->flags_event = h.word; h.is_prototype = 0;
+        l->flags_watched = h.word;
+        l->flags_ext = 0;               /* one that cannot be extended has a shape of its own */
+    }
+#else
     l->off_shape = offsetof(JSObject, shape_);
     l->shape32 = sizeof(((JSObject *)0)->shape_) == 4;
     l->small_head = QJS_SMALL_HEAD;
@@ -100,7 +126,12 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     JS_SET_ROOM(&o, 1);
     l->flags_watched = QJS_SMALL_HEAD || (raw[0] | raw[1] << 8) == 0x400 ? 0x200 : 0;
     assert(l->flags_watched != 0);      /* without it no field is added in place */
+#endif
     l->off_rc = (int32_t)((char *)&JS_REF_COUNT((void *)any) - any);
+#if QJS_ONE_HEAD
+    l->off_parked = l->off_shape + 3;
+    l->parked_bit = 0x40;
+#else
     {
         JSMallocBlockHeader h;
         int i;
@@ -112,6 +143,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         l->off_parked = l->off_rc - (int32_t)offsetof(JSMallocBlockHeader, ref_count) + i;
         l->parked_bit = ((uint8_t *)&h)[i];
     }
+#endif
     l->y_region = (uint32_t)(Y_BASE >> 30);
     l->rc_noted = y_formless ? 0 : (int32_t)(Y_RCB + 2);
     l->off_arr_values = offsetof(JSObject, u.array.u.values);
@@ -123,8 +155,10 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_func_props = sizeof(JSObject);
     l->off_home = offsetof(JSObject, u.func.home_object);
     l->off_ctx_array_shape = offsetof(JSContext, array_shape);
+#if !QJS_ONE_HEAD
     l->holey_mask = 0x20;
     l->flag_dda = 0x100;
+#endif
     {
         static const JSAtom at[TO_COUNT] = { JS_ATOM_number, JS_ATOM_string, JS_ATOM_undefined, JS_ATOM_object, JS_ATOM_function,
                                              JS_ATOM_boolean, JS_ATOM_symbol, JS_ATOM_bigint };
@@ -142,6 +176,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         l->typeof_tag[JJ_TAG_NULL] = l->typeof_str[TO_OBJECT];
         l->typeof_tag[JJ_TAG_UNDEFINED] = l->typeof_str[TO_UNDEFINED];
         l->p_typeof_tag = l->typeof_tag;
+#if !QJS_ONE_HEAD
         memset(&o, 0, sizeof(o));
         o.is_HTMLDDA = 1;
         if ((raw[0] | raw[1] << 8) != l->flag_dda)
@@ -155,6 +190,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         if (raw[0] != JJ_FLAG_EXOTIC)
             return 0;
         o.is_exotic = 0;
+#endif
     }
     {
         /* a bit field as well */
@@ -695,7 +731,7 @@ static uint32_t native_new_of(JSContext *ctx, const JSObject *p)
     int c = JS_CLASS(p) == JS_CLASS_C_FUNCTION ? p->u.cfunc.cproto : JS_CFUNC_generic;
 
     if ((c != JS_CFUNC_constructor && c != JS_CFUNC_constructor_magic && c != JS_CFUNC_constructor_or_func && c != JS_CFUNC_constructor_or_func_magic) ||
-        p->u.cfunc.realm != ctx || !JO_T(p)->is_constructor)
+        p->u.cfunc.realm != ctx || !JS_IS_CTOR(p))
         return 0;
     return (c == JS_CFUNC_constructor || c == JS_CFUNC_constructor_or_func ? NK_NEW : NK_NEW_MAGIC) | (uint32_t)p->u.cfunc.length << 8;
 }
@@ -791,6 +827,9 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     l->y_cls = yn->cls;
     l->y_site = yn->site;
     l->y_epoch = &yn->ep48;
+#if QJS_ONE_HEAD
+    l->y_tags = Y_TAGS_AT;
+#endif
     l->y_cls_size = sizeof(YCls);
     l->y_site_size = sizeof(YSite);
     l->off_y_bump = offsetof(YCls, bump);
@@ -844,6 +883,25 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
     }
 #endif
     {
+#if QJS_ONE_HEAD
+        JSObjHead h = { .word = JS_HEAD_OBJECT };
+        JSVarRef r;
+
+        for (i = 0; i < Y_NCLS; i++)
+            if (i != Y_CLS_CELL)
+                l->y_head[i] = (uint64_t)Y_RCB << 32 | JS_HEAD_OBJECT;
+        l->y_word = 0;
+        l->y_room_shift = -1;
+        l->off_flagword = 0;
+        memset(&r, 0, sizeof(r));
+        r.is_detached = 1;
+        r.y_kind = 0x80;
+        l->y_var_word = 0;
+        memcpy(&l->y_var_word, &r, 8);
+        h.is_exotic = h.fast_array = 1;
+        l->y_arr_word = h.word;
+        l->arr_head = h.word | (uint32_t)(uintptr_t)ctx->array_shape;
+#else
         /* the flags lie in one word with the class, in bit-fields: read off an object */
         JSObject o, z;
         uint64_t a = 0, b = 0;
@@ -870,6 +928,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         }
         js_young_array_flags(&o, 1);
         memcpy(&l->y_arr_word, &o, offsetof(JSObject, shape_));
+#endif
         l->off_arr_holes = offsetof(JSObject, u.array.hole_count);
         l->off_arr_body = sizeof(JSObject);
         l->off_fields = offsetof(JSObject, u);
@@ -1088,6 +1147,19 @@ static int jit_is_global(JSContext *ctx, const JSShape *sh)
     return sh != NULL && (sh == JS_SHAPE(JS_VALUE_GET_OBJ(ctx->global_obj)) || sh == JS_SHAPE(JS_VALUE_GET_OBJ(ctx->global_var_obj)));
 }
 
+/* With QJS_ONE_HEAD, whether objects of the shape may be ones that cannot be extended: sealed and frozen ones share shapes, any other that cannot
+   be extended has its own, which is never taken into code. */
+static bool jit_sealed(JSShape *sh)
+{
+    JSShapeProperty *pr = get_shape_prop(sh);
+    int i;
+
+    for (i = 0; i < sh->prop_count; i++)
+        if (pr[i].flags & JS_PROP_CONFIGURABLE)
+            return false;
+    return QJS_ONE_HEAD && sh->prop_count != 0;
+}
+
 /* One entry of an inline cache, as far as it is still right. */
 static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32_t i, JJPicWay *w)
 {
@@ -1111,7 +1183,7 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
         w->off = jit_slot_off(e->shape, JS_SLOT_NO(e->shape, e->slot_off));
         break;
     case REG_PIC_ADD_W:
-        if (e->misses != (uint16_t)ctx->rt->ic_put_epoch)
+        if (e->misses != (uint16_t)ctx->rt->ic_put_epoch || jit_sealed(e->shape))
             return 0;
         w->off = jit_slot_off(REGVM_PIC_HOLDERS(b)[i], e->slot_off / (uint32_t)sizeof(JSProperty));
         w->hshape = take_shape(ctx, job, REGVM_PIC_HOLDERS(b)[i]);
@@ -2030,13 +2102,17 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     YNursery *yn = ctx->rt->nursery;
     JSShape *sh = ctx->closure_shape[JS_FUNC_NORMAL * 2 + c->has_prototype];
     uint32_t cls = sh != NULL ? js_young_fn_class(ctx, c, sh) : 0;
+#if !QJS_ONE_HEAD
     JSObject p;
+#endif
 
     if (cls == 0 || c->func_kind != JS_FUNC_NORMAL || sh->proto != object_or_null(ctx->class_proto[JS_CLASS_BYTECODE_FUNCTION]) ||
         (c->y_site == 0 && yn->site_n >= countof(yn->site)))
         return;
     if (c->y_site == 0)
         c->y_site = (uint16_t)yn->site_n++;
+    o->y.word = 0;
+#if !QJS_ONE_HEAD
     memset(&p, 0, sizeof(p));
     p.extensible = true;
     p.is_constructor = c->has_prototype;
@@ -2044,8 +2120,8 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     JS_SET_CLASS(&p, JS_CLASS_BYTECODE_FUNCTION);
     p.values_inline = c->closure_var_count != 0;
     JS_SET_ARR_KIND(&p, 0x80);
-    o->y.word = 0;
     memcpy(&o->y.word, &p, offsetof(JSObject, shape_));
+#endif
     o->y.name = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
     o->y.realm = (uint64_t)(uintptr_t)ctx;
     o->y.shape = sh;
@@ -2171,7 +2247,6 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
         return;
     for (i = 0; i < in->nshapes && i < JJ_TRANS_SHAPES; in->tfirst[++i] = (uint16_t)in->ntrans) {
         JSShape *sh = (JSShape *)in->shapes[i].sh;
-        JSObject o;
 
         if ((int32_t)i == in->array_shape || jit_is_global(ctx, sh))
             continue;
@@ -2186,9 +2261,8 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
             in->trans = v;
             room = cap;
         }
-        JS_SET_SHAPE(&o, sh);
         for (j = 0; j < na; j++) {
-            JSShapeProperty *prs = find_own_property1(&o, atoms[j]);
+            JSShapeProperty *prs = find_shape_property(sh, atoms[j]);
             JJTrans *t = &in->trans[in->ntrans];
 
             t->from = (int32_t)i;

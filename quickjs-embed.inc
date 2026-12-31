@@ -263,7 +263,7 @@ JSValue JS_NewHostObject(JSContext *ctx, const QJSHostTemplate *t, JSValueConst 
     if (!p)
         return JS_EXCEPTION;
     JO_W(p)->is_exotic = exotic;
-    JO_T(p)->is_constructor = t->call != NULL;
+    JS_SET_CTOR(p, t->call != NULL);
     p->u.host_data[0] = n;
     for (i = 0; i < 2 + more; i++)
         *js_host_field(p, i) = JS_UNDEFINED;
@@ -502,7 +502,7 @@ JSValue JS_NewHostFunction(JSContext *ctx, const QJSHostFn *fn, JSValueConst own
     p->u.host_fn.realm = JS_DupContext(ctx);
     p->u.host_fn.fn = fn;
     p->u.host_fn.owner = JS_IsObject(owner) ? JS_VALUE_GET_OBJ(js_dup(owner)) : NULL;
-    JO_T(p)->is_constructor = fn->instance != NULL;
+    JS_SET_CTOR(p, fn->instance != NULL);
     f = JS_MKPTR(JS_TAG_OBJECT, p);
     if (js_function_set_properties(ctx, f, name, length)) {
         JS_FreeValue(ctx, f);

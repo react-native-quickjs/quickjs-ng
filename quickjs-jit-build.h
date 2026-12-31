@@ -147,6 +147,7 @@ typedef struct JBWiden { uint32_t key, pc, idx; int rep; } JBWiden;
 /* Kept from one try to the next. */
 struct JBWidenTab { JBWiden w[JB_WIDEN]; int n; int again; };
 
+#define JB_FRESH 8
 typedef struct JB {
     JGraph *g;
     Inst *inst;
@@ -161,6 +162,8 @@ typedef struct JB {
     int dead;                       /* the current block ended in an exit */
     int loop, depth;
     uint32_t ver[E_NCLASS], vernext;
+    struct { uint32_t node, ver, room; } fresh[JB_FRESH];  /* objects this code made: nothing has changed what CHECK_PLAIN looks at while the version is the same */
+    uint32_t nfresh;
     uint32_t hash[JB_HASH];
     uint16_t chash[512];            /* constants by value: the last one with this hash, plus one */
     uint32_t *hnext, *nver;

@@ -431,7 +431,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
         if (JS_SHAPE_OUTGROWN(sh))
             js_free_block_acc(rt, JS_PROPS(p), acc);
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
-            if (!JO_T(p)->values_inline && JS_ARR_RAW(p) != NULL)
+            if (!JS_VALUES_INSIDE(p) && JS_ARR_RAW(p) != NULL)
                 js_free_block_acc(rt, JS_ARR_RAW(p), acc);
         } else if (JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION) {
             JSFunctionBytecode *b = p->u.func.function_bytecode;
@@ -440,7 +440,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
             if (b->jit_self == p)
                 b->jit_self = NULL;
 #endif
-            if (p->u.func.var_refs != NULL && !JO_T(p)->values_inline)
+            if (p->u.func.var_refs != NULL && !JS_REFS_INSIDE(p))
                 js_free_block_acc(rt, p->u.func.var_refs, acc);
             JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
         }

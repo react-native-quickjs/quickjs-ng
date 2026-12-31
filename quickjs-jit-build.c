@@ -2277,8 +2277,14 @@ static void real_object(JB *jb, uint32_t n)
     id = jb_call(jb, J_CALL_A, shape == JV_ARRAY ? JH_ARRAY_FROM : JH_NEW_FILLED, R_OBJ, JT_OBJ, 2 + (int)nf, args);
     if (g->failed)
         return;
-    if (shape != JV_ARRAY)
+    if (shape != JV_ARRAY) {
         jb_know_shape(jb, id, shape);
+        if (cap != 0) {
+            jb->fresh[jb->nfresh % JB_FRESH].node = id;
+            jb->fresh[jb->nfresh % JB_FRESH].ver = rd_ver(jb, J_CHECK_PLAIN);
+            jb->fresh[jb->nfresh++ % JB_FRESH].room = cap;
+        }
+    }
     /* the outer object is still being made: it stores itself here when it is done */
     for (i = 0; i < nlate; i++)
         fix_later(jb, id, g->in->shapes[shape].at + late[i] * 8, tgt[i]);
@@ -4732,7 +4738,8 @@ static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int 
     return t;
 }
 
-/* The room that an object needs for the property that the way `w` adds, for J_CHECK_PLAIN. 0: none, it goes to an array apart. */
+/* The room that an object needs for the property that the way `w` adds, for J_CHECK_PLAIN. With JJ_NO_ROOM, the room it must not have: the property goes to
+   an array apart, and an object that has room for it gets another shape. 0: that array is there already. */
 static uint32_t add_room(JB *jb, const JJPicWay *w)
 {
     const JJShape *s;
@@ -4740,7 +4747,22 @@ static uint32_t add_room(JB *jb, const JJPicWay *w)
     if (w->kind != JP_ADD_W || w->hshape < 0)
         return 0;
     s = &jb->g->in->shapes[w->hshape];
-    return (s->at & JJ_AWAY) != 0 ? 0 : s->psize;
+    if ((s->at & JJ_AWAY) == 0)
+        return s->psize;
+    if (w->shape < 0 || (jb->g->in->shapes[w->shape].at & JJ_AWAY) != 0 || s->psize > JJ_PLAIN_ROOM_MAX)
+        return 0;
+    return s->psize | JJ_NO_ROOM;
+}
+
+/* CHECK_PLAIN is not needed: this code made the object with that much room, and nothing ran since that could make it another one. */
+static int is_fresh(const JB *jb, uint32_t o, uint32_t room)
+{
+    uint32_t i;
+
+    for (i = 0; i < jb->nfresh && i < JB_FRESH; i++)
+        if (jb->fresh[i].node == o && jb->fresh[i].ver == rd_ver((JB *)jb, J_CHECK_PLAIN))
+            return room & JJ_NO_ROOM ? jb->fresh[i].room < (room & ~JJ_NO_ROOM) : jb->fresh[i].room >= room;
+    return 0;
 }
 
 /* Store by the way `w` into an object that is known to have its shape. */
@@ -4752,7 +4774,8 @@ static void put_way(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
     } else {
         uint32_t args[4] = { o, v, jb_ptr(jb, jb->g->in->shapes[w->hshape].sh), jb_num(jb, w->off) };
 
-        jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, add_room(jb, w), JX_SHAPE);
+        if (!is_fresh(jb, o, add_room(jb, w)))
+            jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, add_room(jb, w), JX_SHAPE);
         jb->g->put_epoch_used |= !w->watched;
         jb_call(jb, J_CALL_S, JH_ADD_SLOT, R_NONE, 0, 4, args);
         jb_know_shape(jb, o, (uint32_t)w->hshape);
@@ -4790,7 +4813,7 @@ static void put_ways(JB *jb, const JJSite *s, uint32_t o, uint32_t v)
         if ((s->w[k].kind == JP_ADD_W ? s->w[k].hshape : s->w[k].shape) != to)
             to = -1;
     }
-    if (room >= 0)
+    if (room >= 0 && !is_fresh(jb, o, (uint32_t)room))
         jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, (uint32_t)room, JX_SHAPE);
     dom = jb->cur;
     for (k = 0; k < s->n && !g->failed; k++) {
@@ -4878,7 +4901,7 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
         k = q == JN_NONE || g->failed ? -1 : known_shape(jb, q);
         w = k < 0 ? NULL : way_at(jb, s, k, atom, 1, &tw);
         if (w != NULL && way_writable(jb, w) &&
-            (w->kind == JP_OWN_W || !jb->effect ||
+            (w->kind == JP_OWN_W || !jb->effect || is_fresh(jb, q, add_room(jb, w)) ||
              find_node(jb, J_CHECK_PLAIN, R_NONE, q, JN_NONE, JN_NONE, add_room(jb, w), rd_ver(jb, J_CHECK_PLAIN),
                        node_hash(J_CHECK_PLAIN, q, JN_NONE, JN_NONE, add_room(jb, w), rd_ver(jb, J_CHECK_PLAIN))) != JN_NONE)) {
             put_way(jb, w, q, jb_tag(jb, v));
@@ -5747,7 +5770,7 @@ uint32_t jb_new_object(JB *jb, Inst *in, const JIns *s, int bare)
     if (shape >= 0 && filled_soon(in, s, shape) && (a = jb_vobj(jb, (uint32_t)shape, 0)) != JN_NONE)
         return a;
     /* the argument tells the places apart that make one */
-    a = jb_num(jb, (((uint64_t)s->pc * 0x9e3779b1u ^ (uint32_t)in->fn->len * 0x85ebca6bu) >> 16 & 511) | (bare ? JJ_NEW_NULL : 0));
+    a = jb_num(jb, JJ_PLACE(s->pc, in->fn->len) | (bare ? JJ_NEW_NULL : 0));
     return jb_call(jb, J_CALL_A, JH_NEW_OBJECT, R_OBJ, JT_OBJ, 1, &a);
 }
 

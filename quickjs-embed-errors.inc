@@ -2751,7 +2751,7 @@ static bool js_put_v8(JSContext *ctx, DynBuf *d, const char *fmt, JSValueConst a
             JS_FreeValue(ctx, v);
             break;
         case 'o':
-            if (f && JO_T(f)->is_constructor) {
+            if (f && JS_IS_CTOR(f)) {
                 dbuf_putstr(d, "Construct");
                 break;
             }
@@ -2892,7 +2892,7 @@ static JSValue js_throw_v8_index(JSContext *ctx, JSValueConst val)
     JSValue ret;
 
     js_dbuf_init(ctx, &d);
-    if (f && JO_T(f)->is_constructor) {
+    if (f && JS_IS_CTOR(f)) {
         JSValueConst name = js_plain_property(f, JS_ATOM_name);
 
         str = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
