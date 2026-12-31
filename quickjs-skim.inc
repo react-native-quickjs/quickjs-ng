@@ -2102,7 +2102,7 @@ static int js_skim_body(JSParseState *s, JSFunctionDef *fd, const JSParsePos *pa
     fd->func_type = func_type;
     fd->in_function_body = true;
     fd->need_home_object = false;
-    if (js_memory_failed(ctx))
+    if (js_memory_failed(ctx) || JS_IsUncatchableError(ctx->rt->current_exception))
         return -1;
     JS_FreeValue(ctx, JS_GetException(ctx));
     return js_parse_seek_token(s, &pos) ? -1 : 0;

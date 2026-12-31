@@ -429,6 +429,60 @@ static void threads(void)
     RUN("2 + 2", "4");
 }
 
+/* ---- the engine's own functions stop too ---- */
+
+static volatile int stop_now;
+static int stop_handler(JSContext *c, void *opaque) { return stop_now; }
+static void *ask_to_stop(void *by_handler) { usleep(10000); if (by_handler) stop_now = 1; else JS_TerminateExecution(rt); return NULL; }
+
+static void stops(void)
+{
+    /* what is made before, and what then takes longer than anyone waits: one call that does, or a loop of calls that each do much */
+    static const char *const scripts[][2] = {
+        { "", "Array.prototype.fill.call({ length: 2 ** 53 - 1 }, 1)" },
+        { "", "Array.prototype.reverse.call({ length: 2 ** 53 - 1 })" },
+        { "", "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1)" },
+        { "", "Array.prototype.concat.call(Array(4e9), Array(4e9))" },
+        { "var a = Array.from({ length: 2e5 }, (_, i) => i * 7919 % 2e5)", "for (;;) a.toSorted((x, y) => x - y)" },
+        { "var t = 'a'.repeat(1e6), a = Array.from({ length: 1e5 }, (_, i) => t.slice(i % 7919))", "a.sort()" },
+        { "var a = new Float64Array(2e6)", "for (;;) a.fill(1)" },
+        { "var s = 'a'.repeat(2e7), t = 'a'.repeat(4e6) + 'b' + 'a'.repeat(4e6)", "s.indexOf(t)" },
+        { "var s = 'a'.repeat(4e6)", "for (;;) s.includes('b')" },
+        { "var s = 'a' + '\\u0323\\u0300'.repeat(1e6)", "s.normalize()" },
+        { "var s = 'a'.repeat(40) + 'b'", "/(a+)+$/.test(s)" },
+        { "var s = 'a'.repeat(1e5) + 'b'", "/(a*)\\1c|(a*)\\2d/.test(s)" },
+        { "var s = '[\\\\u{1}-\\\\u{10ffff}]'.repeat(1e5)", "new RegExp(s, 'iu')" },
+        { "var b = 7n ** 350000n", "for (;;) b.toString(7)" },
+        { "var s = '[' + '{\"a\":[1]},'.repeat(1e5) + '1]'", "for (;;) JSON.parse(s)" },
+        { "var s = 'function f() { g(1) }'.repeat(1e5)", "for (;;) (0, eval)(s)" },
+    };
+    pthread_t t;
+    JSValue v;
+    int i, by_handler;
+
+    for (by_handler = 0; by_handler < 2; by_handler++) {
+        JS_SetInterruptHandler(rt, by_handler ? stop_handler : NULL, NULL);
+        for (i = 0; i < (int)(sizeof(scripts) / sizeof(scripts[0])); i++) {
+            v = run(ctx, scripts[i][0]);
+            CHECK(!JS_IsException(v));
+            JS_FreeValue(ctx, v);
+            pthread_create(&t, NULL, ask_to_stop, by_handler ? &t : NULL);
+            v = run(ctx, scripts[i][1]);
+            pthread_join(t, NULL);
+            stop_now = 0;
+            if (!JS_IsException(v))
+                printf("ended by itself: %s\n", scripts[i][1]);
+            CHECK(JS_IsException(v) && JS_IsTerminating(rt) == !by_handler);
+            JS_FreeValue(ctx, v);
+            v = JS_GetException(ctx);
+            CHECK(JS_IsUncatchableError(v) || !by_handler);
+            JS_FreeValue(ctx, v);
+            JS_EndTermination(rt);
+            RUN("a = b = s = t = 0; 1 + 1", "2");
+        }
+    }
+}
+
 /* ---- weak cells and memory ---- */
 
 static int deaths;
@@ -1018,7 +1072,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "objects", objects }, { "functions", functions }, { "interceptors", interceptors }, { "jobs", jobs }, { "contexts", contexts },
-        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
+        { "threads", threads }, { "stops", stops }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
     };
     const char *only = getenv("QJS_EMBED_TEST");
     int i;

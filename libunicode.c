@@ -1013,11 +1013,29 @@ static int unicode_get_cc(uint32_t c)
     }
 }
 
-static void sort_cc(int *buf, int len)
+/* Asks now and then whether to stop. */
+typedef struct {
+    UnicodeStopFunc *stop;
+    void *opaque;
+    uint32_t steps;
+} NormStop;
+
+static bool norm_stop(NormStop *n, uint32_t steps)
+{
+    n->steps += steps;
+    if (n->steps < 1 << 16)
+        return false;
+    n->steps = 0;
+    return n->stop && n->stop(n->opaque);
+}
+
+static bool sort_cc(int *buf, int len, NormStop *ns)
 {
     int i, j, k, cc, cc1, start, ch1;
 
     for(i = 0; i < len; i++) {
+        if (norm_stop(ns, 1))
+            return true;
         cc = unicode_get_cc(buf[i]);
         if (cc != 0) {
             start = i;
@@ -1035,11 +1053,14 @@ static void sort_cc(int *buf, int len)
                     k--;
                 }
                 buf[k + 1] = ch1;
+                if (norm_stop(ns, j - k))
+                    return true;
                 j++;
             }
             i = j;
         }
     }
+    return false;
 }
 
 static void to_nfd_rec(DynBuf *dbuf,
@@ -1088,9 +1109,10 @@ static int compose_pair(uint32_t c0, uint32_t c1)
 
 int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                       UnicodeNormalizationEnum n_type,
-                      void *opaque, DynBufReallocFunc *realloc_func)
+                      void *opaque, DynBufReallocFunc *realloc_func, UnicodeStopFunc *stop)
 {
     int *buf, buf_len, i, p, starter_pos, cc, last_cc, out_len;
+    NormStop ns = { stop, opaque, 0 };
     bool is_compat;
     DynBuf dbuf_s, *dbuf = &dbuf_s;
     
@@ -1118,7 +1140,15 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     not_latin1: ;
     }
 
-    to_nfd_rec(dbuf, (const int *)src, src_len, is_compat);
+    for (i = 0; i < src_len; i += 4096) {
+        to_nfd_rec(dbuf, (const int *)src + i, src_len - i < 4096 ? src_len - i : 4096, is_compat);
+        if (norm_stop(&ns, 4096)) {
+        stopped:
+            dbuf_free(dbuf);
+            *pdst = NULL;
+            return -2;
+        }
+    }
     if (dbuf_error(dbuf)) {
     fail:
         dbuf_free(dbuf);
@@ -1128,7 +1158,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
     buf = (int *)dbuf->buf;
     buf_len = dbuf->size / sizeof(int);
 
-    sort_cc(buf, buf_len);
+    if (sort_cc(buf, buf_len, &ns))
+        goto stopped;
 
     if (buf_len <= 1 || (n_type & 1) != 0) {
         /* NFD / NFKD */
@@ -1152,6 +1183,8 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
             last_cc = 256;
             starter_pos--;
         }
+        if (norm_stop(&ns, out_len - starter_pos))
+            goto stopped;
         if (starter_pos >= 0 &&
             (p = compose_pair(buf[starter_pos], buf[i])) != 0) {
             buf[starter_pos] = p;

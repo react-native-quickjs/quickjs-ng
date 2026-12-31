@@ -103,9 +103,14 @@ bool lre_is_id_start(uint32_t c);
 bool lre_is_id_continue(uint32_t c);
 bool lre_is_white_space(uint32_t c);
 
+/* not 0: to stop */
+typedef int UnicodeStopFunc(void *opaque);
+
+/* The length, -1 without memory, -2 when `stop`, which can be NULL, said so. */
 int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
                       UnicodeNormalizationEnum n_type,
-                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size));
+                      void *opaque, void *(*realloc_func)(void *opaque, void *ptr, size_t size),
+                      UnicodeStopFunc *stop);
 
 /* Unicode character range functions */
 

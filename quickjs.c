@@ -1424,6 +1424,7 @@ struct JSRuntime {
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
     bool gc_bounded; /* see JS_SetGCBound */
+    size_t worked; /* what the engine's own functions did since the last look at whether to stop (js_work) */
     /* the tables of the stack scan, see ss_take_tables */
     JSValue *ss_vec;
     uintptr_t *ss_sw;
@@ -6250,10 +6251,52 @@ void *js_calloc(JSContext *ctx, size_t count, size_t size)
     return ptr;
 }
 
+/* The engine's own functions have no polls, and one call can take as long as many turns of a loop. They tell how much they do, in elements or in
+   units of 8 bytes. js_worked only counts: with enough, the next poll of the program looks whether to stop, not the ten thousandth. js_work looks
+   itself, for work that has no end or a long one: -1 with an exception when it is to stop. Neither frees anything or runs JS. */
+enum { JS_WORK_LOOK = 1 << 16 };
+static no_inline void js_worked_enough(JSContext *ctx);
+static no_inline __exception int js_work_look(JSContext *ctx);
+
+static inline void js_worked(JSContext *ctx, size_t n)
+{
+    if (unlikely((ctx->rt->worked += n) >= JS_WORK_LOOK))
+        js_worked_enough(ctx);
+}
+
+static inline __exception int js_work(JSContext *ctx, size_t n)
+{
+    return unlikely((ctx->rt->worked += n) >= JS_WORK_LOOK) ? js_work_look(ctx) : 0;
+}
+
+/* For a loop over a text whose turns are too short to count each: `k` is where it is, `*next` where to count again, 0 at first. */
+static inline __exception int js_work_text(JSContext *ctx, uint32_t k, uint32_t *next)
+{
+    if (likely(k < *next))
+        return 0;
+    *next = k + 4096;
+    return js_work(ctx, 4096);
+}
+
+/* For one pass over n elements, which few calls make over many. */
+static inline void js_worked_pass(JSContext *ctx, size_t n)
+{
+    if (unlikely(n >= 1 << 12))
+        js_worked(ctx, n);
+}
+
+/* Most of what is large is read or written from end to end, so asking for it counts. */
+static inline void js_worked_block(JSContext *ctx, size_t size)
+{
+    if (unlikely(size >= 1 << 14))
+        js_worked(ctx, size >> 3);
+}
+
 /* Throw out of memory in case of error */
 void *js_malloc(JSContext *ctx, size_t size)
 {
     void *ptr;
+    js_worked_block(ctx, size);
     ptr = js_malloc_rt(ctx->rt, size);
     if (unlikely(!ptr)) {
         JS_ThrowOutOfMemory(ctx);
@@ -6266,6 +6309,7 @@ void *js_malloc(JSContext *ctx, size_t size)
 void *js_mallocz(JSContext *ctx, size_t size)
 {
     void *ptr;
+    js_worked_block(ctx, size);
     ptr = js_mallocz_rt(ctx->rt, size);
     if (unlikely(!ptr)) {
         JS_ThrowOutOfMemory(ctx);
@@ -6283,6 +6327,7 @@ void js_free(JSContext *ctx, void *ptr)
 void *js_realloc(JSContext *ctx, void *ptr, size_t size)
 {
     void *ret;
+    js_worked_block(ctx, size);
     ret = js_realloc_rt(ctx->rt, ptr, size);
     if (unlikely(!ret && size != 0)) {
         JS_ThrowOutOfMemory(ctx);
@@ -7282,6 +7327,7 @@ static JSString *js_alloc_string_rt(JSRuntime *rt, int max_len, int is_wide_char
 static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
 {
     JSString *p;
+    js_worked_block(ctx, (size_t)max_len << is_wide_char);
     p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
     if (unlikely(!p)) {
         JS_ThrowOutOfMemory(ctx);
@@ -23330,6 +23376,7 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
+    rt->worked = 0;
 #if QJS_EMBED
     if (unlikely(JS_RELAXED_LOAD(rt->embed.attention) != 0) && js_embed_attention(ctx))
         return -1;
@@ -23388,6 +23435,48 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
         }
     }
     return 0;
+}
+
+#if QJS_EMBED
+static void js_embed_raise(JSRuntime *rt);
+#endif
+
+/* Whether the program is to stop, for places where nothing may be freed and no JS run. */
+static bool js_stop_asked(JSContext *ctx)
+{
+    JSRuntime *rt = ctx->rt;
+
+#if QJS_EMBED
+    if (unlikely((JS_RELAXED_LOAD(rt->embed.attention) & (JS_ATT_TERMINATE | JS_ATT_TERMINATING)) != 0)) {
+        js_embed_raise(rt);
+        return true;
+    }
+#endif
+    return rt->interrupt_handler != NULL && rt->interrupt_handler(ctx, rt->interrupt_opaque);
+}
+
+static void js_poll_next(JSContext *ctx)
+{
+    ctx->interrupt_counter = 1;
+#if QJS_JIT
+    ctx->jit_tick = 1;
+#endif
+}
+
+static no_inline void js_worked_enough(JSContext *ctx)
+{
+    ctx->rt->worked = JS_WORK_LOOK;     /* so that a js_work that comes before the poll looks, too */
+    js_poll_next(ctx);
+}
+
+static no_inline __exception int js_work_look(JSContext *ctx)
+{
+    ctx->rt->worked = 0;
+    js_poll_next(ctx);
+    if (likely(!js_stop_asked(ctx)))
+        return 0;
+    JS_ThrowInterrupted(ctx);
+    return -1;
 }
 
 static inline __exception int js_poll_interrupts(JSContext *ctx)
@@ -25319,12 +25408,16 @@ static int JS_TryGetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx,
             return true;
         if (js_array_lacks(ctx, p, idx)) {
             *pval = JS_UNDEFINED;
+            if (js_work(ctx, 1)) {
+                *pval = JS_EXCEPTION;
+                return -1;
+            }
             return false;
         }
     }
     val = JS_EXCEPTION;
     present = -1;
-    prop = JS_NewAtomInt64(ctx, idx);
+    prop = js_work(ctx, 1) ? JS_ATOM_NULL : JS_NewAtomInt64(ctx, idx);
     if (likely(prop != JS_ATOM_NULL)) {
         present = JS_HasProperty(ctx, obj, prop);
         if (present > 0) {
@@ -25352,9 +25445,9 @@ JSValue JS_GetPropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx)
         if (js_get_fast_array_element(ctx, p, idx, &val))
             return val;
         if (js_array_lacks(ctx, p, idx))
-            return JS_UNDEFINED;
+            return js_work(ctx, 1) ? JS_EXCEPTION : JS_UNDEFINED;
     }
-    prop = JS_NewAtomInt64(ctx, idx);
+    prop = js_work(ctx, 1) ? JS_ATOM_NULL : JS_NewAtomInt64(ctx, idx);
     if (prop == JS_ATOM_NULL)
         return JS_EXCEPTION;
 
@@ -25842,6 +25935,11 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
                                   JSValue val, int flags)
 {
     uint32_t new_len, array_len;
+
+    if (js_work(ctx, 1)) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
     /* extend the array by one */
     /* XXX: convert to slow array if new_len > 2^31-1 elements */
     new_len = p->u.array.count + 1;
@@ -27153,6 +27251,10 @@ int JS_SetPropertyInt64(JSContext *ctx, JSValueConst this_obj,
     JSAtom prop;
     int res;
 
+    if (js_work(ctx, 1)) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
     if ((uint64_t)idx <= INT32_MAX) {
         /* fast path for fast arrays */
         return JS_SetPropertyValue(ctx, this_obj, js_int32(idx), val,
@@ -29420,6 +29522,8 @@ int JS_DeletePropertyInt64(JSContext *ctx, JSValueConst obj, int64_t idx, int fl
     JSAtom prop;
     int res;
 
+    if (js_work(ctx, 1))
+        return -1;
     if ((uint64_t)idx <= JS_ATOM_MAX_INT) {
         /* fast path for fast arrays */
         return JS_DeleteProperty(ctx, obj, __JS_AtomFromUInt32(idx), flags);
@@ -30676,6 +30780,7 @@ static JSBigInt *js_bigint_mul(JSContext *ctx, const JSBigInt *a,
         r = NULL;
         t = sbuf;
     }
+    js_worked(ctx, (size_t)a->len * b->len);
     js_mp_mul_basecase(t, a->tab, a->len, b->tab, b->len);
     /* correct the result if negative operands (no overflow is
        possible) */
@@ -30764,6 +30869,7 @@ static JSBigInt *js_bigint_divrem(JSContext *ctx, const JSBigInt *a,
             ra[na++] = h;
     }
 
+    js_worked(ctx, (size_t)(na - nb + 1) * nb);
     js_mp_divnorm(tabq, ra, na, tabb, nb);
 
     if (is_rem) {
@@ -31314,6 +31420,10 @@ static JSBigInt *js_bigint_from_string(JSContext *ctx,
             if (len == 1 && r->tab[0] == 0) {
                 r->tab[0] = v;
             } else {
+                if (js_work(ctx, len)) {
+                    js_free(ctx, r);
+                    return NULL;
+                }
                 h = js_mp_mul1(r->tab, r->tab, len, js_pow_dec[i], v);
                 if (h != 0) {
                     r->tab[len++] = h;
@@ -31512,6 +31622,11 @@ static JSValue js_bigint_to_string1(JSContext *ctx, JSValueConst val, int radix)
                     }
                     break;
                 } else {
+                    if (js_work(ctx, len)) {
+                        js_free(ctx, tmp);
+                        js_free(ctx, buf);
+                        return JS_EXCEPTION;
+                    }
                     if (radix_base >> (JS_LIMB_BITS - 1))
                         v = js_mp_div1norm(r->tab, r->tab, len, radix_base, 0);
                     else
@@ -31913,6 +32028,7 @@ static JSValue JS_ToNumberHintFree(JSContext *ctx, JSValue val,
             JS_FreeValue(ctx, val);
             if (!str)
                 return JS_EXCEPTION;
+            js_worked_pass(ctx, len);
             p = str;
             p += skip_spaces(p);
             if ((p - str) == len) {
@@ -34613,9 +34729,11 @@ sp[-1] = JS_UNDEFINED;
     if (tag_is_string(tag1) && tag_is_string(tag2)) {
         if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
         strings:
+            js_worked_pass(ctx, JS_VALUE_GET_STRING(op1)->len >> 3);
             res = js_string_compare(JS_VALUE_GET_STRING(op1),
                                     JS_VALUE_GET_STRING(op2));
         } else {
+            js_worked_pass(ctx, string_rope_get_len(op1) >> 3);
             res = js_string_rope_compare(op1, op2, false);
         }
         switch(op) {
@@ -34944,9 +35062,11 @@ static bool js_strict_eq2(JSContext *ctx, JSValueConst op1, JSValueConst op2,
             if (!tag_is_string(tag2)) {
                 res = false;
             } else if (tag1 == JS_TAG_STRING && tag2 == JS_TAG_STRING) {
+                js_worked_pass(ctx, JS_VALUE_GET_STRING(op1)->len >> 3);
                 res = js_string_eq(JS_VALUE_GET_STRING(op1),
                                    JS_VALUE_GET_STRING(op2));
             } else {
+                js_worked_pass(ctx, string_rope_get_len(op1) >> 3);
                 res = (js_string_rope_compare(op1, op2, true) == 0);
             }
         }
@@ -37567,6 +37687,8 @@ static __exception int JS_CopyDataProperties(JSContext *ctx,
     }
 
     for (i = 0; i < tab_atom_count; i++) {
+        if (js_work(ctx, 4))
+            goto exception;
         if (pexcl) {
             ret = JS_GetOwnPropertyInternal(ctx, NULL, pexcl, tab_atom[i].atom);
             if (ret) {
@@ -67472,6 +67594,8 @@ static __exception int next_token(JSParseState *s)
         JS_ThrowStackOverflow(s->ctx);
         return -1;
     }
+    if (js_work(s->ctx, 1))
+        return -1;
 
     free_token(s, &s->token);
 
@@ -109300,6 +109424,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
 #endif
 
     ctx->rt->eval_keep = NULL;
+    js_worked_pass(ctx, input_len);
 #if JS_ENABLE_DEBUGGER
     JSRuntime *const rt = ctx->rt;
     const uint32_t cur = rt->cur_script;
@@ -119312,6 +119437,8 @@ static int JS_CopySubArray(JSContext *ctx,
                prototype chain, we can optimize only the cases where
                all the elements are present in the array. */
             l = count - i;
+            if (js_work(ctx, min_int64(l, len)))
+                return -1;
             if (dir < 0) {
                 l = min_int64(l, from + 1);
                 l = min_int64(l, to + 1);
@@ -120839,6 +120966,8 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
             goto exception;
     }
 
+    if (js_get_fast_array_ro(ctx, obj, &(JSValue *){ NULL }, &(uint32_t){ 0 }))
+        js_worked_pass(ctx, max_int64(end - start, 0));
 #if QJS_PACKED_ARRAYS
     if (JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
@@ -120983,6 +121112,7 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
             if (count > len)
                 count = len;
             if (n < count) {
+                js_worked_pass(ctx, count - n);
                 n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_SAME_VALUE_ZERO);
                 if (n < count)
                     goto done;
@@ -121044,6 +121174,7 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
             if (count > len)
                 count = len;
             if (n < count) {
+                js_worked_pass(ctx, count - n);
                 n = js_fast_values_find(ctx, arrp, n, count, argv[0], JS_EQ_STRICT);
                 if (n < count)
                     goto done;
@@ -121105,6 +121236,7 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
         }
 #endif
         if (js_get_fast_array_ro(ctx, obj, &arrp, &count) && count == len) {
+            js_worked_pass(ctx, n + 1);
             for (; n >= 0; n--) {
                 if (js_strict_eq2_fast(ctx, argv[0], arrp[n],
                                   JS_EQ_STRICT)) {
@@ -121453,6 +121585,7 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             if (shift) {
                 gcp_reorder(ctx->rt, p);
                 res = arrp[0];
+                js_worked_pass(ctx, count32);
                 memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
             } else {
                 res = arrp[count32];
@@ -121468,8 +121601,10 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             count32 = p->u.array.count - 1;
             arrp = JS_ARR_VALS(p);
             res = arrp[shift ? 0 : count32];
-            if (shift)
+            if (shift) {
+                js_worked_pass(ctx, count32);
                 memmove(arrp, arrp + 1, count32 * sizeof(*arrp));
+            }
             p->u.array.count = count32;
             p->prop[0].u.value = js_int32(count32);
             return res;
@@ -121500,6 +121635,7 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
             if (shift) {
                 gcp_reorder(ctx->rt, p);
                 res = arrp[0];
+                js_worked_pass(ctx, count32);
                 memmove(arrp, arrp + 1, (count32 - 1) * sizeof(*arrp));
                 p->u.array.count--;
             } else {
@@ -121688,6 +121824,7 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
         uint32_t ll, hh;
 
         if (count32 > 1) {
+            js_worked_pass(ctx, count32);
             gcp_reorder(ctx->rt, JS_VALUE_GET_PTR(obj));
             for (ll = 0, hh = count32 - 1; ll < hh; ll++, hh--) {
                 lval = arrp[ll];
@@ -122009,6 +122146,7 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
             sp_vals = JS_ARR_VALS(sp);
             for (k = start; k < start + del_count; k++)
                 JS_FreeValue(ctx, sp_vals[k]);
+            js_worked_pass(ctx, len - start);
             memmove(sp_vals + start + item_count, sp_vals + start + del_count,
                     (size_t)(len - (start + del_count)) * sizeof(JSValue));
             for (i = 0; i < item_count; i++)
@@ -122287,7 +122425,7 @@ static int js_array_cmp_numeric_shape(JSFunctionBytecode *b)
 
 /* Sorts `n` doubles, keeping equal values in their order: `tmp` is scratch of `n`
    elements. A NaN is never present, so every comparison is a total order. */
-static void js_array_merge_sort_num(double *a, double *tmp, uint32_t n, int sign)
+static __exception int js_array_merge_sort_num(JSContext *ctx, double *a, double *tmp, uint32_t n, int sign)
 {
     uint32_t width, i, lo, mid, hi, l, r, k;
 
@@ -122297,6 +122435,8 @@ static void js_array_merge_sort_num(double *a, double *tmp, uint32_t n, int sign
             hi = lo + 2 * width < n ? lo + 2 * width : n;
             if (mid >= hi)
                 continue;
+            if (js_work(ctx, hi - lo))
+                return -1;
             l = lo;
             r = mid;
             k = lo;
@@ -122314,6 +122454,7 @@ static void js_array_merge_sort_num(double *a, double *tmp, uint32_t n, int sign
             memcpy(a + lo, tmp + lo, (size_t)(hi - lo) * sizeof(a[0]));
         }
     }
+    return 0;
 }
 /* The numeric fast path: every element of `obj` is a number, there is no hole and no
    NaN, and the comparator is the subtraction one. The doubles are sorted directly and
@@ -122358,7 +122499,11 @@ static int js_array_sort_numeric(JSContext *ctx, JSValueConst obj, int64_t len,
         else
             vals[i] = JS_VALUE_GET_FLOAT64(arrp[i]);
     }
-    js_array_merge_sort_num(vals, tmp, count, sign);
+    if (js_array_merge_sort_num(ctx, vals, tmp, count, sign)) {
+        js_free(ctx, vals);
+        js_free(ctx, tmp);
+        return -1;
+    }
     /* write back in the element kind the array already has */
     for (i = 0; i < count; i++) {
         JSValue nv;
@@ -122537,6 +122682,8 @@ static int js_array_cmp_generic(const void *a, const void *b, void *opaque) {
                 goto exception;
             bp->str = JS_VALUE_GET_STRING(str);
         }
+        if (js_work(ctx, 1 + (min_uint32(ap->str->len, bp->str->len) >> 3)))
+            goto exception;
         cmp = js_string_compare(ap->str, bp->str);
     }
     if (cmp != 0)
@@ -122814,7 +122961,7 @@ static JSValue *js_array_sort_elements(JSContext *ctx, JSValueConst obj, uint32_
 /* A string to sort: its first 8 characters as a number, which decide nearly always. */
 typedef struct JSSortText { uint64_t k; JSValue v; } JSSortText;
 
-static inline bool js_sort_text_le(const JSSortText *a, const JSSortText *b)
+static inline bool js_sort_text_le(JSContext *ctx, const JSSortText *a, const JSSortText *b, bool *stop)
 {
     JSString *x, *y;
     int d;
@@ -122825,20 +122972,23 @@ static inline bool js_sort_text_le(const JSSortText *a, const JSSortText *b)
     y = JS_VALUE_GET_STRING(b->v);
     if (x == y)
         return true;
+    /* parts of one long text take no memory of their own */
+    if (*stop || (*stop = js_work(ctx, min_int(x->len, y->len) >> 3) != 0))
+        return true;
     d = memcmp(str8(x), str8(y), min_int(x->len, y->len));
     return d != 0 ? d < 0 : x->len <= y->len;
 }
 
 /* An intact array of flat strings of narrow characters, in the default order. The elements only change places: no reference is counted, no code
-   of the program runs, and a nursery cell stays one. False: nothing was done. */
-static bool js_array_sort_texts(JSContext *ctx, JSValueConst obj, int64_t len)
+   of the program runs, and a nursery cell stays one. 0: nothing was done, -1: nor is it to be, there is an exception. */
+static int js_array_sort_texts(JSContext *ctx, JSValueConst obj, int64_t len)
 {
     JSSortText buf[128], *a = buf, *b, *t;
     JSObject *p;
     JSValue *v;
     uint32_t n, i, j, w, m, e, l, r;
     uint8_t c[8];
-    bool ordered = true;
+    bool ordered = true, stop = false;
 
     if (len < 1 || len > (1 << 24) || JS_VALUE_GET_TAG(obj) != JS_TAG_OBJECT)
         return false;
@@ -122861,7 +123011,7 @@ static bool js_array_sort_texts(JSContext *ctx, JSValueConst obj, int64_t len)
         a[i].k = __builtin_bswap64(a[i].k);        /* the processors this runs on have the low byte first */
         a[i].v = v[i];
         if (i != 0 && ordered)
-            ordered = js_sort_text_le(&a[i - 1], &a[i]);
+            ordered = js_sort_text_le(ctx, &a[i - 1], &a[i], &stop);
     }
     if (!ordered) {
         /* runs of 8 by insertion, then merged */
@@ -122869,29 +123019,30 @@ static bool js_array_sort_texts(JSContext *ctx, JSValueConst obj, int64_t len)
             for (i = l + 1; i < n && i < l + 8; i++) {
                 JSSortText x = a[i];
 
-                for (j = i; j > l && !js_sort_text_le(&a[j - 1], &x); j--)
+                for (j = i; j > l && !js_sort_text_le(ctx, &a[j - 1], &x, &stop); j--)
                     a[j] = a[j - 1];
                 a[j] = x;
             }
-        for (w = 8, b = a + n; w < n; w *= 2) {
-            for (l = 0; l < n; l += 2 * w) {
+        for (w = 8, b = a + n; w < n && !stop; w *= 2) {
+            for (l = 0; l < n && !stop; l += 2 * w) {
                 m = min_uint32(l + w, n);
                 e = min_uint32(m + w, n);
+                stop = js_work(ctx, e - l) != 0;
                 for (i = j = l, r = m; j < e; j++)
-                    b[j] = i < m && (r >= e || js_sort_text_le(&a[i], &a[r])) ? a[i++] : a[r++];
+                    b[j] = i < m && (r >= e || js_sort_text_le(ctx, &a[i], &a[r], &stop)) ? a[i++] : a[r++];
             }
             t = a;
             a = b;
             b = t;
         }
-        for (i = 0; i < n; i++)
+        for (i = 0; i < n && !stop; i++)
             v[i] = a[i].v;
         if (n > countof(buf) / 2 && b < a)
             a = b;                      /* the block's start */
     }
     if (n > countof(buf) / 2)
         js_free_rt(ctx->rt, a);
-    return true;
+    return stop ? -1 : 1;
 }
 
 static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
@@ -122916,8 +123067,13 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
     obj = JS_ToObject(ctx, this_val);
     if (js_get_length64(ctx, &len, obj))
         goto exception;
-    if (!asc.has_method && js_array_sort_texts(ctx, obj, len))
-        return obj;
+    if (!asc.has_method) {
+        present = js_array_sort_texts(ctx, obj, len);
+        if (present < 0)
+            goto exception;
+        if (present > 0)
+            return obj;
+    }
     if (asc.has_method) {
         /* Array.prototype.sort unmodified, so the fast path cannot change what the
            property means, and a comparator that is exactly a subtraction */
@@ -125061,6 +125217,7 @@ static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val,
 {
     const char *str, *p;
     int flags;
+    size_t len;
     int32_t radix;
     JSValue ret;
 
@@ -125093,9 +125250,10 @@ static JSValue js_parseInt(JSContext *ctx, JSValueConst this_val,
         }
     }
 
-    str = JS_ToCString(ctx, argv[0]);
+    str = JS_ToCStringLen(ctx, &len, argv[0]);
     if (!str)
         return JS_EXCEPTION;
+    js_worked_pass(ctx, len);
     if (JS_ToInt32(ctx, &radix, argv[1])) {
         JS_FreeCString(ctx, str);
         return JS_EXCEPTION;
@@ -125127,6 +125285,7 @@ static JSValue js_parseFloat(JSContext *ctx, JSValueConst this_val,
 
         while (i < n && is_digit((uint8_t)b[i]))
             i++;
+        js_worked_pass(ctx, i);
         if (i > 0 && i + 1 < n && b[i] == '.' && is_digit((uint8_t)b[i + 1])) {
             for (i++; i < n && is_digit((uint8_t)b[i]); i++)
                 ;
@@ -125684,18 +125843,31 @@ static int string_indexof_char(JSString *p, int c, int from)
     return -1;
 }
 
-static int string_indexof(JSString *p1, JSString *p2, int from)
+/* -1: it is not there. -2: there is an exception, the program is to stop: with a long text to find, each place can take as long as the text is. */
+static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
 {
     /* assuming 0 <= from <= p1->len */
-    int c, i, j, len1 = p1->len, len2 = p2->len;
+    int c, i, j, len1 = p1->len, len2 = p2->len, places, n;
     if (len2 == 0)
         return from;
-    if (len2 >= 2 && p1->is_wide_char == p2->is_wide_char)
-        return p1->is_wide_char ? js_u16_search(str16(p1), len1, str16(p2), len2, from) : js_u8_search(str8(p1), len1, str8(p2), len2, from);
+    if (len2 >= 2 && p1->is_wide_char == p2->is_wide_char) {
+        places = len2 < 64 ? len1 : max_int(64, (1 << 24) / len2);
+        for (i = from; i + len2 <= len1; i += places) {
+            n = len1 - len2 - i < places ? len1 : i + places + len2 - 1;
+            j = p1->is_wide_char ? js_u16_search(str16(p1), n, str16(p2), len2, i) : js_u8_search(str8(p1), n, str8(p2), len2, i);
+            if (j >= 0 || n == len1)
+                return j;
+            if (js_work(ctx, JS_WORK_LOOK / 4))
+                return -2;
+        }
+        return -1;
+    }
     for (i = from, c = string_get(p2, 0); i + len2 <= len1; i = j + 1) {
         j = string_indexof_char(p1, c, i);
         if (j < 0 || j + len2 > len1)
             break;
+        if (js_work(ctx, 1 + (len2 >> 4)))
+            return -2;
         if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
             return j;
     }
@@ -125731,6 +125903,7 @@ static JSValue js_string_isWellFormed(JSContext *ctx, JSValueConst this_val,
     if (!p->is_wide_char || p->len == 0)
         goto done; // by definition well-formed
 
+    js_worked_pass(ctx, p->len >> 1);
     for (i = 0, n = p->len; i < n; i++) {
         c = str16(p)[i];
         if (!is_surrogate(c))
@@ -125803,8 +125976,13 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
         p1 = JS_VALUE_GET_STRING(argv[0]);
         pos = argc < 2 ? 0 : min_int(max_int(JS_VALUE_GET_INT(argv[1]), 0), p->len);
         if (likely(p1->len == 1))
-            return js_int32(string_indexof_char(p, string_get(p1, 0), pos));
-        return js_int32(p1->len <= p->len - pos ? string_indexof(p, p1, pos) : -1);
+            ret = string_indexof_char(p, string_get(p1, 0), pos);
+        else
+            ret = p1->len <= p->len - pos ? string_indexof(ctx, p, p1, pos) : -1;
+        if (ret < -1)
+            return JS_EXCEPTION;
+        js_worked_pass(ctx, ((ret < 0 ? p->len : ret) - pos) >> 3);
+        return js_int32(ret);
     }
     str = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(str))
@@ -125843,9 +126021,12 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
         inc = 1;
     }
     ret = -1;
+    js_worked_pass(ctx, len >> 3);
     if (len >= v_len && inc * (stop - start) >= 0) {
         if (!lastIndexOf) {
-            ret = string_indexof(p, p1, start);
+            ret = string_indexof(ctx, p, p1, start);
+            if (ret < -1)
+                goto fail;
         } else {
             for (i = start;; i--) {
 #ifdef JS_SIMD
@@ -125857,6 +126038,8 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
                         break;
                 }
 #endif
+                if (js_work(ctx, 1 + (v_len >> 4)))
+                    goto fail;
                 if (!string_cmp(p, p1, i, 0, v_len)) {
                     ret = i;
                     break;
@@ -125892,8 +126075,11 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
         p1 = JS_VALUE_GET_STRING(argv[0]);
         if (p1->len > p->len)
             return JS_FALSE;
-        if (magic == 0)
-            return js_bool(string_indexof(p, p1, 0) >= 0);
+        js_worked_pass(ctx, (magic == 0 ? p->len : p1->len) >> 3);
+        if (magic == 0) {
+            ret = string_indexof(ctx, p, p1, 0);
+            return ret < -1 ? JS_EXCEPTION : js_bool(ret >= 0);
+        }
         return js_bool(!string_cmp(p, p1, magic == 2 ? p->len - p1->len : 0, 0, p1->len));
     }
     str = JS_ToStringCheckObject(ctx, this_val);
@@ -125917,6 +126103,7 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
         if (JS_ToInt32Clamp(ctx, &pos, argv[1], 0, len, 0))
             goto fail;
     }
+    js_worked_pass(ctx, len >> 3);
     len -= v_len;
     ret = 0;
     if (magic == 0) {
@@ -125933,7 +126120,10 @@ static JSValue js_string_includes(JSContext *ctx, JSValueConst this_val,
     }
     if (start >= 0 && start <= stop) {
         if (magic == 0) {
-            ret = (string_indexof(p, p1, start) >= 0);
+            ret = string_indexof(ctx, p, p1, start);
+            if (ret < -1)
+                goto fail;
+            ret = ret >= 0;
         } else {
             for (i = start;; i++) {
                 if (!string_cmp(p, p1, i, 0, v_len)) {
@@ -126577,7 +126767,11 @@ static JSValue js_string_replace_plain(JSContext *ctx, JSString *sp, JSString *w
         return JS_MKPTR(JS_TAG_STRING, q);
     }
     do {
-        pos = string_indexof(sp, what, from);
+        pos = string_indexof(ctx, sp, what, from);
+        if (pos < -1) {
+            ret = JS_EXCEPTION;
+            goto done;
+        }
         if (pos < 0)
             break;
         if (n == room) {
@@ -126710,8 +126904,10 @@ static JSValue js_string_replace_body(JSContext *ctx, JSValueConst this_val,
             else
                 pos = endOfLastMatch + 1;
         } else {
-            pos = string_indexof(sp, searchp, endOfLastMatch);
+            pos = string_indexof(ctx, sp, searchp, endOfLastMatch);
         }
+        if (pos < -1 || js_work(ctx, 1))
+            goto exception;
         if (pos < 0) {
             if (is_first) {
                 string_buffer_free(b);
@@ -126793,8 +126989,8 @@ static JSValue js_split_plain(JSContext *ctx, JSString *s, JSString *sep)
     if (t->split[slot % SPLIT_TEXTS].s == s && t->split[slot % SPLIT_TEXTS].sep == sep)
         return js_create_array(ctx, (int)t->split[slot % SPLIT_TEXTS].n, (JSValueConst *)t->split[slot % SPLIT_TEXTS].part);
     for (p = n = 0;; p = e + w) {
-        e = p <= len - w ? string_indexof(s, sep, p) : -1;
-        r = n == SPLIT_MAX_PARTS ? JS_UNINITIALIZED : js_sub_string(ctx, s, p, e < 0 ? len : e);
+        e = p <= len - w ? string_indexof(ctx, s, sep, p) : -1;
+        r = e < -1 ? JS_EXCEPTION : n == SPLIT_MAX_PARTS ? JS_UNINITIALIZED : js_sub_string(ctx, s, p, e < 0 ? len : e);
         if (JS_IsException(r) || n == SPLIT_MAX_PARTS) {
             while (n != 0)
                 JS_FreeValue(ctx, part[--n]);
@@ -126958,8 +127154,8 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         int n = 0, i;
 
         for (;;) {
-            e = p <= s - r ? string_indexof(sp, rp, p) : -1;
-            T = js_sub_string(ctx, sp, p, e < 0 ? s : e);
+            e = p <= s - r ? string_indexof(ctx, sp, rp, p) : -1;
+            T = e < -1 ? JS_EXCEPTION : js_sub_string(ctx, sp, p, e < 0 ? s : e);
             if (JS_IsException(T))
                 break;
             part[n++] = T;
@@ -126990,7 +127186,9 @@ static JSValue js_string_split_body(JSContext *ctx, JSValueConst this_val,
         }
     }
     for (q = p; q <= s - r; q = p = e + r) {
-        e = string_indexof(sp, rp, q);
+        e = string_indexof(ctx, sp, rp, q);
+        if (e < -1)
+            goto exception;
         if (e < 0)
             break;
         T = js_sub_string(ctx, sp, p, e);
@@ -127279,6 +127477,7 @@ static JSValue js_string_trim(JSContext *ctx, JSValueConst this_val,
         while (b > a && lre_is_space(string_get(p, b - 1)))
             b--;
     }
+    js_worked_pass(ctx, a + (len - b));
     ret = js_sub_string(ctx, p, a, b);
     JS_FreeValue(ctx, str);
     return ret;
@@ -127366,6 +127565,7 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
 
         an = p1->len;
         bn = p2->len;
+        js_worked_pass(ctx, min_int(an, bn) >> 3);
         cmp = memcmp(str8(p1), str8(p2), min_int(an, bn));
         return js_int32(cmp != 0 ? (cmp > 0) - (cmp < 0) : (an > bn) - (an < bn));
     }
@@ -127392,16 +127592,20 @@ static JSValue js_string_localeCompare(JSContext *ctx, JSValueConst this_val,
 
     // TODO(bnoordhuis) skip normalization when input is latin1
     an = unicode_normalize(&ts, as, an, UNICODE_NFC, ctx,
-                           js_dbuf_realloc);
-    if (an == -1)
+                           js_dbuf_realloc, lre_check_timeout);
+    if (an == -2)
+        JS_ThrowInterrupted(ctx);
+    if (an < 0)
         goto exception;
     js_free(ctx, as);
     as = ts;
 
     // TODO(bnoordhuis) skip normalization when input is latin1
     bn = unicode_normalize(&ts, bs, bn, UNICODE_NFC, ctx,
-                           js_dbuf_realloc);
-    if (bn == -1)
+                           js_dbuf_realloc, lre_check_timeout);
+    if (bn == -2)
+        JS_ThrowInterrupted(ctx);
+    if (bn < 0)
         goto exception;
     js_free(ctx, bs);
     bs = ts;
@@ -127431,7 +127635,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSString *p;
     int i, c, j, l;
-    uint32_t res[LRE_CC_RES_LEN_MAX];
+    uint32_t res[LRE_CC_RES_LEN_MAX], next = 0;
 
     val = JS_ToStringCheckObject(ctx, this_val);
     if (JS_IsException(val))
@@ -127444,6 +127648,7 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
         uint8_t first = to_lower ? 'A' : 'a', high = 0, changed = 0;
         uint32_t k, len8 = p->len;
 
+        js_worked_pass(ctx, len8 >> 3);
         /* no exit from the loops here: the compiler makes vector loops of them */
         for (k = 0; k < len8; k++) {
             high |= s8[k];
@@ -127471,6 +127676,8 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
     if (string_buffer_init(ctx, b, p->len))
         goto fail;
     for(i = 0; i < p->len;) {
+        if (js_work_text(ctx, i, &next))
+            goto fail;
         c = string_getc(p, &i);
         if (c == 0x3a3 && to_lower && test_final_sigma(p, i - 1)) {
             res[0] = 0x3c2; /* final sigma */
@@ -127584,6 +127791,7 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
         JS_FreeCString(ctx, form);
     }
 
+    js_worked_pass(ctx, string_rope_get_len(val));
     if (js_string_is_normal(val, n_type))
         return val;
     buf_len = JS_ToUTF32String(ctx, &buf, val);
@@ -127591,10 +127799,12 @@ static JSValue js_string_normalize(JSContext *ctx, JSValueConst this_val,
     if (buf_len < 0)
         return JS_EXCEPTION;
     out_len = unicode_normalize(&out_buf, buf, buf_len, n_type,
-                                ctx->rt, js_dbuf_realloc_rt);
+                                ctx, js_dbuf_realloc, lre_check_timeout);
     js_free(ctx, buf);
+    if (out_len == -2)
+        JS_ThrowInterrupted(ctx);
     if (out_len < 0)
-        return JS_ThrowOutOfMemory(ctx);
+        return JS_EXCEPTION;
     val = JS_NewUTF32String(ctx, out_buf, out_len);
     js_free(ctx, out_buf);
     return val;
@@ -128568,6 +128778,10 @@ static JSValue js_compile_regexp(JSContext *ctx, JSValueConst pattern,
     }
     JS_FreeCString(ctx, str);
     if (!re_bytecode_buf) {
+        if (re_bytecode_len == -2) {
+            JS_ThrowInterrupted(ctx);
+            return JS_EXCEPTION;
+        }
         if (re_bytecode_len < 0)
             return JS_ThrowOutOfMemory(ctx);
 #if QJS_EMBED
@@ -129170,10 +129384,7 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
 
 int lre_check_timeout(void *opaque)
 {
-    JSContext *ctx = opaque;
-    JSRuntime *rt = ctx->rt;
-    return (rt->interrupt_handler &&
-            rt->interrupt_handler(ctx, rt->interrupt_opaque));
+    return js_stop_asked(opaque);
 }
 
 void *lre_realloc(void *opaque, void *ptr, size_t size)
@@ -129189,7 +129400,7 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSValue str, ret;
     JSString *p;
-    uint32_t c, i;
+    uint32_t c, i, next = 0;
     char s[16];
 
     if (!JS_IsString(argv[0]))
@@ -129204,6 +129415,11 @@ static JSValue js_regexp_escape(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init2(ctx, b, 0, p->is_wide_char);
     for (i = 0; i < p->len; i++) {
+        if (js_work_text(ctx, i, &next)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
         c = p->is_wide_char ? (uint32_t)str16(p)[i] : (uint32_t)str8(p)[i];
         if (c < 33) {
             if (c >= 9 && c <= 13) {
@@ -129354,6 +129570,8 @@ static int js_regexp_find_source_atom(JSContext *ctx, JSString *str,
                 return 0;
             }
             start_index = candidate + 1;
+            if (js_work(ctx, 1 + (pattern->len >> 2)))
+                return LRE_RET_TIMEOUT;
         }
         start_index = chunk_end;
         if (start_index < limit && lre_check_timeout(ctx))
@@ -129389,6 +129607,8 @@ static int js_regexp_find_decoded_atom(JSContext *ctx, JSString *str,
                 return 0;
             }
             start_index = candidate + 1;
+            if (js_work(ctx, 1 + (len >> 2)))
+                return LRE_RET_TIMEOUT;
         }
         start_index = chunk_end;
         if (start_index < limit && lre_check_timeout(ctx))
@@ -130232,8 +130452,8 @@ static int js_regexp_match_generic(JSContext *ctx, uint8_t **capture,
 /* Run one match attempt starting at 'start_index', choosing the fastest
    applicable strategy. Same return convention as lre_exec. */
 static inline int
-js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d,
-                    JSRegExp *re, JSString *str, int start_index)
+js_regexp_match_raw1(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d,
+                     JSRegExp *re, JSString *str, int start_index)
 {
     const LreAotEntry *e_aot = NULL;
     JSReReq *e_req = NULL;
@@ -130276,6 +130496,17 @@ js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d
     default:
         return js_regexp_match_generic(ctx, capture, d, re, str, start_index);
     }
+}
+
+static inline int
+js_regexp_match_raw(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d,
+                    JSRegExp *re, JSString *str, int start_index)
+{
+    int rc = js_regexp_match_raw1(ctx, capture, d, re, str, start_index);
+
+    if (rc == 0 && str->len > start_index)
+        js_worked_pass(ctx, str->len - start_index);
+    return rc;
 }
 
 static int js_regexp_match_counted(JSContext *ctx, uint8_t **capture, const JSRegExpExecData *d, JSRegExp *re, JSString *str, int start_index);
@@ -130747,6 +130978,8 @@ static int js_re_matches_push(JSReMatches *m, uint8_t **capture,
     int i;
     int32_t *e;
 
+    if (js_work(m->ctx, 1))
+        return -1;
     if (m->n >= m->cap) {
         size_t ncap = m->cap ? m->cap * 2 : 8;
         int32_t *nv;
@@ -130796,7 +131029,7 @@ static int js_regexp_match_all_atom(JSContext *ctx, const JSRegExpExecData *d, J
         pat = d->metadata + LRE_META_HEADER_LEN;
         len = get_u32(d->metadata + LRE_META_LENGTH_OFFSET);
     }
-    if (len == 0)
+    if (len == 0 || len > 64)
         return 1;
     if (len > sp->len)
         return 0;
@@ -132595,6 +132828,8 @@ static int js_regexp_split_fast(JSContext *ctx, JSValue *pA, JSRegExp *re,
 
     each.aot = NULL;
     while (q < size) {
+        if (js_work(ctx, 1))
+            goto done;
         rc = js_regexp_match_next(ctx, capture, &each, &exec_data, re, strp, (int)q);
         if (rc != 1) {
             if (rc == 0)
@@ -133507,6 +133742,8 @@ static JSValue json_parse_value(JSParseState *s, JSONParseRecord *pr, int depth)
     if (pr) {
         pr->value = JS_UNDEFINED;
     }
+    if (js_work(ctx, 1))
+        return JS_EXCEPTION;
 
     switch(s->token.val) {
     case '{':
@@ -134225,6 +134462,7 @@ static JSValue js_json_parse(JSContext *ctx, JSValueConst this_val, int argc, JS
 
     if (JS_IsException(str))
         return JS_EXCEPTION;
+    js_worked_pass(ctx, string_rope_get_len(str));
     ret = js_json_parse_text(ctx, this_val, 2, args);
     if (JS_IsException(ret))
         js_name_json_error(ctx, str);
@@ -134660,6 +134898,8 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
         JS_ThrowStackOverflow(ctx);
         goto exception;
     }
+    if (js_work(ctx, 1))
+        goto exception;
 
     if (JS_IsObject(val)) {
         p = JS_VALUE_GET_OBJ(val);
@@ -136365,6 +136605,8 @@ static int js_proxy_get_own_property_names(JSContext *ctx,
     /* check duplicate properties (XXX: inefficient, could store the
      * properties an a temporary object to use the hash) */
     for(i = 1; i < len; i++) {
+        if (js_work(ctx, 1 + (i >> 3)))
+            goto fail;
         if (find_prop_key(tab, i, tab[i].atom) >= 0) {
             JS_THROW_V8(ctx, TYPE, "proxy: duplicate property", "'ownKeys' on proxy: trap returned duplicate entries", JS_UNDEFINED, JS_UNDEFINED);
             goto fail;
@@ -137039,6 +137281,8 @@ static int js_map_fill(JSContext *ctx, JSValueConst obj, JSValueConst adder, JSV
             return -1;
     }
     for (i = 0; i < n; i++) {
+        if (js_work(ctx, 1))
+            return -1;
         w = magic & MAGIC_SET ? &v[i] : vc(JS_ARR_VALS(JS_VALUE_GET_OBJ(v[i])));
         if (map_put(ctx, s, map_normalize_key_const(ctx, w[0]), magic & MAGIC_SET ? JS_UNDEFINED : w[1]))
             return -1;
@@ -137504,6 +137748,8 @@ static JSMapRecord *map_add_record(JSContext *ctx, JSMapState *s,
 {
     JSMapRecord *mr;
 
+    if (js_work(ctx, 1))
+        return NULL;
     if (unlikely(s->table_mem == NULL || s->used >= (s->group_mask + 1) * MAP_GROUP_USE) && map_table_grow(ctx, s))
         return NULL;
     if (s->few_free != 0) {
@@ -138284,7 +138530,7 @@ static JSValue js_map_iterator_next(JSContext *ctx, JSValueConst this_val,
     JSMapRecord *mr;
 
     it = JS_GetOpaque2(ctx, this_val, JS_CLASS_MAP_ITERATOR + magic);
-    if (!it) {
+    if (!it || js_work(ctx, 1)) {
         *pdone = false;
         return JS_EXCEPTION;
     }
@@ -142251,6 +142497,7 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSString *p;
     int k, c, c1, n, c_min;
+    uint32_t next = 0;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -142260,6 +142507,8 @@ static JSValue js_global_decodeURI(JSContext *ctx, JSValueConst this_val,
 
     p = JS_VALUE_GET_STRING(str);
     for (k = 0; k < p->len;) {
+        if (js_work_text(ctx, k, &next))
+            goto fail;
         c = string_get(p, k);
         if (c == '%') {
             c = hex_decode(ctx, p, k);
@@ -142363,6 +142612,7 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSString *p;
     int k, c, c1;
+    uint32_t next = 0;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -142371,6 +142621,8 @@ static JSValue js_global_encodeURI(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
     for (k = 0; k < p->len;) {
+        if (js_work_text(ctx, k, &next))
+            goto fail;
         c = string_get(p, k);
         k++;
         if (isURIUnescaped(c, isComponent)) {
@@ -142427,6 +142679,7 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSString *p;
     int i, len, c;
+    uint32_t next = 0;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -142435,6 +142688,11 @@ static JSValue js_global_escape(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_STRING(str);
     string_buffer_init(ctx, b, p->len);
     for (i = 0, len = p->len; i < len; i++) {
+        if (js_work_text(ctx, i, &next)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
         c = string_get(p, i);
         if (isUnescaped(c)) {
             string_buffer_putc16(b, c);
@@ -142453,6 +142711,7 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
     StringBuffer b_s, *b = &b_s;
     JSString *p;
     int i, len, c, n;
+    uint32_t next = 0;
 
     str = JS_ToString(ctx, argv[0]);
     if (JS_IsException(str))
@@ -142461,6 +142720,11 @@ static JSValue js_global_unescape(JSContext *ctx, JSValueConst this_val,
     string_buffer_init(ctx, b, 0);
     p = JS_VALUE_GET_STRING(str);
     for (i = 0, len = p->len; i < len; i++) {
+        if (js_work_text(ctx, i, &next)) {
+            JS_FreeValue(ctx, str);
+            string_buffer_free(b);
+            return JS_EXCEPTION;
+        }
         c = string_get(p, i);
         if (c == '%') {
             if (i + 6 <= len
@@ -144738,6 +145002,7 @@ static JSValue js_array_buffer_constructor2(JSContext *ctx,
                                             uint64_t len, uint64_t *max_len,
                                             JSClassID class_id)
 {
+    js_worked_block(ctx, len);
     return js_array_buffer_constructor3(ctx, new_target, len, max_len,
                                         class_id, NULL,
                                         js_array_buffer_realloc, NULL, true);
@@ -145679,6 +145944,7 @@ static bool js_typed_array_convert(JSContext *ctx, JSObject *p, uint8_t *d, JSOb
 
     size_t dn = (size_t)n << typed_array_size_log2(dc), sn = (size_t)n << typed_array_size_log2(sc);
 
+    js_worked_pass(ctx, n);
     if ((uintptr_t)d < (uintptr_t)s + sn && (uintptr_t)s < (uintptr_t)d + dn)
         return false;
     if (sc == JS_CLASS_FLOAT32_ARRAY || sc == JS_CLASS_FLOAT64_ARRAY) {
@@ -145719,6 +145985,7 @@ static bool js_typed_array_set_numbers(JSContext *ctx, JSObject *p, int64_t offs
         !js_get_fast_array(ctx, obj, &a, &n) || n != len || typed_array_is_immutable(p) || typed_array_is_oob(p) ||
         offset < 0 || offset + len > p->u.array.count)
         return false;
+    js_worked_pass(ctx, n);
     for (i = 0; i < n; i++) {
         int tag = js_tag_at(&a[i]);
         fl |= tag != JS_TAG_INT;
@@ -145797,6 +146064,7 @@ static JSValue js_typed_array_set_internal(JSContext *ctx,
         /* copying between typed objects */
         if (src_p->class_id == p->class_id) {
             /* same type, use memmove */
+            js_worked_pass(ctx, src_len);
             memmove(dest_abuf->data + dest_ta->offset + (offset << shift),
                     src_abuf->data + src_ta->offset, src_len << shift);
             goto done;
@@ -146259,6 +146527,7 @@ static JSValue js_typed_array_copyWithin(JSContext *ctx, JSValueConst this_val,
     count = min_int(count, space);
     if (count > 0) {
         shift = typed_array_size_log2(p->class_id);
+        js_worked_pass(ctx, count);
         memmove(p->u.array.u.uint8_ptr + (to << shift),
                 p->u.array.u.uint8_ptr + (from << shift),
                 count << shift);
@@ -146334,6 +146603,7 @@ static JSValue js_typed_array_fill(JSContext *ctx, JSValueConst this_val,
     // RAB may have been resized by evil .valueOf method
     final = min_int(final, p->u.array.count);
     shift = typed_array_size_log2(p->class_id);
+    js_worked_pass(ctx, max_int(final - k, 0));
     switch(shift) {
     case 0:
         if (k < final) {
@@ -146501,6 +146771,7 @@ static JSValue js_typed_array_indexOf(JSContext *ctx, JSValueConst this_val,
         k = min_int(k, len - 1);
     else
         k = min_int(k, len);
+    js_worked_pass(ctx, len);
     stop = min_int(stop, len);
 
     is_bigint = 0;
@@ -146823,6 +147094,7 @@ static JSValue js_typed_array_reverse(JSContext *ctx, JSValueConst this_val,
     if (typed_array_is_immutable(p))
         return JS_ThrowTypeErrorImmutableArrayBuffer(ctx);
     if (len > 0) {
+        js_worked_pass(ctx, len);
         switch (typed_array_size_log2(p->class_id)) {
         case 0:
             {
@@ -147143,8 +147415,18 @@ struct TA_sort_context {
     JSValueConst arr;
     JSValueConst cmp;
     JSValue (*getfun)(JSContext *ctx, const void *a);
+    int (*cmpfun)(const void *a, const void *b, void *opaque);
     int elt_size;
 };
+
+static int js_TA_cmp_or_stop(const void *a, const void *b, void *opaque)
+{
+    struct TA_sort_context *c = opaque;
+
+    if (c->exception || (c->exception = js_work(c->ctx, 1) != 0))
+        return 0;
+    return c->cmpfun(a, b, opaque);
+}
 
 /* Sort numbers by their bytes, the lowest first. `sign`: the sign bit of the type, or 0; `exp`: the exponent's bits of a float, or 0. The keys are kept
    apart from the array, which another thread may write to. Returns 0 when there is no memory for that. */
@@ -147256,6 +147538,7 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
 
     len = p->u.array.count;
     if (len > 1) {
+        js_worked_pass(ctx, (size_t)len * 4);
         switch (p->class_id) {
         case JS_CLASS_INT8_ARRAY:
             tsc.getfun = js_TA_get_int8;
@@ -147354,7 +147637,8 @@ static JSValue js_typed_array_sort(JSContext *ctx, JSValueConst this_val,
             if (asc.exception)
                 return JS_EXCEPTION;
         } else if (!js_ta_radix(ctx->rt, p, len)) {
-            rqsort(p->u.array.u.ptr, len, elt_size, cmpfun, &tsc);
+            tsc.cmpfun = cmpfun;
+            rqsort(p->u.array.u.ptr, len, elt_size, js_TA_cmp_or_stop, &tsc);
             if (tsc.exception)
                 return JS_EXCEPTION;
         }
