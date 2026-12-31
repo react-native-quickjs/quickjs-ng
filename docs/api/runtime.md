@@ -1,0 +1,347 @@
+---
+description: Create, configure and free a TurboJS runtime.
+outline: [2, 3]
+---
+
+# Runtime
+
+A [`JSRuntime`](#JSRuntime) owns the object heap, the garbage collector, the atom table and the compiled code. Runtimes share nothing with each other, and one runtime is used by one thread at a time.
+
+Declared in `quickjs.h`.
+
+## Lifecycle
+
+### JSRuntime {#JSRuntime}
+
+```c
+typedef struct JSRuntime JSRuntime;
+```
+
+A runtime. Its content is private to the engine.
+
+### JS_NewRuntime {#JS_NewRuntime}
+
+```c
+JSRuntime *JS_NewRuntime(void);
+```
+
+Creates a runtime that takes its memory from the C allocator.
+
+**Returns** The new runtime, or `NULL` when there is not enough memory. Free it with [`JS_FreeRuntime()`](#JS_FreeRuntime).
+
+```c
+JSRuntime *rt = JS_NewRuntime();
+JSContext *ctx = JS_NewContext(rt);
+/* ... */
+JS_FreeContext(ctx);
+JS_FreeRuntime(rt);
+```
+
+### JS_NewRuntime2 {#JS_NewRuntime2}
+
+```c
+JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
+```
+
+Creates a runtime that takes its memory from your own allocator.
+
+| Parameter | Description |
+|---|---|
+| `mf` | The allocator. The functions are copied, so the structure does not have to stay. |
+| `opaque` | Passed to every allocator function except [`js_malloc_usable_size`](./memory#js_malloc_usable_size). |
+
+**Returns** The new runtime, or `NULL` when there is not enough memory or the allocator gives addresses that do not fit in 48 bits (64-bit register VM builds).
+
+### JSMallocFunctions {#JSMallocFunctions}
+
+```c
+typedef struct JSMallocFunctions {
+    void *(*js_calloc)(void *opaque, size_t count, size_t size);
+    void *(*js_malloc)(void *opaque, size_t size);
+    void (*js_free)(void *opaque, void *ptr);
+    void *(*js_realloc)(void *opaque, void *ptr, size_t size);
+    size_t (*js_malloc_usable_size)(const void *ptr);
+} JSMallocFunctions;
+```
+
+The allocator given to [`JS_NewRuntime2()`](#JS_NewRuntime2).
+
+| Field | Description |
+|---|---|
+| `js_calloc` | Allocates `count * size` bytes, set to zero. |
+| `js_malloc` | Allocates `size` bytes. |
+| `js_free` | Frees a block. `ptr` may be `NULL`. |
+| `js_realloc` | Resizes a block and returns its new address. |
+| `js_malloc_usable_size` | Returns the real size of a block, or `0` when the allocator cannot tell. May be `NULL`. |
+
+### JS_FreeRuntime {#JS_FreeRuntime}
+
+```c
+void JS_FreeRuntime(JSRuntime *rt);
+```
+
+Destroys a runtime and gives all its memory back.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. Free its contexts, values, atoms and C strings first. |
+
+The functions registered with [`JS_AddRuntimeFinalizer()`](#JS_AddRuntimeFinalizer) run at the very end. Set `JS_DUMP_LEAKS` with [`JS_SetDumpFlags()`](#JS_SetDumpFlags) to have objects and strings that were not freed printed here.
+
+### JS_AddRuntimeFinalizer {#JS_AddRuntimeFinalizer}
+
+```c
+int JS_AddRuntimeFinalizer(JSRuntime *rt, JSRuntimeFinalizer *finalizer, void *arg);
+```
+
+Registers a function that runs at the end of [`JS_FreeRuntime()`](#JS_FreeRuntime). The one registered last runs first.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `finalizer` | The function to call. |
+| `arg` | Passed to `finalizer`. |
+
+**Returns** `0`, or `-1` when there is not enough memory.
+
+### JSRuntimeFinalizer {#JSRuntimeFinalizer}
+
+```c
+typedef void JSRuntimeFinalizer(JSRuntime *rt, void *arg);
+```
+
+Frees resources that belong to a runtime. The runtime itself can no longer be used when it is called.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime that is being freed. |
+| `arg` | The pointer given to [`JS_AddRuntimeFinalizer()`](#JS_AddRuntimeFinalizer). |
+
+## Host data
+
+### JS_SetRuntimeOpaque {#JS_SetRuntimeOpaque}
+
+```c
+void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
+```
+
+Stores a pointer of the host in the runtime.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `opaque` | Any pointer. The engine does not look at it or free it. |
+
+### JS_GetRuntimeOpaque {#JS_GetRuntimeOpaque}
+
+```c
+void *JS_GetRuntimeOpaque(JSRuntime *rt);
+```
+
+Reads the pointer stored with [`JS_SetRuntimeOpaque()`](#JS_SetRuntimeOpaque).
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+
+**Returns** The pointer, or `NULL` when none was set.
+
+### JS_SetRuntimeInfo {#JS_SetRuntimeInfo}
+
+```c
+void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
+```
+
+Gives the runtime a name, which is shown in memory dumps.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `info` | The name. It is not copied and has to outlive the runtime. |
+
+## Limits
+
+### JS_SetMemoryLimit {#JS_SetMemoryLimit}
+
+```c
+void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
+```
+
+Sets how much memory the runtime may allocate. An allocation past the limit fails with an out of memory error.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `limit` | The limit in bytes. `0` removes it. |
+
+### JS_SetMaxStackSize {#JS_SetMaxStackSize}
+
+```c
+void JS_SetMaxStackSize(JSRuntime *rt, size_t stack_size);
+```
+
+Sets how much of the C stack JavaScript may use. Deeper recursion throws an error.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `stack_size` | The size in bytes. `0` turns the check off. |
+
+Without a call to this function the limit follows the real stack of the thread, up to 64 MB and less a margin.
+
+### JS_UpdateStackTop {#JS_UpdateStackTop}
+
+```c
+void JS_UpdateStackTop(JSRuntime *rt);
+```
+
+Records the current position of the C stack, which the stack overflow check measures from.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+
+Call it when the runtime moves to another thread, before that thread runs any JavaScript.
+
+### JS_SetInterruptHandler {#JS_SetInterruptHandler}
+
+```c
+void JS_SetInterruptHandler(JSRuntime *rt, JSInterruptHandler *cb, void *opaque);
+```
+
+Sets a function that is called now and then while JavaScript runs. Use it to stop a script that takes too long.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `cb` | The function, or `NULL` to remove it. |
+| `opaque` | Passed to the callback unchanged. |
+
+### JSInterruptHandler {#JSInterruptHandler}
+
+```c
+typedef int JSInterruptHandler(JSContext *ctx, void *opaque);
+```
+
+Decides whether the running script goes on.
+
+| Parameter | Description |
+|---|---|
+| `ctx` | The context that is running. |
+| `opaque` | The pointer given to [`JS_SetInterruptHandler()`](#JS_SetInterruptHandler). |
+
+**Returns** `0` to go on, any other value to end the script with an error that it cannot catch.
+
+### JS_SetCanBlock {#JS_SetCanBlock}
+
+```c
+void JS_SetCanBlock(JSRuntime *rt, bool can_block);
+```
+
+Sets whether `Atomics.wait()` may block the thread of this runtime.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `can_block` | `true` to allow it. When it is not allowed, `Atomics.wait()` throws a `TypeError`. |
+
+## Engine settings
+
+### JS_GetVersion {#JS_GetVersion}
+
+```c
+const char*JS_GetVersion(void);
+```
+
+Returns the version of the engine.
+
+**Returns** A static string such as `"0.18.0"`. Do not free it.
+
+The parts of the version are also there at compile time as `QJS_VERSION_MAJOR`, `QJS_VERSION_MINOR`, `QJS_VERSION_PATCH` and `QJS_VERSION_SUFFIX`.
+
+### JS_SetRandomSource {#JS_SetRandomSource}
+
+```c
+void JS_SetRandomSource(
+    void (*fill)(void *opaque, void *buf, size_t len),
+    void *opaque
+);
+```
+
+Sets where the engine takes random bytes from. It uses them for the keys of its hash tables and for the start of `Math.random()` in each context.
+
+| Parameter | Description |
+|---|---|
+| `fill` | Fills `buf` with `len` bytes. It is called on the thread that makes the runtime or context. `NULL` stands for the system's source. |
+| `opaque` | Passed to the callback unchanged. |
+
+Call it before the first runtime is made. The hash keys protect a program from input with many colliding names, so use predictable bytes in tests only.
+
+### JS_SetDumpFlags {#JS_SetDumpFlags}
+
+```c
+void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
+```
+
+Sets which debug output the runtime prints.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `flags` | A combination of [`JS_DUMP_*` flags](#JS_DUMP). |
+
+Most of the output is there only in builds with dumps enabled.
+
+### JS_GetDumpFlags {#JS_GetDumpFlags}
+
+```c
+uint64_t JS_GetDumpFlags(JSRuntime *rt);
+```
+
+Reads the flags set with [`JS_SetDumpFlags()`](#JS_SetDumpFlags).
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+
+**Returns** The current combination of [`JS_DUMP_*` flags](#JS_DUMP).
+
+### JS_DUMP_* flags {#JS_DUMP}
+
+Flags for [`JS_SetDumpFlags()`](#JS_SetDumpFlags).
+
+| Flag | Output |
+|---|---|
+| `JS_DUMP_BYTECODE_FINAL` | Final bytecode |
+| `JS_DUMP_BYTECODE_PASS2` | Bytecode after pass 2 |
+| `JS_DUMP_BYTECODE_PASS1` | Bytecode after pass 1 |
+| `JS_DUMP_BYTECODE_HEX` | Bytecode in hexadecimal |
+| `JS_DUMP_BYTECODE_PC2LINE` | Line number table |
+| `JS_DUMP_BYTECODE_STACK` | How the stack size is computed |
+| `JS_DUMP_BYTECODE_STEP` | Each bytecode as it runs |
+| `JS_DUMP_READ_OBJECT` | Objects read by [`JS_ReadObject()`](./eval#JS_ReadObject) |
+| `JS_DUMP_FREE` | Every object that is freed |
+| `JS_DUMP_GC` | Each automatic collection |
+| `JS_DUMP_GC_FREE` | Objects freed by the collector |
+| `JS_DUMP_MODULE_RESOLVE` | Steps of module resolution |
+| `JS_DUMP_PROMISE` | Steps of promises |
+| `JS_DUMP_LEAKS` | Leaked objects and strings, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_DUMP_ATOM_LEAKS` | Leaked atoms, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_DUMP_MEM` | Memory usage, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_DUMP_OBJECTS` | Objects, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_DUMP_ATOMS` | Atoms, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_DUMP_SHAPES` | Shapes, in [`JS_FreeRuntime()`](#JS_FreeRuntime) |
+| `JS_ABORT_ON_LEAKS` | Aborts when atoms, objects or strings leaked. For tests |
+
+### JS_SetJSONLazyEnabled {#JS_SetJSONLazyEnabled}
+
+```c
+void JS_SetJSONLazyEnabled(JSRuntime *rt, bool enabled);
+```
+
+Does nothing. `JSON.parse()` always parses the whole text, and the function is kept for compatibility.
+
+| Parameter | Description |
+|---|---|
+| `rt` | The runtime. |
+| `enabled` | Ignored. |

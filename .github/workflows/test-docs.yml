@@ -6,7 +6,7 @@ on:
 
 jobs:
   test-docs:
-    name: Test Docusaurus build
+    name: Test docs build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -15,7 +15,7 @@ jobs:
           node-version-file: 'docs/.nvmrc'
       - name: Install dependencies
         working-directory: ./docs
-        run: npm install
+        run: npm ci
       - name: Build
         working-directory: ./docs
         run: npm run build
