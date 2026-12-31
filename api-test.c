@@ -5159,10 +5159,39 @@ static void large_store(void)
     assert(store.live == 0);
 }
 
+/* Small parts of large texts, which with a memory target must not keep these */
+static void small_parts_of_texts(void)
+{
+    static const char code[] =
+        "let parts = [], h = 0;"
+        "for (let i = 0; i < 40; i++) {"
+        "  let s = ('part ' + i + (i & 1 ? ' \\u0416 ' : ' ')).repeat(80000 / (1 + (i & 1)));"
+        "  parts.push(s.slice(1000, 4000), s.slice(5000).substring(7, 3000), /p(.{2000})/.exec(s)[1], s.split(' # ', 1)[0].slice(0, 2000));"
+        "}"
+        "for (let p of parts) h += p.length; h";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage u;
+    JSValue r;
+    int32_t n = 0;
+
+    JS_SetMemoryTarget(rt, 32 << 20);
+    r = JS_Eval(ctx, code, strlen(code), "<parts>", 0);
+    assert(JS_ToInt32(ctx, &n, r) == 0 && n == 40 * (3000 + 2993 + 2000 + 2000));
+    r = JS_Eval(ctx, "RegExp.prototype.exec.call(/a/, 'a'); 0", 39, "<last>", 0);        /* RegExp.input is another text now */
+    JS_FreeValue(ctx, r);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &u);
+    assert(u.malloc_size < 4 << 20);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     large_objects_growing();
     large_store();
+    small_parts_of_texts();
     external_strings();
     native_fields();
     optimized_loops();

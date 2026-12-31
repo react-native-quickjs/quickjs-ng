@@ -12578,6 +12578,16 @@ static JSValue js_new_string_char(JSContext *ctx, uint16_t c)
     }
 }
 
+/* Where memory is scarce, a part of a text that is a slice of it may not keep too much alive: one below a sixteenth is a copy, and below a quarter when the
+   text could go to the store without it. */
+static no_inline bool js_sub_string_is_copied(JSRuntime *rt, const JSString *p, int len)
+{
+    const JSString *whole = p->kind == JS_STRING_KIND_NORMAL ? NULL : js_string_whole(p);
+    uint32_t all = whole != NULL ? whole->len : p->len;
+
+    return (uint32_t)len <= all / (js_large_is(rt, (size_t)all << p->is_wide_char) ? 4 : 16);
+}
+
 static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
 {
     JSStringSlice *slice;
@@ -12594,8 +12604,7 @@ static JSValue js_sub_string(JSContext *ctx, JSString *p, int start, int end)
     if (len == 1)
         return js_new_string_char(ctx, string_get(p, start));
     if (len > (JS_STRING_SLICE_LEN_MAX >> p->is_wide_char)) {
-        /* a small part of a text that may go to the store must not keep it here */
-        if (js_large_is(ctx->rt, (size_t)p->len << p->is_wide_char) && len <= p->len / 4)
+        if (unlikely(ctx->rt->mem.target != 0 || ctx->rt->large.on) && js_sub_string_is_copied(ctx->rt, p, len))
             return p->is_wide_char ? js_new_string16_len(ctx, str16(p) + start, len) : js_new_string8_len(ctx, (const char *)str8(p) + start, len);
         if (p->kind == JS_STRING_KIND_SLICE) {
             slice = (void *)&p[1];

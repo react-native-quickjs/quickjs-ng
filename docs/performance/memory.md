@@ -160,6 +160,8 @@ What it costs, measured with fixed work of Octane programs (JIT build, x86-64, p
 | TypeScript | 205 MB | 160 MB: 172 MB, 1.13x<br>128 MB: 153 MB, 1.04x<br>96 MB: 128 MB, 2.1x |
 | Splay | 114 MB | 96 MB: 110 MB, 2.4x (nearly all of it lives) |
 
+With a target, a part of a string that is smaller than a sixteenth of it, as `slice()` or a regular expression returns it, is always a copy. Without one, a part of more than 1 KB refers to the whole string and keeps it in memory.
+
 A target just above what lives costs the most: the engine then collects all the time. Without a target, nothing here costs anything.
 
 ### A store for large strings (`JS_SetLargeStore`)
