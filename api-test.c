@@ -2669,6 +2669,42 @@ static void *countdown_realloc(void *opaque, void *ptr, size_t size)
 }
 
 /* JS_WriteObject with each of its allocations failing in turn: it returns the bytes it returns with enough memory, or NULL and an exception. */
+// a failed allocation must not touch the buffer that is only made for text beyond ASCII
+static void change_case_oom(void)
+{
+    static const JSMallocFunctions mf = { countdown_calloc, countdown_malloc, countdown_free, countdown_realloc, NULL };
+    static const char *const texts[] = { "t.toUpperCase()", "t.toLowerCase()", "wide.toUpperCase()" };
+    static const char setup[] = "var t = 'aB'.repeat(50000), wide = t + '\\u4e00'; wide.length";
+    size_t i;
+
+    for (i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue v;
+        int n;
+
+        v = JS_Eval(ctx, setup, strlen(setup), "a", 0);
+        assert(!JS_IsException(v));
+        for (n = 0; ; n++) {
+            assert(n < 10000);
+            allocs_failed = 0;
+            allocs_left = n;
+            v = JS_Eval(ctx, texts[i], strlen(texts[i]), "a", 0);
+            allocs_left = -1;
+            if (JS_IsException(v)) {
+                assert(allocs_failed > 0);
+                JS_FreeValue(ctx, JS_GetException(ctx));
+            }
+            JS_FreeValue(ctx, v);
+            if (!allocs_failed)
+                break;
+        }
+        assert(n > 1);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 static void write_object_oom(void)
 {
     static const JSMallocFunctions mf = { countdown_calloc, countdown_malloc, countdown_free, countdown_realloc, NULL };
@@ -4950,6 +4986,7 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     write_object_oom();
+    change_case_oom();
     write_waiting_functions(0);
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     waiting_functions_from_bytecode();

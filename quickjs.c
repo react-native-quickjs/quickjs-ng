@@ -127461,8 +127461,10 @@ static JSValue js_string_toLowerCase(JSContext *ctx, JSValueConst this_val,
             if (!changed)
                 return val; /* no byte changes: the original is already owned */
             q = js_alloc_string(ctx, p->len, 0);
-            if (!q)
-                goto fail;
+            if (!q) {
+                JS_FreeValue(ctx, val); /* `b` is nothing yet */
+                return JS_EXCEPTION;
+            }
             q->len = p->len;
             {
                 uint8_t *restrict d8 = str8(q);
