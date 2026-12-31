@@ -97832,6 +97832,8 @@ static __exception int js_regvm_encode(JSContext *ctx, JSFunctionDef *fd,
     ir.aw_n = 0;
     ir.aw_scanned = 0;
     ir.aw_last_win = -1;
+    ir.aw_depths = false;
+    ir.aw_from = 0;
     /* The staging index answers the retarget scan's questions without
        scanning, so the baseline tier needs it as much as the others. */
     if (n_values > 0) {
