@@ -17918,11 +17918,12 @@ static void js_drc_zero_slow(JSRuntime *rt, JSValue v)
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT)) {
         JSObject *p = JS_VALUE_GET_OBJ(v);
 
-        if (Y_YOUNG(p))
+        /* Not Y_YOUNG: an old object that a search in pieces looks at has a count of -1 here, and js_drc_zero_other tells the search (gcp_touch). */
+        if (Y_IS(p))
             return;
         /* the usual objects stay on their list, see js_drc_zero_other */
         if (likely(JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT && !JS_GC_ENROLLED(p) && !JS_GC_IN_ZCT(p) && !rt->drc_in_reconcile &&
-                   (p->class_id == JS_CLASS_OBJECT || js_drc_park_array_class(p)) && js_drc_zarray && rt->zpark_len < rt->zpark_cap && !Y_IS(p))) {
+                   (p->class_id == JS_CLASS_OBJECT || js_drc_park_array_class(p)) && js_drc_zarray && rt->zpark_len < rt->zpark_cap)) {
             rt->zpark[rt->zpark_len++] = (JSGCObjectHeader *)p;
             JS_GC_IN_ZCT(p) = 1;
             rt->zct_nobj++;
