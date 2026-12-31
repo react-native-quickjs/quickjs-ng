@@ -1406,10 +1406,10 @@ struct JSRuntime {
     bool gc_need_full;
     size_t gc_last_at;      /* js_gc_last_chance says no until so much is in use */
     bool gc_last;           /* all is to be collected in one stop, as soon as the registers are free: js_gc_last_chance */
+    bool gc_drop_sites;     /* see JS_RunGCWithoutSiteCaches */
     /* Set while full collections free most of the heap they walk: a young collection then only finds part of what the next full one would. */
     bool gc_young_off;
     size_t gc_full_after;
-    bool gc_drop_sites;     /* see JS_RunGCWithoutSiteCaches */
     /* What the collector has cost and found, for js_gc_admit: cycles spent in collections, the runtime's start, the heap size the last collection left,
        and whether the last collection found at least a sixteenth of the allocation it swept to be garbage (gc_yield_ok; true until one has run). */
     uint64_t gc_t0, gc_spent;
