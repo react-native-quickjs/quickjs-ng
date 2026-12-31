@@ -19,7 +19,7 @@ cmake -B build-embed -DCMAKE_C_COMPILER=clang -DQJS_EMBED=ON -DQJS_JIT=ON
 cmake --build build-embed
 ```
 
-`QJS_EMBED=ON` requires **Clang** and a **64-bit target**; it automatically turns on the register VM (`QJS_REGVM=1`) and 64-bit NaN-boxed [`JSValue`](../api/values#JSValue)s (`QJS_NAN_BOXING64=1`). Without `QJS_EMBED=ON`, none of this code is compiled into the library.
+`QJS_EMBED=ON` requires **Clang**; on a **64-bit target** it automatically turns on the register VM (`QJS_REGVM=1`) and 64-bit NaN-boxed [`JSValue`](../api/values#JSValue)s (`QJS_NAN_BOXING64=1`). On 32-bit targets, or with `-DQJS_REGVM=OFF`, it comes with the stack VM: a `CallSite` then does not know `this`, interceptors are not asked for a property that the object has itself, and there are no collections in pieces. Without `QJS_EMBED=ON`, none of this code is compiled into the library.
 
 <DeepEmbeddingDiagram />
 

@@ -60,6 +60,8 @@ build() { # CONFIGURATION
         embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
         # the interface for hosts without the debugger or the compilers
         embed-minimal) flags="$regvm -DJS_ENABLE_DEBUGGER=0"; set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON;;
+        # the same with the stack VM and values of two words, as systems of 32 bits have it
+        embed-stack) flags="-DJS_ENABLE_DEBUGGER=0"; set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_REGVM=OFF;;
         embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;

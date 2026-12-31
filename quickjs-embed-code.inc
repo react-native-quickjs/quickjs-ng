@@ -1344,15 +1344,26 @@ bool JS_ModuleGraphIsAsync(JSModuleDef *m)
     return found;
 }
 
+/* Where in the code of `b` the address `pc` is, or -1 */
+static int js_code_offset(const JSFunctionBytecode *b, const uint8_t *pc)
+{
+#if QJS_REGVM
+    return pc != NULL && pc >= b->regvm_code && pc < b->regvm_code + b->regvm_len ? (int)(pc - b->regvm_code) : -1;
+#else
+    /* the address is behind the instruction's first byte */
+    return pc != NULL && pc > b->byte_code_buf && pc <= b->byte_code_buf + b->byte_code_len ? (int)(pc - b->byte_code_buf - 1) : -1;
+#endif
+}
+
 /* Where a function that waits goes on: its line and column, from 1 */
 static int js_async_place(JSContext *ctx, JSAsyncFunctionData *s, int *column)
 {
     JSStackFrame *sf = &s->func_state.frame;
     JSFunctionBytecode *b = js_code_of(sf->cur_func);
 
-    if (!b || !s->is_active || !sf->cur_pc || sf->cur_pc < b->regvm_code || sf->cur_pc >= b->regvm_code + b->regvm_len)
-        return 0;
-    return find_line_num(ctx, b, (uint32_t)(sf->cur_pc - b->regvm_code), column);
+    int pc = b && s->is_active ? js_code_offset(b, sf->cur_pc) : -1;
+
+    return pc >= 0 ? find_line_num(ctx, b, pc, column) : 0;
 }
 
 int JS_GetStalledAwaits(JSContext *ctx, JSModuleDef *m, QJSStalled **out)

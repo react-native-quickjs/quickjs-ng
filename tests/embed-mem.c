@@ -159,7 +159,7 @@ static void buffers(void)
     a = run(ctx, "globalThis.rab = new ArrayBuffer(16, { maxByteLength: 64 })");
     v = JS_NewTypedArrayView(ctx, a, 4, 2, JS_TYPED_ARRAY_INT32);
     JS_GetViewInfo(v, &vi);
-    CHECK(vi.offset == 4 && vi.byte_length == 8 && vi.type == JS_TYPED_ARRAY_INT32 && vi.buffer == a && !JS_IsViewLengthTracking(v));
+    CHECK(vi.offset == 4 && vi.byte_length == 8 && vi.type == JS_TYPED_ARRAY_INT32 && JS_VALUE_GET_PTR(vi.buffer) == JS_VALUE_GET_PTR(a) && !JS_IsViewLengthTracking(v));
     b = JS_NewTrackingView(ctx, a, 4, JS_TYPED_ARRAY_UINT8);
     c = JS_NewTrackingView(ctx, a, 8, -1);
     CHECK(JS_IsViewLengthTracking(b) && JS_IsViewLengthTracking(c) && !JS_IsViewLengthTracking(a) && !JS_IsViewLengthTracking(JS_NULL));
@@ -463,9 +463,9 @@ static void fast(void)
         poke[] = { ENTRY(fast_poke, VOID, QJS_FAST_INT32) }, is[] = { ENTRY(fast_is, BOOL, QJS_FAST_INT32, QJS_FAST_VALUE) },
         mixed[] = { ENTRY(fast_mix, FLOAT64, QJS_FAST_FLOAT64, QJS_FAST_INT32, QJS_FAST_FLOAT64, QJS_FAST_INT64, QJS_FAST_BOOL, QJS_FAST_FLOAT32) };
     QJSHostFn fns[] = {
-        { slow_sum, 0, sum, 2 }, { slow_kind, 0, kind, 1 }, { slow_ptr, 0, ptr, 1 }, { slow_u32, 0, u32, 1 }, { slow_u64, 0, u64, 1 }, { slow_i64, 0, i64, 1 },
-        { slow_f32, 0, f32, 1 }, { slow_not, 0, not, 1 }, { slow_nothing, 0, nothing, 1 }, { slow_i64, 0, i64, 1, &base_t },
-        { slow_mix, 0, mixed, 1 }, { slow_inc, 0, inc, 1 }, { slow_is, 0, is, 1 }, { slow_poke, 0, poke, 1 },
+        { slow_sum, JS_UNDEFINED, sum, 2 }, { slow_kind, JS_UNDEFINED, kind, 1 }, { slow_ptr, JS_UNDEFINED, ptr, 1 }, { slow_u32, JS_UNDEFINED, u32, 1 }, { slow_u64, JS_UNDEFINED, u64, 1 }, { slow_i64, JS_UNDEFINED, i64, 1 },
+        { slow_f32, JS_UNDEFINED, f32, 1 }, { slow_not, JS_UNDEFINED, not, 1 }, { slow_nothing, JS_UNDEFINED, nothing, 1 }, { slow_i64, JS_UNDEFINED, i64, 1, &base_t },
+        { slow_mix, JS_UNDEFINED, mixed, 1 }, { slow_inc, JS_UNDEFINED, inc, 1 }, { slow_is, JS_UNDEFINED, is, 1 }, { slow_poke, JS_UNDEFINED, poke, 1 },
     };
     static const char *const names[] = { "sum", "kind", "ptr", "u32", "u64", "i64", "f32", "not", "nothing", "method", "mix", "inc", "is", "poke" };
     JSRuntime *rt = JS_NewRuntime();
@@ -564,7 +564,7 @@ static void fast_wide(void)
         QJS_FAST_ONE_BYTE_STRING, QJS_FAST_POINTER) },
         big_e[] = { BIG_ENTRY(fast_big, INT64, QJS_FAST_INT64) }, ubig_e[] = { BIG_ENTRY(fast_ubig, UINT64, QJS_FAST_UINT64) }, at_e[] = { ENTRY(fast_at, POINTER, QJS_FAST_INT32) },
         ptr_e[] = { ENTRY(fast_ptr, UINT32, QJS_FAST_POINTER) };
-    QJSHostFn fns[] = { { slow_many, 0, many_e, 1 }, { slow_ints, 0, ints_e, 1 }, { slow_big, 0, big_e, 1 }, { slow_ubig, 0, ubig_e, 1 }, { slow_at, 0, at_e, 1 }, { slow_deref, 0, ptr_e, 1 } };
+    QJSHostFn fns[] = { { slow_many, JS_UNDEFINED, many_e, 1 }, { slow_ints, JS_UNDEFINED, ints_e, 1 }, { slow_big, JS_UNDEFINED, big_e, 1 }, { slow_ubig, JS_UNDEFINED, ubig_e, 1 }, { slow_at, JS_UNDEFINED, at_e, 1 }, { slow_deref, JS_UNDEFINED, ptr_e, 1 } };
     static const char *const names[] = { "many", "ints", "big", "ubig", "at", "ptr" };
     static const char *const small[] = { "0n", "-1n", "140737488355327n", "-140737488355328n" }, *const large[] = { "140737488355328n", "-140737488355329n", "9223372036854775807n", "-9223372036854775808n" };
     JSRuntime *rt = JS_NewRuntime();
@@ -663,7 +663,7 @@ static void fast_saved(void)
 
     // 0: learn; 1: the same functions, in another place; 2: `sum` has another entry; 3: it has none, and `m` wants no template
     for (pass = 0; pass < 4; pass++) {
-        QJSHostFn fns[] = { { slow_sum, 0, pass == 2 ? sum_o : sum_e, pass != 3 }, { slow_big, 0, big_e, 1 }, { slow_at, 0, at_e, 1 }, { slow_deref, 0, ptr_e, 1 }, { slow_inc, 0, m_e, 1, pass == 3 ? NULL : &base_t } };
+        QJSHostFn fns[] = { { slow_sum, JS_UNDEFINED, pass == 2 ? sum_o : sum_e, pass != 3 }, { slow_big, JS_UNDEFINED, big_e, 1 }, { slow_at, JS_UNDEFINED, at_e, 1 }, { slow_deref, JS_UNDEFINED, ptr_e, 1 }, { slow_inc, JS_UNDEFINED, m_e, 1, pass == 3 ? NULL : &base_t } };
         static const char *const names[] = { "sum", "big", "at", "ptr", "m" };
         JSRuntime *rt = JS_NewRuntime();
         JSContext *ctx;
