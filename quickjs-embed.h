@@ -114,8 +114,8 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
    and how large it is without fields and properties, in bytes from the address
    that is the value of the object. */
 #define QJS_OBJECT_CLASS_ID_OFFSET 2
-#define QJS_OBJECT_DATA_OFFSET 24
-#define QJS_OBJECT_SIZE 48
+#define QJS_OBJECT_DATA_OFFSET 16
+#define QJS_OBJECT_SIZE 40
 
 static inline bool qjs_is_object(JSValueConst v)
 {

@@ -51,7 +51,8 @@ enum {
     IE_ELEM, IE_PROTO, IE_HOME,     /* element `b`, the prototype, the home object of a */
     IE_POOL,                        /* constant `b` of bytecode a */
     IE_ATOMV,                       /* the string of atom `b` */
-    IE_SH0, IE_SHADD,               /* the empty shape with prototype a (0: none); shape a and one more property: atom `b`, flags `x` */
+    IE_SH0, IE_SHADD,               /* the empty shape with prototype a (0: none), class b and above it the room; shape a and one more property: atom `b`, flags `x`,
+                                       bit 7: its objects have outgrown their block */
     IE_SHOF,                        /* the shape of a, a function or a prototype, if it is like shape b; x 1: else shape b itself */
     IE_GSLOT,                       /* where the global `b` has its value */
     IE_CFN, IE_YSITE,               /* where native function a keeps its address; the nursery's number for shape a; x 1: where it keeps what goes with that */
@@ -665,7 +666,7 @@ static int im_same_shape(JSShape *a, JSShape *b)
     const JSShapeProperty *p = get_shape_prop(a), *q = get_shape_prop(b);
     int i;
 
-    if (a->proto != b->proto || a->prop_count != b->prop_count || a->prop_size != b->prop_size || a->deleted_prop_count != 0 || b->deleted_prop_count != 0)
+    if (a->proto != b->proto || a->prop_count != b->prop_count || a->prop_size != b->prop_size || !shape_same_kind(a, b) || a->deleted_prop_count != 0 || b->deleted_prop_count != 0)
         return 0;
     for (i = 0; i < a->prop_count; i++)
         if (p[i].atom != q[i].atom || p[i].flags != q[i].flags)

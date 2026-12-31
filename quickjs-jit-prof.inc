@@ -571,7 +571,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         }
     } else if (kind == ACC_MARK) {
         /* where the shape led when the interpreter did it last time */
-        to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E);
+        to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E, JS_ROOM(p));
         if (to == NULL || p->is_exotic || !p->extensible)
             return 0;
         off = (uint32_t)sh->prop_count;
@@ -588,7 +588,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
             JSShapeProperty *prs = find_own_property(&q, p, atom);
 
             /* what is there already is written over; else where the shape led last time */
-            if (prs != NULL ? prs->flags != JS_PROP_C_W_E : (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
+            if (prs != NULL ? prs->flags != JS_PROP_C_W_E : (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E, JS_ROOM(p))) == NULL)
                 return 0;
             off = prs != NULL ? (uint32_t)(q - JS_PROPS(p)) : (uint32_t)sh->prop_count;
         }
@@ -606,7 +606,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
                 off = e->off;
             } else {
                 if (p->is_exotic || rt->ic_put_epoch >= JS_IC_EPOCH_MAX || !ic_store_is_plain_add(sh, atom) ||
-                    (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E)) == NULL)
+                    (to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E, JS_ROOM(p))) == NULL)
                     return 0;
                 off = (uint32_t)sh->prop_count;
             }
@@ -754,7 +754,7 @@ static int prof_store(JSContext *ctx, JSJitFn *jf, JSObject *p, JSShape **psh, J
             a->w[a->n].sh = js_dup_shape(c->shape);
             a->w[a->n].to = to != NULL ? js_dup_shape(REGVM_PIC_HOLDERS(b)[n + site]) : NULL;
             a->w[a->n].epoch = (uint16_t)rt->ic_put_epoch;
-            a->w[a->n++].off = c->slot_off / (uint32_t)sizeof(JSProperty);
+            a->w[a->n++].off = kind == REG_PIC_OWN_W ? JS_SLOT_NO(c->shape, c->slot_off) : c->slot_off / (uint32_t)sizeof(JSProperty);
         }
     }
     a->w[a->n].sh = js_dup_shape(sh);
@@ -861,7 +861,7 @@ static JSShape *prof_filled(JSRuntime *rt, JSShape *sh, JSShape *xs, const JSSha
         return xs;
     for (i = 0; i < xs->prop_count && sh != NULL; i++)
         if ((prs[i].flags & JS_PROP_ENUMERABLE) && (es == NULL || shape_index(es, prs[i].atom) < 0) && shape_index(sh, prs[i].atom) < 0)
-            sh = find_hashed_shape_prop(rt, sh, prs[i].atom, JS_PROP_C_W_E);
+            sh = find_hashed_shape_prop(rt, sh, prs[i].atom, JS_PROP_C_W_E, js_shape_room(sh));
     return sh;
 }
 

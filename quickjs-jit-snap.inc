@@ -58,7 +58,6 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->dec = dec;
     jj_decode_init(l, dec);
     l->off_shape = offsetof(JSObject, shape_);
-    l->off_prop = offsetof(JSObject, prop_);
     l->off_class = offsetof(JSObject, class_id_);
     l->off_opaque = offsetof(JSObject, u.opaque);
     /* the flags are bit fields: find their word by setting them */
@@ -172,8 +171,10 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_rt_look = offsetof(JSRuntime, look_cache);
     l->off_rt_chain = offsetof(JSRuntime, chain_epoch);
     l->off_shape_hash = offsetof(JSShape, hash);
+    l->off_shape_at = offsetof(JSShape, props_at);
     _Static_assert(offsetof(JSLookEntry, shape) == 0 && offsetof(JSLookEntry, holder) == 8 && offsetof(JSLookEntry, atom) == 16 &&
                    offsetof(JSLookEntry, epoch) == 20 && offsetof(JSLookEntry, idx) == 24 && offsetof(JSLookEntry, kind) == 28 &&
+                   offsetof(JSLookEntry, where) == 29 && offsetof(JSLookEntry, word) == 30 &&
                    sizeof(JSLookEntry) == 32 && JS_LOOK_BITS == JJ_LOOK_BITS && JS_LOOK_NAME == JJ_LOOK_NAME && JS_LOOK_DATA == 0 && JS_LOOK_GETTER == JJ_LOOK_GETTER &&
                    JS_LOOK_ABSENT == JJ_LOOK_GETTER + 1 && sizeof(JSProperty) == 8, "looked");
     l->off_rt_onechar = offsetof(JSRuntime, onechar);
@@ -883,6 +884,7 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     s->proto = sh->proto;
     s->nprops = (uint32_t)sh->prop_count;
     s->psize = (uint32_t)sh->prop_size;
+    s->at = jit_slot_off(sh, 0);
     s->ysite = (uint16_t)qjs_y_site_assign(ctx->rt->nursery, sh);
     return (int32_t)in->nshapes++;
 }
@@ -1072,10 +1074,12 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
     w->off = e->slot_off;
     switch (e->kind) {
     case REG_PIC_OWN: case REG_PIC_OWN_W:
+        w->off = jit_slot_off(e->shape, JS_SLOT_NO(e->shape, e->slot_off));
         break;
     case REG_PIC_ADD_W:
         if (e->misses != (uint16_t)ctx->rt->ic_put_epoch)
             return 0;
+        w->off = jit_slot_off(REGVM_PIC_HOLDERS(b)[i], e->slot_off / (uint32_t)sizeof(JSProperty));
         w->hshape = take_shape(ctx, job, REGVM_PIC_HOLDERS(b)[i]);
         break;
     case REG_PIC_PROTO: case REG_PIC_PROTO2:
@@ -1089,6 +1093,7 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
         if (h == NULL || JS_SHAPE(h) != REGVM_PIC_HOLDERS(b)[i] || jit_is_global(ctx, JS_SHAPE(h)) || !prop_atom(JS_SHAPE(h), e->slot_off, &atom))
             return 0;
         v = *(JSValue *)((uint8_t *)JS_PROPS(h) + e->slot_off);
+        w->off = jit_slot_off(JS_SHAPE(h), e->slot_off / (uint32_t)sizeof(JSProperty));
         if (!jit_ref(ctx->rt, &co->refs, JIT_OBJVAL(h)) || (mid != NULL && !jit_ref(ctx->rt, &co->refs, JIT_OBJVAL(mid))))
             return 0;
         w->holder = h;
@@ -1114,6 +1119,8 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
     default:
         return 0;
     }
+    if (w->off == JJ_NOWHERE)
+        return 0;
     w->shape = take_shape(ctx, job, e->shape);
     return w->shape >= 0;
 }
@@ -1255,7 +1262,9 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
         if (fb == NULL || i == (uint32_t)g->shape->prop_count || (prs[i].flags & JS_PROP_TMASK) != JS_PROP_GETSET || !jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(fb)))
             return 0;
         w->kind = g->put ? JP_SET_OWN : JP_GET_OWN;
-        w->off = i * (uint32_t)sizeof(JSProperty);
+        w->off = jit_slot_off(g->shape, i);
+        if (w->off == JJ_NOWHERE)
+            return 0;
         w->valbc = fb;
         take_fn(ctx, job, fb, 0);
         return 1;
@@ -1271,8 +1280,8 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
             return 0;
         w->own = 0;
         w->kind = JP_OWN;
-        w->off = i * (uint32_t)sizeof(JSProperty);
-        return 1;
+        w->off = jit_slot_off(g->shape, i);
+        return w->off != JJ_NOWHERE;
     }
     for (q = g->own ? g->holder : g->shape->proto; q != g->holder; q = JS_SHAPE(q)->proto)
         if (q == NULL || ++n > JIT_CHAIN || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(q)) || !watch_link(ctx, job->co, q, g->atom))
@@ -1389,7 +1398,9 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
             }
             memset(w, 0, sizeof(*w));
             w->kind = a->w[i].to != NULL ? JP_ADD_W : JP_OWN_W;
-            w->off = a->w[i].off * (uint32_t)sizeof(JSProperty);
+            w->off = jit_slot_off(a->w[i].to != NULL ? a->w[i].to : a->w[i].sh, a->w[i].off);
+            if (w->off == JJ_NOWHERE)
+                continue;
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[i].sh);
             if (a->w[i].to != NULL)
@@ -1650,7 +1661,9 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             if (a->kind == ACC_PUT && a->w[k].to != NULL && a->w[k].epoch != (uint16_t)ctx->rt->ic_put_epoch)
                 break;
             w->watched = w->kind == JP_ADD_W && a->kind != ACC_PUT;     /* a store looks at what the object inherits from, a definition does not */
-            w->off = a->w[k].off * (uint32_t)sizeof(JSProperty);
+            w->off = jit_slot_off(a->w[k].to != NULL ? a->w[k].to : a->w[k].sh, a->w[k].off);
+            if (w->off == JJ_NOWHERE)
+                break;
             w->mshape = w->hshape = -1;
             w->shape = take_shape(ctx, job, a->w[k].sh);
             if (a->w[k].to != NULL)
@@ -1704,7 +1717,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
 
     if (co->is_exotic)
         return -1;
-    o = js_create_from_ctor_cap_y(ctx, JIT_OBJVAL(co), JS_CLASS_OBJECT, b->inst_inline_cap, 1);
+    o = js_create_from_ctor_cap_y(ctx, JIT_OBJVAL(co), JS_CLASS_OBJECT, JS_INST_ROOM(b), 1);
     if (JS_IsException(o)) {
         JS_FreeValue(ctx, JS_GetException(ctx));
         return -1;
@@ -1841,7 +1854,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             c->make = (uint8_t)jit_makes(J, t->bc, ctx);
             c->asks = c->make >> 2;
             c->make &= 3;
-            c->icap = ((const JSFunctionBytecode *)t->bc)->inst_inline_cap;
+            c->icap = JS_INST_ROOM((const JSFunctionBytecode *)t->bc);
         }
         return 1;
     }
@@ -1989,7 +2002,7 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     memset(&p, 0, sizeof(p));
     p.extensible = true;
     p.is_constructor = c->has_prototype;
-    p.prop_inline_cap = sh->prop_size;
+    p.prop_inline_cap = sh->room;
     JS_SET_CLASS(&p, JS_CLASS_BYTECODE_FUNCTION);
     p.values_inline = c->closure_var_count != 0;
     p.arr_kind = 0x80;
@@ -1999,7 +2012,7 @@ static void young_clos(JJClos *o, JSContext *ctx, JSFunctionBytecode *c)
     o->y.shape = sh;
     o->y.len = c->defined_arg_count;
     o->y.site = c->y_site;
-    o->y.room = (uint8_t)sh->prop_size;
+    o->y.room = sh->room;
     o->y.proto = c->has_prototype;
     o->y.cls = (uint8_t)cls;
 }
@@ -2145,7 +2158,9 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
             if (prs != NULL) {
                 if (prs->flags & (JS_PROP_TMASK | JS_PROP_LENGTH))
                     continue;
-                t->off = (uint32_t)((prs - get_shape_prop(sh)) * sizeof(JSProperty));
+                t->off = jit_slot_off(sh, (uint32_t)(prs - get_shape_prop(sh)));
+                if (t->off == JJ_NOWHERE)
+                    continue;
                 t->writable = (prs->flags & JS_PROP_WRITABLE) != 0;
                 in->ntrans++;
             } else if (puts[j]) {
@@ -2153,7 +2168,9 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
 
                 if (pe == NULL)
                     continue;
-                t->off = pe->off * (uint32_t)sizeof(JSProperty);
+                t->off = jit_slot_off(pe->to_shape, pe->off);
+                if (t->off == JJ_NOWHERE)
+                    continue;
                 t->writable = 1;
                 t->to = take_shape(ctx, job, pe->to_shape);
                 if (t->to >= 0)
@@ -2178,7 +2195,7 @@ static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
         return -1;
     proto = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_UINT8C_ARRAY + k]);
     base = JS_SHAPE(proto)->proto;
-    s = take_shape(ctx, job, find_hashed_shape_proto(ctx->rt, proto));
+    s = take_shape(ctx, job, find_hashed_shape_first(ctx->rt, proto, JS_CLASS_UINT8C_ARRAY + k));
     if (s < 0 || find_own_property(&pr, base, JS_ATOM_length) == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(proto)) ||
         !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(base)) || !watch_link(ctx, job->co, proto, JS_ATOM_length) ||
         !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(pr).getter, 1))
@@ -2526,7 +2543,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
         in->self_new.obj = b;
         in->self_new.fobj = in->self_obj;
         in->self_new.ishape = take_instance(ctx, job, b->jit_self);
-        in->self_new.icap = b->inst_inline_cap;
+        in->self_new.icap = JS_INST_ROOM(b);
     }
     take_fobjs(ctx, job);
     if (f != NULL && framed) {

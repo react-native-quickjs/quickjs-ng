@@ -279,6 +279,7 @@ uint32_t jb_num(JB *jb, uint32_t v);
 uint32_t jb_atom(JB *jb, uint32_t atom);
 uint32_t jb_tag(JB *jb, uint32_t n);
 uint32_t jb_obj(JB *jb, uint32_t n);
+uint32_t props_of(JB *jb, uint32_t obj, uint32_t off);
 uint32_t jb_int(JB *jb, uint32_t n);
 uint32_t jb_dbl(JB *jb, uint32_t n);
 uint32_t jb_to_int32(JB *jb, uint32_t n, int fb);

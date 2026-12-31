@@ -139,6 +139,7 @@ static void replace_all(JGraph *g, const uint32_t *to, uint32_t n);
 /* The offsets of the fields that a loop writes. n = SLOT_ANY: any field, for something else than a store to a known one is among what writes them. */
 #define MAX_SLOTS 12
 #define SLOT_ANY (MAX_SLOTS + 1)
+#define JJ_PLACE(aux) ((aux) & ~1u)       /* without what the mark of a store says */
 typedef struct SlotWrites { uint32_t off[MAX_SLOTS], n; } SlotWrites;
 
 static int is_number(const JNode *x) { return x->type != 0 && !(x->type & ~JT_NUM); }
@@ -157,14 +158,14 @@ static void slot_writes(JGraph *g, uint32_t loop, SlotWrites *w, int numbers)
 
             if (!(jj_ops[x->op].wr & E_SLOT) || (numbers && x->op == J_STORE_SLOT && is_number(jj_at(g, x->in[1]))))
                 continue;
-            for (k = 0; x->op == J_STORE_SLOT && k < w->n && w->off[k] != x->aux >> 3; k++)
+            for (k = 0; x->op == J_STORE_SLOT && k < w->n && w->off[k] != JJ_PLACE(x->aux); k++)
                 ;
             if (x->op != J_STORE_SLOT || k == MAX_SLOTS) {
                 w->n = SLOT_ANY;
                 return;
             }
             if (k == w->n)
-                w->off[w->n++] = x->aux >> 3;
+                w->off[w->n++] = JJ_PLACE(x->aux);
         }
     }
 }
@@ -177,7 +178,7 @@ static int reads_written(const JGraph *g, const JNode *n, uint32_t loop, const S
     if (both != E_SLOT || n->op != J_LOAD_SLOT || w->n == SLOT_ANY)
         return both != 0;
     for (k = 0; k < w->n; k++)
-        if (w->off[k] == n->aux >> 3)
+        if (w->off[k] == JJ_PLACE(n->aux))
             return 1;
     return 0;
 }
@@ -4287,21 +4288,21 @@ static void slot_facts(JGraph *g)
             const JNode *ld = x->op == J_TLOAD_SLOT ? x : (x->op == J_UNBOX_I32 || x->op == J_UNBOX_F64) ? jj_at(g, x->in[0]) : NULL;
 
             if (ld != NULL && ld->op == J_TLOAD_SLOT && (x->rep == R_I32 || x->rep == R_F64) && ld == x) {
-                sf_add(&f, ld->in[1], ld->aux >> 3);
+                sf_add(&f, ld->in[1], JJ_PLACE(ld->aux));
                 continue;
             }
             /* a value that is taken for a number some time after it was read: only when it was read in this block and nothing was written since */
             if (ld != NULL && ld != x && ld->op == J_LOAD_SLOT && jj_at(g, x->in[0])->next == c) {
-                sf_add(&f, ld->in[1], ld->aux >> 3);
+                sf_add(&f, ld->in[1], JJ_PLACE(ld->aux));
                 continue;
             }
             if (x->op == J_STORE_SLOT) {
                 int num = is_number(jj_at(g, x->in[1]));
 
-                if (num && sf_find(&f, x->in[0], x->aux >> 3) >= 0)
+                if (num && sf_find(&f, x->in[0], JJ_PLACE(x->aux)) >= 0)
                     x->aux |= 1;
                 for (j = 0; !num && j < f.n;)
-                    if (f.off[j] != x->aux >> 3) {
+                    if (f.off[j] != JJ_PLACE(x->aux)) {
                         j++;
                     } else {
                         f.n--;
@@ -4309,7 +4310,7 @@ static void slot_facts(JGraph *g)
                         f.off[j] = f.off[f.n];
                     }
                 if (num)
-                    sf_add(&f, x->in[0], x->aux >> 3);
+                    sf_add(&f, x->in[0], JJ_PLACE(x->aux));
                 continue;
             }
             if (jj_ops[x->op].wr & E_SLOT)
@@ -4342,14 +4343,14 @@ static void number_fields(JGraph *g)
             if (ld != NULL && (ld->op == J_LOAD_SLOT || (ld->op == J_TLOAD_SLOT && (x->rep == R_I32 || x->rep == R_F64)))) {
                 /* a value read before the loop says nothing about the field in it; one read in another block, nothing about this block alone */
                 j = n < MANY ? n++ : next++ % MANY;
-                at[j].o = ld->in[1], at[j].off = ld->aux >> 3, at[j].b = b, at[j].loop = g->b.v[ld->block].loop, at[j].other = ld->block != b;
+                at[j].o = ld->in[1], at[j].off = JJ_PLACE(ld->aux), at[j].b = b, at[j].loop = g->b.v[ld->block].loop, at[j].other = ld->block != b;
                 continue;
             }
             if (!(jj_ops[x->op].wr & E_SLOT))
                 continue;
             if (x->op == J_STORE_SLOT && is_number(jj_at(g, x->in[1]))) {
                 for (j = 0; j < n && !(x->aux & 1); j++) {
-                    if (at[j].o != x->in[0] || at[j].off != x->aux >> 3 || !jj_dominates(g, at[j].b, b))
+                    if (at[j].o != x->in[0] || at[j].off != JJ_PLACE(x->aux) || !jj_dominates(g, at[j].b, b))
                         continue;
                     if (at[j].b == b && !at[j].other) {
                         x->aux |= 1;
@@ -4366,7 +4367,7 @@ static void number_fields(JGraph *g)
                 continue;
             }
             for (j = 0; j < n; j++)
-                at[j].other |= x->op != J_STORE_SLOT || at[j].off == x->aux >> 3;
+                at[j].other |= x->op != J_STORE_SLOT || at[j].off == JJ_PLACE(x->aux);
         }
     }
 }
@@ -4393,10 +4394,12 @@ static int add_plain(JGraph *g, uint32_t n)
 
 static void add_runs(JGraph *g)
 {
-    uint32_t i, c, d, k, n, at[31], start;
+    uint32_t i, c, d, k, n, at[31], start, plain;
 
     for (i = 0; i < g->order.n; i++)
-        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+        for (c = g->b.v[g->order.v[i]].first, plain = JN_NONE; c != JN_NONE; c = jj_at(g, c)->next) {
+            if (jj_at(g, c)->op == J_CHECK_PLAIN)
+                plain = c;
             if (!is_add(jj_at(g, c)) || !add_plain(g, c))
                 continue;
             n = 0;
@@ -4405,6 +4408,9 @@ static void add_runs(JGraph *g)
                 const JNode *x = jj_at(g, d);
 
                 if (x->op == J_NOP || x->op == J_PATCH || x->op == J_LOAD_ABS || x->op == J_BOX || jj_is_const(x))
+                    continue;
+                /* the look at the room for the first ones is one for all of them */
+                if (x->op == J_CHECK_PLAIN && plain != JN_NONE && jj_at(g, plain)->in[0] == x->in[0] && x->in[0] == jj_inputs(g, jj_at(g, c))[0])
                     continue;
                 if (!is_add(x) || jj_inputs(g, x)[0] != jj_inputs(g, jj_at(g, c))[0] ||
                     add_const(g, d, 3) != add_const(g, at[n - 1], 3) + 8 || !add_plain(g, d))
@@ -4420,7 +4426,10 @@ static void add_runs(JGraph *g)
                              jj_inputs(g, jj_at(g, at[k - 2]))[1]))
                     return;
             for (k = c; k != d; k = jj_at(g, k)->next)
-                if (is_add(jj_at(g, k)) || jj_at(g, k)->op == J_PATCH) {
+                if (jj_at(g, k)->op == J_CHECK_PLAIN && jj_at(g, k)->aux > jj_at(g, plain)->aux)
+                    jj_at(g, plain)->aux = jj_at(g, k)->aux;
+            for (k = c; k != d; k = jj_at(g, k)->next)
+                if (is_add(jj_at(g, k)) || jj_at(g, k)->op == J_PATCH || jj_at(g, k)->op == J_CHECK_PLAIN) {
                     jj_at(g, k)->op = J_NOP;
                     jj_at(g, k)->in[0] = jj_at(g, k)->in[1] = JN_NONE;
                 }

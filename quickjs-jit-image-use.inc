@@ -198,22 +198,24 @@ static uint64_t im_hold(JSJitImage *M, JSValue v, int tag)
 }
 
 /* Shapes that are not there yet are made: the objects of the program will find them the way they find any other. */
-static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size)
+static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size, uint32_t cls, uint32_t room)
 {
     JSRuntime *rt = ctx->rt;
-    uint32_t h = shape_initial_hash(proto);
+    uint32_t h = shape_initial_hash(proto, cls, room);
     JSShape *sh;
 
     for (sh = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh != NULL; sh = sh->shape_hash_next)
-        if (sh->hash == h && sh->proto == proto && sh->apart == 0 && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
+        if (sh->hash == h && sh->proto == proto && sh->class_id == cls && sh->room == room && sh->props_at == js_object_body_size(cls) && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
             return js_dup_shape(sh);
-    return js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, size != 0 ? (int)size : JS_PROP_INITIAL_SIZE);
+    if (cls != JS_CLASS_OBJECT && size != 0 && size != room)
+        return NULL;
+    return js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, cls != JS_CLASS_OBJECT ? (int)room : size != 0 ? (int)size : JS_PROP_INITIAL_SIZE, cls);
 }
 
 static JSShape *im_next_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags)
 {
     JSRuntime *rt = ctx->rt;
-    JSShape *n = find_hashed_shape_prop(rt, sh, atom, flags);
+    JSShape *n = find_hashed_shape_prop(rt, sh, atom, flags, js_shape_room(sh));
 
     if (n != NULL)
         return js_dup_shape(n);
@@ -231,14 +233,15 @@ static JSShape *im_next_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flag
 }
 
 /* The same with room for exactly `size` fields: the objects that get there are given that. */
-static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags, uint32_t size)
+static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags, uint32_t size, uint32_t outgrown)
 {
     JSRuntime *rt = ctx->rt;
     uint32_t h = shape_hash(sh->hash, atom, flags), n = (uint32_t)sh->prop_count, i, hash = JS_PROP_INITIAL_HASH_SIZE;
     JSShape *s;
 
     for (s = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; s != NULL; s = s->shape_hash_next) {
-        if (s->hash != h || s->proto != sh->proto || (uint32_t)s->prop_count != n + 1 || (uint32_t)s->prop_size != size || s->apart != 0 || gcp_gone(rt, s) ||
+        if (s->hash != h || s->proto != sh->proto || (uint32_t)s->prop_count != n + 1 || (uint32_t)s->prop_size != size || s->class_id != sh->class_id || s->room != sh->room ||
+            s->props_at != ((sh->props_at & ~1u) | outgrown) || gcp_gone(rt, s) ||
             get_shape_prop(s)[n].atom != atom || get_shape_prop(s)[n].flags != flags)
             continue;
         for (i = 0; i < n && get_shape_prop(s)[i].atom == get_shape_prop(sh)[i].atom && get_shape_prop(s)[i].flags == get_shape_prop(sh)[i].flags; i++)
@@ -246,11 +249,18 @@ static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int fla
         if (i == n)
             return js_dup_shape(s);
     }
-    if (size <= n)
+    if (size <= n || (!outgrown && size > js_shape_room(sh)))
         return NULL;
     while (hash < size)
         hash *= 2;
-    s = js_new_shape2(ctx, sh->proto, (int)hash, (int)size);
+    s = js_new_shape_body(ctx, sh->proto, (int)hash, (int)size, sh->class_id, sh->props_at & ~1u);
+    if (s != NULL) {
+        s->room = sh->room;
+        s->props_at = (uint16_t)((sh->props_at & ~1u) | outgrown);
+        s->hash = shape_first_hash(s);
+        s->is_hashed = true;
+        js_shape_hash_link(rt, s);
+    }
     for (i = 0; i <= n && s != NULL; i++)
         if (add_shape_property(ctx, &s, NULL, i < n ? get_shape_prop(sh)[i].atom : atom, i < n ? (int)get_shape_prop(sh)[i].flags : flags) != 0) {
             js_free_shape(rt, s);
@@ -360,15 +370,15 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             p = e->a != 0 ? im_obj(M, e->a) : NULL;
             if (e->a != 0 && p == NULL)
                 return IM_NONE;
-            sh = im_empty_shape(ctx, p, e->size);
+            sh = e->b >> 16 > JS_OBJ_LEARNED_INLINE_MAX || (e->b & 0xffff) >= JS_CLASS_INIT_COUNT ? NULL : im_empty_shape(ctx, p, e->size, e->b & 0xffff, e->b >> 16);
         } else {
             a = im_atom(M, e->b);
             if (e->a >= no || (M->ent[e->a].op != IE_SH0 && M->ent[e->a].op != IE_SHADD) || (v = im_get(M, e->a)) == IM_NONE || a == JS_ATOM_NULL)
                 return IM_NONE;
-            sh = im_next_shape(ctx, (JSShape *)(uintptr_t)v, a, e->x);
-            if (sh != NULL && e->size != 0 && (uint32_t)sh->prop_size != e->size) {
+            sh = im_next_shape(ctx, (JSShape *)(uintptr_t)v, a, e->x & 0x7f);
+            if (sh != NULL && e->size != 0 && ((uint32_t)sh->prop_size != e->size || JS_SHAPE_OUTGROWN(sh) != e->x >> 7)) {
                 js_free_shape(rt, sh);
-                sh = im_sized_shape(ctx, (JSShape *)(uintptr_t)v, a, e->x, e->size);
+                sh = im_sized_shape(ctx, (JSShape *)(uintptr_t)v, a, e->x & 0x7f, e->size, e->x >> 7);
             }
         }
         if (sh == NULL) {
@@ -446,7 +456,7 @@ static uint64_t im_nobody(JSJitImage *M, uint32_t e, int raw)
     M->anylate = 1;
     if (im_is_shape(M, e)) {
         if (M->noshape == NULL)
-            M->noshape = js_new_shape_nohash(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, JS_PROP_INITIAL_SIZE);
+            M->noshape = js_new_shape_nohash(ctx, NULL, JS_PROP_INITIAL_HASH_SIZE, JS_PROP_INITIAL_SIZE, JS_CLASS_OBJECT);
         return (uint64_t)(uintptr_t)M->noshape;
     }
     switch (M->ent[e].op) {
@@ -605,7 +615,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         sh = im_get_shape(M, f[1]);
         a = im_atom(M, f[2]);
         return sh != NULL && a != JS_ATOM_NULL && im_get_shape(M, f[3]) != NULL && ic_store_is_plain_add(sh, a) &&
-               find_hashed_shape_prop(rt, sh, a, JS_PROP_C_W_E) == im_get_shape(M, f[3]);
+               find_hashed_shape_at(rt, sh, a, JS_PROP_C_W_E, JS_SHAPE_OUTGROWN(im_get_shape(M, f[3]))) == im_get_shape(M, f[3]);
     case IF_ARRSH: return im_get_shape(M, f[1]) == ctx->array_shape;
     case IF_RESH: return im_get_shape(M, f[1]) == ctx->regexp_shape;
     case IF_TALEN: {

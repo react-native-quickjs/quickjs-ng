@@ -241,7 +241,7 @@ static inline __attribute__((always_inline)) bool gco_join(JSRuntime *rt, JSGCOb
         return false;
     rt->gco.m[rt->gco.n++] = c;
     if (JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_JS_OBJECT)
-        __builtin_prefetch(JS_PROPS((JSObject *)c), 0, 3);
+        __builtin_prefetch(JS_SHAPE((JSObject *)c), 0, 3);
     JS_REF_COUNT(c) = (r | GCO_IN) - 1;
     return true;
 }
@@ -428,7 +428,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
     if (JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT) {
         JSShape *sh = JS_SHAPE(p);
 
-        if (p->prop_inline_cap == 0 && JS_PROPS(p) != NULL)
+        if (JS_SHAPE_OUTGROWN(sh))
             js_free_block_acc(rt, JS_PROPS(p), acc);
         if (unlikely(--JS_REF_COUNT(sh) <= 0))
             js_free_shape0(rt, sh);

@@ -6,6 +6,25 @@
  * whose last use the call is has to be held here for as long as JavaScript or the collector may run.
  */
 
+/* The place of property `i` of objects with the shape, as compiled code names it (JJ_AWAY). JJ_NOWHERE: it has no name for that. */
+static uint32_t jit_slot_off(const JSShape *sh, uint32_t i)
+{
+    const uint32_t at = sh->props_at & ~1u;
+
+    if (i > 0xffffff)
+        return JJ_NOWHERE;
+    if (!JS_SHAPE_OUTGROWN(sh))
+        return at + i * (uint32_t)sizeof(JSProperty);
+    return at == offsetof(JSObject, u) ? (i << 3 | JJ_AWAY) : at == sizeof(JSObject) ? (i << 3 | JJ_AWAY | JJ_AWAY_FN) : JJ_NOWHERE;
+}
+/* The other way round */
+static inline JSProperty *jit_slot_at(JSObject *p, uint64_t off)
+{
+    if (likely(!(off & JJ_AWAY)))
+        return (JSProperty *)(void *)((uint8_t *)p + (off & ~(uint64_t)7));
+    return *(JSProperty **)(void *)((uint8_t *)p + (off & JJ_AWAY_FN ? sizeof(JSObject) : offsetof(JSObject, u))) + (off >> 3);
+}
+
 #define JIT_ENTER(ctx, n, ...) \
     JSValue hv_[] = { __VA_ARGS__ }; \
     JSJitVals h_ = { (ctx)->rt->jit->vals, hv_, (n) }; \
@@ -1573,7 +1592,7 @@ static JSValue JJ_CC jh_construct(JSContext *ctx, JSValue callee, JSValue nt, JS
                 /* the general way */
             } else if (b->regvm_code != NULL && !b->is_lazy && b->regvm_light) {
                 JSFunctionBytecode *nb = jit_bc_of(nt);
-                JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, nb->inst_inline_cap, 1);
+                JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, JS_INST_ROOM(nb), 1);
 
                 r = obj;
                 if (likely(!JS_IsException(obj))) {
@@ -1823,7 +1842,7 @@ static JSValue JJ_CC jh_create_this(JSContext *ctx, JSValue ctor)
     JIT_ENTER(ctx, 1, ctor);
 
     /* new.target can be any constructor */
-    r = js_create_from_ctor_cap_y(ctx, ctor, JS_CLASS_OBJECT, jit_bc_of(ctor) != NULL ? jit_bc_of(ctor)->inst_inline_cap : 0, 1);
+    r = js_create_from_ctor_cap_y(ctx, ctor, JS_CLASS_OBJECT, jit_bc_of(ctor) != NULL ? JS_INST_ROOM(jit_bc_of(ctor)) : 0, 1);
     JIT_LEAVE(ctx);
     return jit_out(ctx, r);
 }
@@ -2780,17 +2799,6 @@ static JSObject *jit_setter(JSObject *p, JSAtom atom)
     return NULL;
 }
 
-/* A nursery object gets more properties than it has room for, which costs it its place there: the next one from there gets that room. */
-static inline void jit_outgrown(JSObject *p, JSShape *nsh)
-{
-    if (Y_YOUNG(p) && JS_CLASS(p) == JS_CLASS_OBJECT && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-        YSite *ys = &Y_NUR_OF(p)->site[Y_SITE_OF(p) & (Y_SITE_MAX - 1)];
-
-        if (nsh->prop_size > ys->pad && nsh->prop_size <= JS_OBJ_LEARNED_INLINE_MAX)
-            ys->pad = (uint16_t)nsh->prop_size;
-    }
-}
-
 /* A store by name that needs nothing but tables: a plain field the object has, or one that another object of its shape gained before. 1: done,
    -1: an exception, 0: not such a case. */
 /* An array or a typed array answers itself for numbers alone: a property that a symbol names is found like that of an ordinary object. */
@@ -2845,11 +2853,14 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
         if (likely(!p->is_exotic && !p->is_prototype && !p->gv_watched && sh->is_hashed)) {
             JSPutAddEntry *pe = p->extensible ? js_putadd_probe(rt, sh, (JSAtom)atom) : NULL;
 
+            if (pe != NULL && unlikely(!JS_LEADS(p, pe->to_shape)))
+                return 0;
+
             if (pe != NULL) {
                 JSShape *nsh = pe->to_shape;
 
 #if QJS_DRC
-                if (Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap &&
+                if (Y_YOUNG(p) && JS_FITS(p, nsh) &&
                     jit_hold_shape(rt, nsh)) {
                     JS_SET_SHAPE(p, nsh);
                     JS_PROPS(p)[pe->off].u.value = v;
@@ -2858,7 +2869,6 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
 #endif
                 {
                 JIT_ENTER(ctx, 2, o, v);
-                jit_outgrown(p, nsh);
                 r = regvm_put_add_apply_i(ctx, NULL, p, v, 0, 1, nsh, pe->off);
                 JIT_LEAVE(ctx);
                 }
@@ -2943,17 +2953,17 @@ static JSValue JJ_CC jh_add_slot(JSContext *ctx, JSValue o, JSValue v, JSShape *
 
 #if QJS_DRC
     /* A nursery object stays one: it owns neither its shape, which the code holds, nor what its fields name. */
-    if (likely(Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap && !p->gv_watched)) {
+    if (likely(Y_YOUNG(p) && JS_FITS(p, nsh) && !p->gv_watched)) {
         JS_SET_SHAPE(p, nsh);
-        *(JSValue *)((char *)JS_PROPS(p) + off) = v;
+        jit_slot_at(p, off)->u.value = v;
         return JS_UNDEFINED;
     }
 #endif
     {
     JIT_ENTER(ctx, 2, o, v);
 
-    jit_outgrown(p, nsh);
-    r = regvm_put_add_apply_i(ctx, NULL, p, v, 0, 1, nsh, (uint32_t)(off / sizeof(JSProperty)));
+    (void)off;
+    r = regvm_put_add_apply_i(ctx, NULL, p, v, 0, 1, nsh, (uint32_t)nsh->prop_count - 1);
     JIT_LEAVE(ctx);
     }
     return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
@@ -2969,26 +2979,20 @@ static JSValue JJ_CC jh_add_run(JSContext *ctx, JSValue o, JSShape *nsh, JSValue
 
     if (likely(!p->gv_watched)) {
 #if QJS_DRC
-        if (likely(Y_YOUNG(p) && (uint32_t)nsh->prop_size <= p->prop_inline_cap)) {
-            memcpy(JS_PROPS(p) + off, w, n * sizeof(JSValue));
+        if (likely(Y_YOUNG(p) && JS_FITS(p, nsh))) {
             JS_SET_SHAPE(p, nsh);
+            memcpy(JS_PROPS(p) + off, w, n * sizeof(JSValue));
             return JS_UNDEFINED;
         }
 #endif
         {
         JIT_ENTER_W(ctx, w, n, 1, o);
 
-        jit_outgrown(p, nsh);
+        if (JS_SHAPE_OUTGROWN(nsh))
+            js_room_learn(p, (uint32_t)nsh->prop_size);
         if (Y_IS(p))
             y_promote_now(p);
-        if (nsh->prop_size != osh->prop_size && (uint32_t)nsh->prop_size > p->prop_inline_cap) {
-            JSProperty *np = js_prop_grow(ctx, p, sizeof(JS_PROPS(p)[0]) * nsh->prop_size);
-
-            if (unlikely(np == NULL))
-                r = -1;
-            else
-                JS_SET_PROPS(p, np);
-        }
+        r = js_obj_refit(ctx, p, nsh);
         if (likely(r == 0)) {
             JS_SET_SHAPE(p, js_dup_shape(nsh));
             js_free_shape(ctx->rt, osh);
@@ -3006,6 +3010,12 @@ static JSValue JJ_CC jh_add_run(JSContext *ctx, JSValue o, JSShape *nsh, JSValue
         nsh = js_dup_shape(nsh);
         for (k = 0; k < n && r >= 0; k++)
             r = JS_DefinePropertyValue(ctx, o, get_shape_prop(nsh)[off + k].atom, js_dup(w[k]), JS_PROP_C_W_E | JS_PROP_THROW);
+        /* the code goes on with this very shape, and there may be one that differs in where the properties are */
+        osh = JS_SHAPE(p);
+        if (r >= 0 && osh != nsh && osh->prop_count == nsh->prop_count && (r = js_obj_refit(ctx, p, nsh)) == 0) {
+            JS_SET_SHAPE(p, js_dup_shape(nsh));
+            js_free_shape(ctx->rt, osh);
+        }
         js_free_shape(ctx->rt, nsh);
         JIT_LEAVE(ctx);
     }
@@ -3519,11 +3529,11 @@ static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JS
     JSRuntime *rt = ctx->rt;
     JSValue r;
     JSObject *p;
-    uint32_t m = (uint32_t)sh->prop_count, k = n < m ? (uint32_t)n : m, room = sh->prop_size <= JS_OBJ_INLINE_PROPS ? (uint32_t)sh->prop_size : 0;
+    uint32_t m = (uint32_t)sh->prop_count, k = n < m ? (uint32_t)n : m, room = JS_SHAPE_OUTGROWN(sh) ? 0 : (uint32_t)sh->prop_size;
     JSJitVals h = { rt->jit->vals, w, (uint32_t)n };
 
     /* What this place makes lives long, and there is a free block: nothing can go wrong and nothing is collected. */
-    if (cap > room)
+    if (cap > room && room != 0)
         room = cap > JS_OBJ_LEARNED_INLINE_MAX ? JS_OBJ_LEARNED_INLINE_MAX : (uint32_t)cap;
     if (room != 0 && sh->y_site != 0 && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx)) {
         YNursery *yn = rt->nursery;
@@ -4761,7 +4771,7 @@ static void JJ_CC jh_store_slot(JSContext *ctx, JSValue o, JSValue v, uint64_t o
 
     if (unlikely(p->is_prototype))
         ic_watchpoint_bump_data(ctx->rt);
-    qjs_aot_own_slot_store(ctx, p, (JSProperty *)((uint8_t *)JS_PROPS(p) + off), v);
+    qjs_aot_own_slot_store(ctx, p, jit_slot_at(p, off), v);
 }
 
 static void JJ_CC jh_store_elem(JSContext *ctx, JSValue o, uint64_t idx, JSValue v)
@@ -5188,7 +5198,7 @@ JK_HELPER(jk_store_slot)
     JSValue o = JK(0), v = JK(1);
 
     (void)fp;
-    if (!(JK_NUM & JK_LAST) || !jk_last(ctx, (JSValue *)(void *)((char *)JS_PROPS(JS_VALUE_GET_OBJ(o)) + off), v))
+    if (!(JK_NUM & JK_LAST) || !jk_last(ctx, &jit_slot_at(JS_VALUE_GET_OBJ(o), off)->u.value, v))
         jh_store_slot(ctx, o, v, off);
     return 0;
 }

@@ -691,17 +691,17 @@ static inline __attribute__((always_inline)) JSObject *jit_quick_closure(JSConte
     uint8_t *cell;
 
     /* it has a number once js_young_fn_class said yes, for reasons that stay, apart from these */
-    if (unlikely(si == 0 || yn == NULL || yn->site[si].pre || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) ||
+    if (unlikely(si == 0 || yn == NULL || yn->site[si].pre || JS_SHAPE_OUTGROWN(sh) || !JS_RELAXED_LOAD(y_interp_on) ||
                  sh->proto != object_or_null(realm->class_proto[JS_CLASS_BYTECODE_FUNCTION]) || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic))
         return NULL;
-    room = (uint32_t)sh->prop_size + nref;
+    room = (uint32_t)sh->room + nref;
     if (unlikely(nref > JS_CLOSURE_INLINE_REFS || room > JS_FN_ROOM_MAX))
         return NULL;
     yk = &yn->cls[js_fn_room_class(room)];
     cell = yk->bump;
     if (unlikely((uintptr_t)cell + yk->stride > (uintptr_t)yk->end))
         return NULL;
-    to = (JSVarRef **)((JSObject *)(cell + 8) + 1) + sh->prop_size;
+    to = (JSVarRef **)((JSObject *)(cell + 8) + 1) + sh->room;
     for (i = 0; i < nref; i++, v++) {
         if (v->closure_type != JS_CLOSURE_LOCAL && v->closure_type != JS_CLOSURE_ARG)
             to[i] = from[v->var_idx];
@@ -761,7 +761,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
         if (c->has_prototype)
             js_autoinit_set(realm, &props[2], JS_AUTOINIT_ID_PROTOTYPE, NULL);
         j = (int)((nref * sizeof(JSVarRef *) + sizeof(JSValue) - 1) / sizeof(JSValue));
-        if (likely(sh->prop_size <= JS_OBJ_INLINE_PROPS && !realm->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic &&
+        if (likely(!JS_SHAPE_OUTGROWN(sh) && !realm->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic &&
                    (p = js_new_function_object(realm, sh, (uint32_t)j)) != NULL)) {
             memcpy(JS_PROPS(p), props, (c->has_prototype ? 3 : 2) * sizeof(props[0]));
             r = JIT_OBJVAL(p);
@@ -772,7 +772,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
             p = JS_VALUE_GET_OBJ(r);
         }
         p->is_constructor = c->has_prototype;
-        to = (JSVarRef **)((uint8_t *)p + js_object_body_size(JS_CLASS_BYTECODE_FUNCTION) + p->prop_inline_cap * sizeof(JSProperty));
+        to = js_object_record(p);
         for (i = 0; i < (int)nref; i++) {
             const JSClosureVar *v = &c->closure_var[i];
 
@@ -2117,7 +2117,7 @@ static JSValue js_jit_construct_derived(JSContext *ctx, JSObject *co, JSValue nt
 static JSValue js_jit_construct(JSContext *ctx, JSObject *co, JSValue nt, JSValue *argv, int argc)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_OBJ(nt)->u.func.function_bytecode;
-    JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, b->inst_inline_cap, 1), rv;
+    JSValue obj = js_create_from_ctor_cap_y(ctx, nt, JS_CLASS_OBJECT, JS_INST_ROOM(b), 1), rv;
 
     if (unlikely(JS_IsException(obj)))
         return obj;

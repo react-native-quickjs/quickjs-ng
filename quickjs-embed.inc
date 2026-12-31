@@ -227,15 +227,15 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
         body = sizeof(JSObject);
     /* objects with hooks do not share shapes: what is known of a shape would not be true of them */
     if (own_shape)
-        sh = js_new_shape_nohash(ctx, po, JS_PROP_INITIAL_HASH_SIZE, JS_PROP_INITIAL_SIZE);
-    else if ((sh = find_hashed_shape_proto(ctx->rt, po)) != NULL)
+        sh = js_new_shape_body(ctx, po, JS_PROP_INITIAL_HASH_SIZE, JS_PROP_INITIAL_SIZE, class_id, body);
+    else if ((sh = find_hashed_shape_body(ctx->rt, po, class_id, body)) != NULL)
         sh = js_dup_shape(sh);
     else
-        sh = js_new_shape(ctx, po);
+        sh = js_new_shape3(ctx, po, JS_PROP_INITIAL_HASH_SIZE, JS_PROP_INITIAL_SIZE, class_id, body);
     if (!sh)
         return NULL;
     js_trigger_gc(ctx->rt, body);
-    p = js_gc_mallocz(ctx, body + sh->prop_size * sizeof(JSProperty));
+    p = js_gc_mallocz(ctx, body + sh->room * sizeof(JSProperty));
     if (!p) {
         js_free_shape(ctx->rt, sh);
         return NULL;
@@ -243,8 +243,7 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
     JS_SET_CLASS(p, class_id);
     p->extensible = 1;
     p->arr_kind = JS_ARR_KIND_GENERIC;
-    p->prop_inline_cap = sh->prop_size;
-    JS_SET_PROPS(p, (JSProperty *)((uint8_t *)p + body));
+    p->prop_inline_cap = sh->room;
     JS_SET_SHAPE(p, sh);
     JS_REF_COUNT(p) = 1;
     add_gc_object(ctx->rt, GC_HDR(p), JS_GC_OBJ_TYPE_JS_OBJECT);
@@ -1709,9 +1708,11 @@ static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
     /* the memory for the properties stays, and with it its size */
     while (hash < old->prop_size)
         hash *= 2;
-    sh = js_new_shape_nohash(ctx, proto, hash, old->prop_size);
+    sh = js_new_shape_body(ctx, proto, hash, old->prop_size, old->class_id, old->props_at & ~1u);
     if (!sh)
         return -1;
+    sh->room = old->room;
+    sh->props_at = old->props_at;
     prop = js_malloc(ctx, (n + 1) * sizeof(*prop));
     if (!prop) {
         js_free_shape(ctx->rt, sh);

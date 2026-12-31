@@ -32,8 +32,18 @@ static void ob_shape_is(L *l, int o, const void *sh)
 
 /* ---- properties and elements ---- */
 
-/* The address of an object's first property, or with `elem` of an array's first element. Slot k lies 8 * k behind it. */
-static inline void ob_slots(L *l, int d, int o, int elem) { OB(l); ja_ld(A, JSZ_64, d, o, elem ? lay->off_arr_values : lay->off_prop); }
+/* The address of an array's first element */
+static inline void ob_elems(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_64, d, o, lay->off_arr_values); }
+/* What JJ_OFF of the property's place `off` counts from: the object or the address in it */
+static inline void ob_props(L *l, int d, int o, uint32_t off)
+{
+    OB(l);
+
+    if (off & JJ_AWAY)
+        ja_ld(A, JSZ_64, d, o, off & JJ_AWAY_FN ? lay->off_func_props : lay->off_fields);
+    else if (d != o)
+        ja_mov(A, d, o);
+}
 
 /* ---- the class, the flags and the kind of array ---- */
 
@@ -43,6 +53,16 @@ static inline void ob_kind(L *l, int d, int o) { OB(l); ja_ld(A, JSZ_8, d, o, la
 /* NE: the object has one of these flags */
 static inline void ob_test(L *l, int o, uint32_t flags) { OB(l); ja_testi(A, JSZ_16, o, lay->off_flags, flags); }
 static inline void ob_test_fast(L *l, int o) { OB(l); ja_testi(A, JSZ_8, o, lay->off_fast_byte, lay->fast_mask); }
+
+/* Whether it is an array with its length inside: the condition B. The flags, with the room above them, and the class are one word. */
+static void ob_has_length(L *l, int o)
+{
+    OB(l);
+
+    ja_ld(A, JSZ_32, JR_S0, o, lay->off_flags);
+    ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, (int32_t)((uint32_t)lay->cls_array << 16 | lay->flags_watched * 2));
+    ja_cmpi(A, 0, JR_S0, (int32_t)(0x10000 - lay->flags_watched * 2));
+}
 
 /* Whether the object is an array with elements of the usual kind: the condition EQ. The class, the array's kind (without the top two bits, which mark an
    object of the nursery and one that outlived it) and the fast bit are in one word. */
@@ -75,13 +95,4 @@ static inline void ob_test_parked(L *l, int o) { OB(l); ja_testi(A, JSZ_8, o, la
 
 static inline void cell_word(L *l, int c, int v) { OB(l); ja_st(A, JSZ_64, v, c, OB_BLOCK + lay->off_flagword); }
 static inline void cell_shape(L *l, int c, int s) { OB(l); ja_st(A, JSZ_64, s, c, OB_BLOCK + lay->off_shape); }
-/* Its properties are `at` bytes into the block, whose address `t` has afterwards. */
-static inline void cell_props(L *l, int c, int t, int32_t at)
-{
-    OB(l);
-
-    ja_opi(A, JA_ADD, 1, t, c, at);
-    ja_st(A, JSZ_64, t, c, OB_BLOCK + lay->off_prop);
-}
-
 #undef OB

@@ -1074,7 +1074,7 @@ static int callee_of(JB *jb, const void *bc, JJCallee *t)
 /* The function of the accessor that `o`, whose shape is known, has itself: one of the code the way names. */
 static uint32_t own_accessor(JB *jb, const JJPicWay *w, uint32_t o)
 {
-    uint32_t f = jb_check(jb, J_ACCESSOR, R_OBJ, JT_OBJ, jb_node(jb, J_LOAD_PROPS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), o, w->off | (w->kind == JP_SET_OWN), JX_SHAPE);
+    uint32_t f = jb_check(jb, J_ACCESSOR, R_OBJ, JT_OBJ, props_of(jb, o, w->off), o, w->off | (w->kind == JP_SET_OWN), JX_SHAPE);
 
     if (jb->dead || jb->g->failed)
         return f;

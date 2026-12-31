@@ -889,7 +889,6 @@ static void gcp_step1(JSRuntime *rt)
                         const JSObject *q = (const JSObject *)((const uint8_t *)p + 3 * (size_t)b.size);
 
                         if (JS_GC_TYPE(q) == JS_GC_OBJ_TYPE_JS_OBJECT && JS_GC_ENROLLED(q)) {
-                            __builtin_prefetch(JS_PROPS(q), 0);
                             __builtin_prefetch(JS_SHAPE(q), 0);
                         }
                     }

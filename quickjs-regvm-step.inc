@@ -4768,14 +4768,14 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field(uint8_t *ip, JSValue *fr, JSRegRu
 
                         if (likely(e->shape == JS_SHAPE(p)) &&
                             e->kind == REG_PIC_OWN_W) {
-                            JSValue *slot = (JSValue *)((char *)JS_PROPS(p) + e->slot_off);
+                            JSValue *slot = &JS_SLOT(p, e->slot_off)->u.value;
                             JSValue old = *slot;
 
 #if JS_ENABLE_IC
                             if (unlikely(p->is_prototype))
                                 ic_watchpoint_bump(ctx->rt);
 #endif
-                            js_aot_content_store(ctx->rt, p, e->slot_off / sizeof(JSProperty), regs[v]);
+                            js_aot_content_store(ctx->rt, p, JS_SLOT_NO(JS_SHAPE(p), e->slot_off), regs[v]);
                             *slot = js_dup(regs[v]);
                             JS_FreeValue(ctx, old);
                             REGVM_NEXT();

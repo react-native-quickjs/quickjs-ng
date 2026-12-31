@@ -518,11 +518,12 @@ static uint32_t im_shape(JSImSave *K, const void *shape)
     if (no != 0 && K->name[no - 1].op == IE_SH0)
         return K->name[no - 1].ent;
     if (!sh->is_hashed || sh->deleted_prop_count != 0 || n > IM_MAX_PROPS || sh->prop_size > 0xffff || jit_is_global(K->ctx, sh) ||
+        sh->class_id >= JS_CLASS_INIT_COUNT || (sh->props_at & ~1u) != js_object_body_size(sh->class_id) ||
         (sh->proto != NULL && (a = im_ent(K, sh->proto)) == 0))
         return 0;
-    e = im_entity(K, IE_SH0, 0, n == 0 ? (uint32_t)sh->prop_size : 0, a, 0);
+    e = im_entity(K, IE_SH0, 0, n == 0 ? (uint32_t)sh->prop_size : 0, a, sh->class_id | (uint32_t)sh->room << 16);
     for (i = 0; i < n && e != 0; i++)
-        e = (ref = im_atomref(K, prs[i].atom)) == 0 ? 0 : im_entity(K, IE_SHADD, prs[i].flags, i + 1 == n ? (uint32_t)sh->prop_size : 0, e, ref);
+        e = (ref = im_atomref(K, prs[i].atom)) == 0 ? 0 : im_entity(K, IE_SHADD, prs[i].flags | (i + 1 == n && JS_SHAPE_OUTGROWN(sh) ? 0x80 : 0), i + 1 == n ? (uint32_t)sh->prop_size : 0, e, ref);
     if (e != 0 && no != 0 && n != 0) {
         const JSImName *o = &K->name[no - 1];
         int shared = o->tag;

@@ -2228,6 +2228,9 @@ static uint32_t field_room(const JJShape *s, uint32_t cap)
 {
     uint32_t size = s->psize, n = s->nprops;
 
+    if ((s->at & JJ_AWAY) != 0)
+        return 0;
+
     while (n < cap)
         if (++n > size)
             size = jj_next_size(size, n);
@@ -2274,7 +2277,7 @@ static void real_object(JB *jb, uint32_t n)
         jb_know_shape(jb, id, shape);
     /* the outer object is still being made: it stores itself here when it is done */
     for (i = 0; i < nlate; i++)
-        fix_later(jb, id, late[i] * 8, tgt[i]);
+        fix_later(jb, id, g->in->shapes[shape].at + late[i] * 8, tgt[i]);
     now_real(jb, n, id);
 }
 
@@ -2557,6 +2560,12 @@ static void check_shape(JB *jb, uint32_t obj, int shape)
 
 static void slot_fact(JB *jb, uint32_t obj, uint32_t off, uint32_t val);
 
+/* What the property's place `off` counts from: the object itself, or the address it has there */
+uint32_t props_of(JB *jb, uint32_t obj, uint32_t off)
+{
+    return (off & JJ_AWAY) == 0 ? obj : jb_node(jb, J_LOAD_PROPS, R_PTR, 0, obj, JN_NONE, JN_NONE, off & (JJ_AWAY | JJ_AWAY_FN));
+}
+
 static uint32_t load_slot(JB *jb, uint32_t obj, uint32_t off)
 {
     uint32_t i, n = jb->nslot < JB_KNOW ? jb->nslot : JB_KNOW, p;
@@ -2566,8 +2575,7 @@ static uint32_t load_slot(JB *jb, uint32_t obj, uint32_t off)
         if (s->obj == obj && s->off == off && s->ver == jb->ver[1] && dominates(jb, s->block, jb->cur))
             return s->val;
     }
-    p = jb_node(jb, J_LOAD_PROPS, R_PTR, 0, obj, JN_NONE, JN_NONE, 0);
-    p = jb_node(jb, J_LOAD_SLOT, R_TAG, JT_ANY, p, obj, JN_NONE, off);
+    p = jb_node(jb, J_LOAD_SLOT, R_TAG, JT_ANY, props_of(jb, obj, off), obj, JN_NONE, off);
     if (!jb->g->failed)
         slot_fact(jb, obj, off, p);         /* a store to another field does not end it (store_slot) */
     return p;
@@ -4124,7 +4132,7 @@ static uint32_t instance_of(JB *jb, uint32_t a, uint32_t b)
         return a;
     if (!may_be(jb, a, JT_OBJ))
         return jb_bool(jb, 0);
-    q = jb_node(jb, J_LOAD_PROPS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
+    q = props_of(jb, o, s->w[0].off);
     q = jb_obj(jb, jb_node(jb, J_LOAD_SLOT, R_TAG, JT_ANY, q, o, JN_NONE, s->w[0].off));
     if (jb->dead)
         return a;
@@ -4326,9 +4334,9 @@ uint32_t jb_get_field(JB *jb, uint32_t o, uint32_t atom, int site)
         int32_t vs = v->shape == JV_ARRAY ? g->in->array_shape : v->shape == JV_REGEXP ? g->in->regexp_shape : (int32_t)v->shape;
 
         for (k = 0; k < s->n && JV_PLAIN(v->shape); k++)
-            if ((s->w[k].kind == JP_OWN || s->w[k].kind == JP_OWN_W) && s->w[k].shape == (int32_t)v->shape && s->w[k].off / 8 < v->n) {
+            if ((s->w[k].kind == JP_OWN || s->w[k].kind == JP_OWN_W) && s->w[k].shape == (int32_t)v->shape && JJ_FIELD(g->lay, s->w[k].off) < v->n) {
                 JJ_USE(&s->w[k], JU_ANY);
-                return jb_res(jb, v->f[s->w[k].off / 8]);
+                return jb_res(jb, v->f[JJ_FIELD(g->lay, s->w[k].off)]);
             }
         /* a method on the prototype needs no object in memory */
         for (k = 0; k < s->n; k++)
@@ -4336,8 +4344,8 @@ uint32_t jb_get_field(JB *jb, uint32_t o, uint32_t atom, int site)
                 (s->w[k].watched || s->w[k].kind == JP_ABSENT || !jb->effect))
                 return way_value(jb, &s->w[k], o);
         w = !JV_PLAIN(v->shape) ? NULL : way_at(jb, s, vs, atom, 0, &tw);
-        if (w != NULL && w->kind == JP_OWN && w->off / 8 < v->n)
-            return jb_res(jb, v->f[w->off / 8]);
+        if (w != NULL && w->kind == JP_OWN && JJ_FIELD(g->lay, w->off) < v->n)
+            return jb_res(jb, v->f[JJ_FIELD(g->lay, w->off)]);
     }
     if (jj_at(g, o)->op == J_VOBJ)
         o = jb_materialise(jb, o);
@@ -4720,6 +4728,17 @@ static uint32_t ways_or(JB *jb, const JJSite *s, uint32_t o, uint32_t atom, int 
     return t;
 }
 
+/* The room that an object needs for the property that the way `w` adds, for J_CHECK_PLAIN. 0: none, it goes to an array apart. */
+static uint32_t add_room(JB *jb, const JJPicWay *w)
+{
+    const JJShape *s;
+
+    if (w->kind != JP_ADD_W || w->hshape < 0)
+        return 0;
+    s = &jb->g->in->shapes[w->hshape];
+    return (s->at & JJ_AWAY) != 0 ? 0 : s->psize;
+}
+
 /* Store by the way `w` into an object that is known to have its shape. */
 static void put_way(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
 {
@@ -4729,7 +4748,7 @@ static void put_way(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v)
     } else {
         uint32_t args[4] = { o, v, jb_ptr(jb, jb->g->in->shapes[w->hshape].sh), jb_num(jb, w->off) };
 
-        jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+        jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, add_room(jb, w), JX_SHAPE);
         jb->g->put_epoch_used |= !w->watched;
         jb_call(jb, J_CALL_S, JH_ADD_SLOT, R_NONE, 0, 4, args);
         jb_know_shape(jb, o, (uint32_t)w->hshape);
@@ -4749,7 +4768,7 @@ static void put_ways(JB *jb, const JJSite *s, uint32_t o, uint32_t v)
     JGraph *g = jb->g;
     PEdge e[4];
     uint32_t dom, other, n = 0;
-    int k, add = 0, dirty = 0, to = s->w[0].kind == JP_ADD_W ? s->w[0].hshape : s->w[0].shape;
+    int k, room = -1, dirty = 0, to = s->w[0].kind == JP_ADD_W ? s->w[0].hshape : s->w[0].shape;
 
     k = known_shape(jb, o);
     if (k >= 0) {
@@ -4762,12 +4781,13 @@ static void put_ways(JB *jb, const JJSite *s, uint32_t o, uint32_t v)
         return;
     }
     for (k = 0; k < s->n; k++) {
-        add |= s->w[k].kind == JP_ADD_W;
+        if (s->w[k].kind == JP_ADD_W)
+            room = room == -1 || room == (int)add_room(jb, &s->w[k]) ? (int)add_room(jb, &s->w[k]) : -2;
         if ((s->w[k].kind == JP_ADD_W ? s->w[k].hshape : s->w[k].shape) != to)
             to = -1;
     }
-    if (add)
-        jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+    if (room >= 0)
+        jb_check(jb, J_CHECK_PLAIN, R_NONE, 0, o, JN_NONE, (uint32_t)room, JX_SHAPE);
     dom = jb->cur;
     for (k = 0; k < s->n && !g->failed; k++) {
         const JJPicWay *w = &s->w[k];
@@ -4828,12 +4848,12 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
             if (w == NULL || w->shape != (int32_t)vo->shape)
                 continue;
             JJ_USE(w, JU_ANY);
-            if (w->kind == JP_OWN_W && w->off / 8 < vo->n) {
+            if (w->kind == JP_OWN_W && JJ_FIELD(g->lay, w->off) < vo->n) {
                 if ((vo = jb_vset(jb, o)) != NULL)
-                    vo->f[w->off / 8] = v;
+                    vo->f[JJ_FIELD(g->lay, w->off)] = v;
                 return;
             }
-            if (w->kind == JP_ADD_W && w->hshape >= 0 && w->off / 8 == vo->n && vo->n < JJ_MAX_VFIELDS) {
+            if (w->kind == JP_ADD_W && w->hshape >= 0 && JJ_FIELD(g->lay, w->off) == vo->n && vo->n < JJ_MAX_VFIELDS) {
                 if ((vo = jb_vset(jb, o)) == NULL)
                     return;
                 vo->shape = (uint32_t)w->hshape;
@@ -4855,8 +4875,8 @@ void jb_put_field(JB *jb, uint32_t o, uint32_t atom, int site, uint32_t v)
         w = k < 0 ? NULL : way_at(jb, s, k, atom, 1, &tw);
         if (w != NULL && way_writable(jb, w) &&
             (w->kind == JP_OWN_W || !jb->effect ||
-             find_node(jb, J_CHECK_PLAIN, R_NONE, q, JN_NONE, JN_NONE, 0, rd_ver(jb, J_CHECK_PLAIN),
-                       node_hash(J_CHECK_PLAIN, q, JN_NONE, JN_NONE, 0, rd_ver(jb, J_CHECK_PLAIN))) != JN_NONE)) {
+             find_node(jb, J_CHECK_PLAIN, R_NONE, q, JN_NONE, JN_NONE, add_room(jb, w), rd_ver(jb, J_CHECK_PLAIN),
+                       node_hash(J_CHECK_PLAIN, q, JN_NONE, JN_NONE, add_room(jb, w), rd_ver(jb, J_CHECK_PLAIN))) != JN_NONE)) {
             put_way(jb, w, q, jb_tag(jb, v));
             return;
         }
@@ -5288,14 +5308,12 @@ static uint32_t get_length(JB *jb, uint32_t o, int site)
         if (kind == 0 && (t & JT_OBJ) && jb_virt(jb, o) == NULL) {
             o = jb_obj(jb, o);
             if (jb->dead) return o;
-            jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, jb->g->lay->cls_array, JX_SHAPE);
-            return jb_int(jb, load_slot(jb, o, 0));
+            jb_check(jb, J_CHECK_LENGTH, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+            return jb_int(jb, load_slot(jb, o, (uint32_t)jb->g->lay->off_arr_body));
         }
         if (kind >= JJ_LEN_TA && kind < JJ_LEN_TA + 16 && jb->g->in->ta_shape[kind - JJ_LEN_TA] >= 0 && (t & JT_OBJ) && jb_virt(jb, o) == NULL) {
-            /* objects of another class can have the same shape */
             o = jb_obj(jb, o);
             if (jb->dead) return o;
-            jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + kind - JJ_LEN_TA), JX_SHAPE);
             check_shape(jb, o, jb->g->in->ta_shape[kind - JJ_LEN_TA]);
             return jb->dead ? o : jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
         }
@@ -5642,7 +5660,7 @@ int jb_copy_props(JB *jb, const uint32_t *v, int n, int rest)
     g->put_epoch_used |= !rest;
     for (i = 0; i < a->nmap; i++) {
         k = a->map[i] >> 8;
-        f[i] = vo[k] != NULL ? vo[k]->f[a->map[i] & 255] : load_slot(jb, o[k], (a->map[i] & 255) * 8u);
+        f[i] = vo[k] != NULL ? vo[k]->f[a->map[i] & 255] : load_slot(jb, o[k], g->in->shapes[a->s.w[k].shape].at + (a->map[i] & 255) * 8u);
     }
     if (g->failed || (to = jb_vset(jb, v[0])) == NULL)
         return 1;

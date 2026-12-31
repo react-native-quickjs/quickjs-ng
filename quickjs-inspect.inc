@@ -1423,9 +1423,8 @@ static uint64_t hs_object_size(JSRuntime *rt, JSObject *p)
 {
     uint64_t n = sizeof(JSObject);
 
-    if (p->prop_inline_cap != 0)
-        n += p->prop_inline_cap * sizeof(JSProperty);
-    else if (JS_PROPS(p) != NULL)
+    n += JS_ROOM(p) * sizeof(JSProperty);
+    if (JS_OUTGROWN(p))
         n += JS_SHAPE(p)->prop_size * sizeof(JSProperty);
     switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:

@@ -139,7 +139,18 @@ typedef struct JJShape {
     uint32_t nprops;
     uint16_t ysite;                 /* where the nursery counts its objects, or 0 */
     uint32_t psize;                 /* fields an object of it has room for */
+    uint32_t at;                    /* the place of its first property (JJ_AWAY), the others follow 8 apart */
 } JJShape;
+/*
+ * A property's place: bytes from the object. The lower bits say that the object has outgrown its block; then its first property's place holds the address
+ * that the rest counts from. JJ_AWAY_FN: of an object that is not an ordinary one, whose properties begin elsewhere. Bit 0 belongs to who uses it.
+ */
+#define JJ_AWAY         2
+#define JJ_AWAY_FN      4
+#define JJ_NOWHERE      0xffffffffu
+#define JJ_OFF(aux)     ((int32_t)((aux) & ~7u))
+/* Which field of an ordinary object that has them inside; a large number for others */
+#define JJ_FIELD(lay, off) (((off) & 7) != 0 ? 0xffffffu : ((off) - (uint32_t)(lay)->off_fields) / 8)
 
 enum { JP_EMPTY = 0, JP_OWN = 1, JP_PROTO = 2, JP_OWN_W = 3, JP_ADD_W = 4, JP_PROTO2 = 5, JP_GLOBAL = 6,
        JP_GETTER = 7,               /* `val` is the getter, on the watched prototype chain */
@@ -395,7 +406,7 @@ typedef struct JJLayout {
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
-    int32_t off_shape, off_prop, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
+    int32_t off_shape, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
@@ -419,7 +430,7 @@ typedef struct JJLayout {
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */
     int32_t off_rt_act, off_act_argc, off_act_argv;
-    int32_t off_rt_look, off_rt_chain, off_shape_hash;      /* the table of named reads by shape and name (js_look), what its entries hold for */
+    int32_t off_rt_look, off_rt_chain, off_shape_hash, off_shape_at;      /* the table of named reads by shape and name (js_look), what its entries hold for */
     int32_t off_run_fr, off_run_var_buf, off_run_arg_buf, off_run_argv, off_run_argc, off_run_ctl, off_run_nctl;
     int32_t ctl_size, off_ctl_kind, off_ctl_pc, ctl_iter;   /* a control entry of the frame; the kind of a for-of's */
     int32_t off_str_len, str_header, off_str_hash;
@@ -656,8 +667,9 @@ enum {
     X(CHECK_SHAPE, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) \
     X(CHECK_SHAPES, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) /* aux: first << 4 | count in shape lists */ \
     X(CHECK_CLASS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
+    X(CHECK_LENGTH, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) /* an array that has its length inside */ \
     X(CHECK_ARR, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) \
-    X(CHECK_PLAIN, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) /* extensible, not exotic, nobody's prototype; only calls can change that */ \
+    X(CHECK_PLAIN, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) /* extensible, not exotic, nobody's prototype; only calls can change that. aux: with room for so many properties */ \
     X(CHECK_BC, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
     X(CHECK_IS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
     X(CHECK_BOUNDS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \

@@ -104,7 +104,7 @@ static inline __attribute__((always_inline)) uint32_t js_fn_room_class(uint32_t 
 /* The nursery's size class for function objects of `c`; 0: they are ordinary ones. */
 static inline uint32_t js_young_fn_class(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)
 {
-    uint32_t room = sh->prop_size + c->closure_var_count;
+    uint32_t room = sh->room + c->closure_var_count;
     JSAtomStruct *name = ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : __JS_AtomIsTaggedInt(c->func_name) ? JS_ATOM_NULL :
                                              c->func_name];
 
@@ -114,7 +114,7 @@ static inline uint32_t js_young_fn_class(JSContext *ctx, JSFunctionBytecode *c, 
     if (c->jit_clos < 2)                    /* compiled code may know the only one there is, which stays an ordinary object */
         return 0;
 #endif
-    if (c->need_home_object || c->closure_var_count > JS_CLOSURE_INLINE_REFS || room > JS_FN_ROOM_MAX || sh->prop_size > JS_OBJ_INLINE_PROPS || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
+    if (c->need_home_object || c->closure_var_count > JS_CLOSURE_INLINE_REFS || room > JS_FN_ROOM_MAX || JS_SHAPE_OUTGROWN(sh) || !JS_RELAXED_LOAD(y_interp_on) || !y_mine(ctx) ||
         name == NULL || name->atom_type != JS_ATOM_TYPE_STRING || ctx->rt->class_array[JS_CLASS_BYTECODE_FUNCTION].exotic)
         return 0;
     return js_fn_room_class(room);
@@ -129,13 +129,12 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     memset((uint8_t *)p + offsetof(JSObject, class_id_) - 2, 0, 8);
     p->extensible = true;
     p->is_constructor = c->has_prototype;
-    p->prop_inline_cap = sh->prop_size;
+    p->prop_inline_cap = sh->room;
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
     p->values_inline = c->closure_var_count != 0;
     p->arr_kind = 0x80;
     Y_EPOCH_OF(p) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
     JS_SET_SHAPE(p, sh);
-    JS_SET_PROPS(p, (JSProperty *)(p + 1));
     JS_PROPS(p)[0].u.value = js_int32(c->defined_arg_count);
     JS_PROPS(p)[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);
     if (c->has_prototype) {                     /* JS_AUTOINIT_ID_PROTOTYPE */
@@ -148,7 +147,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     }
     p->u.func.function_bytecode = c;
     p->u.func.home_object = NULL;
-    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)(JS_PROPS(p) + p->prop_inline_cap) : NULL;
+    p->u.func.var_refs = c->closure_var_count != 0 ? (JSVarRef **)js_object_record(p) : NULL;
     return p;
 }
 
@@ -192,7 +191,7 @@ static inline JSObject *js_young_fn_in(JSContext *ctx, JSFunctionBytecode *c, JS
     ys->made++;
     cell = yk->bump;
     yk->bump = cell + yk->stride;
-    assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->prop_size + c->closure_var_count) * 8);
+    assert(yk->stride >= 8 + sizeof(JSObject) + ((size_t)sh->room + c->closure_var_count) * 8);
     return js_young_fn_fill(ctx, c, sh, cell, yk->hdrw, si);
 }
 static inline JSObject *js_young_fn(JSContext *ctx, JSFunctionBytecode *c, JSShape *sh)

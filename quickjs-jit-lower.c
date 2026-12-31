@@ -922,7 +922,7 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
     if (s == NULL || no == 0)
         return 0;
     /* the learned cap is not used above what js_plain_block_cached and its like have a class for */
-    if (cap == 0 || cap > JJ_PLAIN_ROOM_MAX || cap < s->psize || cnt - 2 > s->nprops)
+    if (cap == 0 || cap > JJ_PLAIN_ROOM_MAX || cap < s->psize || s->at != (uint32_t)lay->off_fields || cnt - 2 > s->nprops)
         return 0;
     cls = plain_cls(cap);
     cap = plain_cap(cap);
@@ -984,7 +984,6 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
     cell_word(l, t[1], val);
     load_const(l, val, sh, 1);
     cell_shape(l, t[1], val);
-    cell_props(l, t[1], val, 8 + lay->off_fields);
     for (k = 0; k < s->nprops; k++) {
         if (k + 2 < cnt) {
             r = gp(l, in[k + 2], val);
@@ -1055,8 +1054,7 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     cell_word(l, t[1], JR_S1);
     ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
     cell_shape(l, t[1], JR_S1);
-    cell_props(l, t[1], JR_S1, body);
-    ja_opi(A, JA_ADD, 1, JR_S1, JR_S1, 8);
+    ja_opi(A, JA_ADD, 1, JR_S1, t[1], body + 8);
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_arr_values);
     ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | (cnt - 2));
     ja_st(A, JSZ_64, JR_S1, t[1], body);
@@ -1139,7 +1137,6 @@ static int emit_new_func(L *l, uint32_t n, uint32_t slow)
     cell_word(l, t[1], JR_S1);
     load_addr(l, JR_S1, c->y.shape);
     cell_shape(l, t[1], JR_S1);
-    cell_props(l, t[1], JR_S1, f);
     load_const(l, JR_S1, b, 1);
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_fn_bc);
     if (c->ncv != 0)
@@ -1196,23 +1193,19 @@ static int emit_add(L *l, uint32_t n, uint32_t slow)
     for (k = 0; k < input->nshapes && s == NULL; k++)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
-    /* the room is what lies above the flags in their word */
-    if (s == NULL || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
+    /* the room was looked at before (J_CHECK_PLAIN) */
+    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     rc_ld(l, JR_S0, o);
     ja_cmpi(A, 0, JR_S0, 0);
     ja_jcc(A, JCC_GE, slow);
-    ob_flags(l, JR_S0, o);
-    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize * lay->flags_watched * 2));
-    ja_jcc(A, JCC_B, slow);
     ob_test(l, o, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
     load_const(l, JR_S0, sh, 1);
     ob_set_shape(l, o, JR_S0);
-    ob_slots(l, JR_S0, o, 0);
-    v = gp(l, in[1], JR_S1);
-    ja_st(A, JSZ_64, v, JR_S0, (int32_t)off);
+    v = gp(l, in[1], JR_S0);
+    ja_st(A, JSZ_64, v, o, JJ_OFF(off));
     return 1;
 }
 
@@ -1234,15 +1227,12 @@ static int emit_adds(L *l, uint32_t n, uint32_t slow)
     for (k = 0; k < input->nshapes && s == NULL; k++)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
-    if (s == NULL || s->psize > JJ_PLAIN_ROOM_MAX || lay->flags_watched == 0)
+    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0)
         return 0;
     o = gp(l, in[0], JR_S1);
     rc_ld(l, JR_S0, o);
     ja_cmpi(A, 0, JR_S0, 0);
     ja_jcc(A, JCC_GE, slow);
-    ob_flags(l, JR_S0, o);
-    ja_cmpi(A, 0, JR_S0, (int32_t)(s->psize * lay->flags_watched * 2));
-    ja_jcc(A, JCC_B, slow);
     ob_test(l, o, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
     load_const(l, JR_S0, sh, 1);
@@ -2420,7 +2410,12 @@ static void emit_call(L *l, uint32_t n)
             ja_movi(A, JR_RET, JJ_TRUE);
         } else {
             ja_ld(A, JSZ_32, b, a, lay->off_rt_forin_idx);
-            ob_slots(l, JR_S0, o, 0);
+            ob_shape(l, JR_S0, o);
+            sh_ld(l, JSZ_16, a, JR_S0, lay->off_shape_at);
+            ja_opi(A, JA_AND, 0, JR_S0, a, 1);
+            ja_cmpi(A, 0, JR_S0, 0);
+            ja_jcc(A, JCC_NE, slow);
+            ja_op(A, JA_ADD, 1, JR_S0, a, o);
             ja_ldx(A, JSZ_64, JR_RET, JR_S0, b);
         }
         ja_jmp(A, done);
@@ -2668,9 +2663,9 @@ static void slot_looked(L *l, LCold *c, const JNode *x)
 {
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
-    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A), none = ja_label(A);
+    uint32_t slow = ja_label(A), plain = ja_label(A), own = ja_label(A), none = ja_label(A), away = ja_label(A), have = ja_label(A);
     uint32_t atom = (uint32_t)l->g->consts.v[jj_at(l->g, x->in[1])->aux];
-    int a;
+    int a, k;
 
     /* the entry js_look_slot names, 32 bytes each */
     a = gp(l, x->in[0], JR_S1);
@@ -2710,20 +2705,34 @@ static void slot_looked(L *l, LCold *c, const JNode *x)
     ob_test(l, a, JJ_FLAG_EXOTIC);
     ja_jcc(A, JCC_NE, slow);
     ja_bind(A, plain);
-    ja_ld(A, JSZ_32, JR_S0, JR_S1, 28);
+    ja_ld(A, JSZ_8, JR_S0, JR_S1, 28);
     ja_cmpi(A, 0, JR_S0, JJ_LOOK_GETTER);
     ja_jcc(A, JCC_EQ, slow);
     ja_jcc(A, JCC_A, none);
-    ja_ld(A, JSZ_64, JR_S0, JR_S1, 8);
-    ja_ld(A, JSZ_32, JR_S1, JR_S1, 24);
-    ja_cmpi(A, 1, JR_S0, 0);
-    ja_jcc(A, JCC_NE, own);
-    a = gp(l, x->in[0], JR_S0);
-    if (a != JR_S0)
-        ja_mov(A, JR_S0, a);
-    ja_bind(A, own);
-    ob_slots(l, JR_S0, JR_S0, 0);
-    ja_ldx(A, JSZ_64, JR_S1, JR_S0, JR_S1);
+    ja_ld(A, JSZ_8, JR_S0, JR_S1, 29);
+    ja_cmpi(A, 0, JR_S0, 1);
+    ja_jcc(A, JCC_A, slow);
+    ja_jcc(A, JCC_EQ, away);
+    for (k = 0; k < 2; k++) {
+        if (k == 1) {
+            ja_bind(A, away);
+            own = ja_label(A);
+        }
+        ja_ld(A, JSZ_64, JR_S0, JR_S1, 8);
+        ja_cmpi(A, 1, JR_S0, 0);
+        ja_jcc(A, JCC_NE, own);
+        a = gp(l, x->in[0], JR_S0);
+        if (a != JR_S0)
+            ja_mov(A, JR_S0, a);
+        ja_bind(A, own);
+        if (k == 1)
+            ob_props(l, JR_S0, JR_S0, JJ_AWAY);
+        ja_ld(A, JSZ_16, JR_S1, JR_S1, 30);
+        ja_ldx(A, JSZ_64, JR_S1, JR_S0, JR_S1);
+        if (k == 0)
+            ja_jmp(A, have);
+    }
+    ja_bind(A, have);
     tag_of(l, JR_S0, JR_S1);
     ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
     ja_jcc(A, JCC_EQ, slow);
@@ -3709,7 +3718,7 @@ static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
     int elem = x->op == J_STORE_ELEM, a;
-    int32_t off = elem ? 0 : (int32_t)(x->aux & ~1u), v;
+    int32_t off = elem ? 0 : JJ_OFF(x->aux), v;
 
     if (!jj_is_const(jj_at(l->g, valn)) && (jj_at(l->g, valn)->type & JT_COUNTED)) {
         tag_of(l, JR_S0, gp(l, valn, JR_S0));
@@ -3722,7 +3731,10 @@ static void spare_store(L *l, uint32_t n, uint32_t valn, int over, uint32_t slow
 #if !JJ_X64
     a = gp(l, x->in[0], JR_S1);             /* the test may have taken it */
 #endif
-    ob_slots(l, JR_S1, a, elem);
+    if (!elem)
+        ob_props(l, JR_S1, a, x->aux);
+    else
+        ob_elems(l, JR_S1, a);
     if (elem) {
         if (is_i32c(l, x->in[1], &v) && v >= 0 && v < 4096) {
             off = 8 * v;
@@ -3783,11 +3795,15 @@ static void emit_store(L *l, uint32_t n)
             if (!elem)
                 l->plain_obj = x->in[0];
         }
-        ob_slots(l, JR_S1, o, elem);
-        if (elem)
+        if (elem) {
+            ob_elems(l, JR_S1, o);
             ja_stx(A, JSZ_64, v, JR_S1, k);
-        else
-            ja_st(A, JSZ_64, v, JR_S1, (int32_t)(x->aux & ~1u));
+        } else if (x->aux & JJ_AWAY) {
+            ob_props(l, JR_S1, o, x->aux);
+            ja_st(A, JSZ_64, v, JR_S1, JJ_OFF(x->aux));
+        } else {
+            ja_st(A, JSZ_64, v, o, JJ_OFF(x->aux));
+        }
         ja_bind(A, back);
         return;
     }
@@ -3807,7 +3823,7 @@ static void emit_store(L *l, uint32_t n)
             int kr;
 
             o = gp(l, x->in[0], JR_S1);
-            ob_slots(l, JR_S1, o, 1);
+            ob_elems(l, JR_S1, o);
             kr = gp(l, x->in[1], JR_S0);
             ja_ldx(A, JSZ_64, JR_S1, JR_S1, kr);
             tag_of(l, JR_S1, JR_S1);
@@ -3836,8 +3852,11 @@ static void emit_store(L *l, uint32_t n)
         ja_jcc(A, JCC_NE, in);
         l->plain_obj = x->in[0];
     }
-    ob_slots(l, JR_S1, o, elem);
-    counted_store(l, n, o, v, old, k, elem ? 0 : (int32_t)(x->aux & ~1u), in, valn, hole, c);
+    if (elem)
+        ob_elems(l, JR_S1, o);
+    else
+        ob_props(l, JR_S1, o, x->aux);
+    counted_store(l, n, o, v, old, k, elem ? 0 : JJ_OFF(x->aux), in, valn, hole, c);
     ja_bind(A, back);
 }
 
@@ -3856,7 +3875,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
         uint32_t end = ja_label(A);
 
         ja_jcc(A, JCC_AE, end);
-        ob_slots(l, JR_S1, a, 1);
+        ob_elems(l, JR_S1, a);
         ja_ldx(A, JSZ_64, JR_S1, JR_S1, b);
         tag_of(l, JR_S0, JR_S1);
         ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
@@ -3880,7 +3899,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
     ja_jcc(A, JCC_NE, ok);
     ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
     ja_jcc(A, JCC_EQ, ok);
-    ob_slots(l, t, a, 0);
+    ja_opi(A, JA_ADD, 1, t, a, lay->off_arr_body);
     ja_ldt(A, JR_S1, t, -1, 0, JJ_TAG_INT, ok);
     ja_cmp(A, 0, JR_S1, b);
     if (how == 1) {
@@ -3899,7 +3918,7 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
         ja_opi(A, JA_ADD, 0, JR_S1, b, 1);
     }
     ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
-    ob_slots(l, t, a, 1);
+    ob_elems(l, t, a);
     if (val != JN_NONE) {
         ja_stx(A, JSZ_64, gp(l, val, JR_S1), t, b);
         ja_jmp(A, end);
@@ -4331,7 +4350,7 @@ static void place_of(L *l, const JNode *x, int *base, int *idx, int32_t *off)
     }
     *base = gp(l, x->in[0], JR_S0);
     if (x->op != J_TLOAD_ELEM)
-        *off = (int32_t)x->aux;
+        *off = x->op == J_TLOAD_SLOT ? JJ_OFF(x->aux) : (int32_t)x->aux;
     else if (elem_at(l, x->in[1], &cv))
         *off = cv;
     else
@@ -4520,7 +4539,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_ld(A, JSZ_32, JR_S1, arr, lay->off_arr_count);
         ja_cmp(A, 0, ix, JR_S1);
         ja_jcc(A, JCC_AE, in);
-        ob_slots(l, arr, arr, 1);
+        ob_elems(l, arr, arr);
         ja_ldx(A, JSZ_64, arr, arr, ix);
         tag_of(l, JR_S1, arr);
         ja_cmpi(A, 0, JR_S1, JJ_TAG_UNINIT);
@@ -4769,6 +4788,10 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_cmpi(A, 0, JR_S0, (int32_t)x->aux);
         ja_jcc(A, JCC_NE, ex);
         break;
+    case J_CHECK_LENGTH:
+        ob_has_length(l, gp(l, x->in[0], JR_S0));
+        ja_jcc(A, JCC_AE, ex);
+        break;
     case J_CHECK_ARR:
         ob_is_array(l, gp(l, x->in[0], JR_S0));
         ja_jcc(A, JCC_NE, ex);
@@ -4776,6 +4799,10 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_CHECK_PLAIN:
         a = gp(l, x->in[0], JR_S0);
         ob_flags(l, JR_S0, a);
+        if (x->aux != 0) {                      /* the room is what lies above the flags in their word */
+            ja_cmpi(A, 0, JR_S0, (int32_t)(x->aux * lay->flags_watched * 2));
+            ja_jcc(A, JCC_B, ex);
+        }
         ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)lay->flags_plain);
         ja_cmpi(A, 0, JR_S0, (int32_t)lay->flags_ext);
         ja_jcc(A, JCC_NE, ex);
@@ -5502,7 +5529,10 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_LOAD_PROPS: case J_LOAD_ELEMS:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);
-        ob_slots(l, d, a, x->op != J_LOAD_PROPS);
+        if (x->op == J_LOAD_PROPS)
+            ob_props(l, d, a, x->aux);
+        else
+            ob_elems(l, d, a);
         gput(l, n, d);
         break;
     case J_LOAD_OPAQUE:
@@ -5528,7 +5558,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_LOAD_SLOT:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);
-        ja_ld(A, JSZ_64, d, a, (int32_t)x->aux);
+        ja_ld(A, JSZ_64, d, a, JJ_OFF(x->aux));
         gput(l, n, d);
         break;
     case J_LOAD_ELEM:
@@ -5703,8 +5733,15 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             }
             ja_bind(A, hit);
             a = gp(l, x->in[0], JR_S0);
-            ob_slots(l, JR_S0, a, 0);
-            ja_ld(A, JSZ_64, d, JR_S0, (int32_t)l->g->consts.v[jj_at(l->g, x->in[2])->aux]);
+            {
+                const uint32_t off = (uint32_t)l->g->consts.v[jj_at(l->g, x->in[2])->aux];
+
+                if (off & JJ_AWAY) {
+                    ob_props(l, JR_S0, a, off);
+                    a = JR_S0;
+                }
+                ja_ld(A, JSZ_64, d, a, JJ_OFF(off));
+            }
         }
         ja_bind(A, ex);
         gput(l, n, d);
@@ -5731,7 +5768,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ja_ld(A, JSZ_32, t, a, lay->off_arr_count);
             ja_cmp(A, 0, b, t);
             ja_jcc(A, JCC_AE, ok);
-            ob_slots(l, t, a, 1);
+            ob_elems(l, t, a);
             ja_ldx(A, JSZ_64, t, t, b);
             tag_of(l, JR_S0, t);
             ja_cmpi(A, 0, JR_S0, JJ_TAG_UNINIT);
@@ -5761,7 +5798,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
     case J_ACCESSOR:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S1);
-        ja_ld(A, JSZ_64, JR_S1, a, (int32_t)(x->aux & ~1u));
+        ja_ld(A, JSZ_64, JR_S1, a, JJ_OFF(x->aux));
         ja_ld(A, JSZ_64, d, JR_S1, (x->aux & 1) != 0 ? 8 : 0);
         ja_cmpi(A, 1, d, 0);
         ja_jcc(A, JCC_EQ, ex);
@@ -6011,8 +6048,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_testi(A, JSZ_8, JR_CTX, lay->off_ctx_std, lay->std_mask);
         ja_jcc(A, JCC_EQ, ex);
         a = gp(l, x->in[0], JR_S0);
-        ob_slots(l, JR_S0, a, 0);
-        ja_ldt(A, JR_S1, JR_S0, -1, 0, JJ_TAG_INT, ex);
+        ja_ldt(A, JR_S1, a, -1, lay->off_arr_body, JJ_TAG_INT, ex);
         a = gp(l, x->in[0], JR_S0);
         ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
         ja_cmp(A, 0, JR_S0, JR_S1);
@@ -6023,8 +6059,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
         ja_opi(A, JA_SUB, 0, JR_S0, JR_S0, 1);
         ja_st(A, JSZ_32, JR_S0, a, lay->off_arr_count);
-        ob_slots(l, JR_S1, a, 0);
-        ja_st(A, JSZ_32, JR_S0, JR_S1, 0);
+        ja_st(A, JSZ_32, JR_S0, a, lay->off_arr_body);
         break;
     case J_CELL_PTR:
         a = gp(l, x->in[0], JR_S0);
@@ -6853,12 +6888,11 @@ static void shared_store(LShared *h, int o, int v, int k, uint32_t word)
     if (k < 0) {
         ja_opi(A, JA_SHL, 0, t, JR_S0, 2);
         ja_opi(A, JA_SHR, 0, t, t, 14);         /* the field's number, without the two marks above it */
-        ob_slots(l, JR_S1, o, 0);
-        ja_lea(A, JR_S1, JR_S1, t, 3, 0);
+        ja_lea(A, JR_S1, o, t, 3, 0);           /* of an object that has its fields inside */
         ja_cmpm64(A, v, JR_S1, 0);
         ja_jcc(A, JCC_EQ, done);
     } else {
-        ob_slots(l, JR_S1, o, 1);
+        ob_elems(l, JR_S1, o);
         ja_lea(A, JR_S1, JR_S1, k, 3, 0);
         ja_ld(A, JSZ_64, t, JR_S1, 0);
         ja_cmp(A, 1, v, t);
@@ -7080,8 +7114,7 @@ static void shared_make(L *l, int kind, uint32_t num)
         ja_st(A, JSZ_32, JR_S1, t, 8 + lay->off_arr_holes);
         ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
         cell_shape(l, t, JR_S1);
-        cell_props(l, t, JR_S1, body);
-        ja_opi(A, JA_ADD, 1, JR_S1, JR_S1, 8);
+        ja_opi(A, JA_ADD, 1, JR_S1, t, body + 8);
         ja_st(A, JSZ_64, JR_S1, t, 8 + lay->off_arr_values);
         ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | cnt);
         ja_st(A, JSZ_64, JR_S1, t, body);
@@ -7105,7 +7138,6 @@ static void shared_make(L *l, int kind, uint32_t num)
         sh_ld(l, JSZ_16, s, arg_regs[1], l->lay->off_shape_ysite);
         shared_head(l, cls, tab, t, lay->y_word + ((uint64_t)cap << lay->y_room_shift), s);
         cell_shape(l, t, arg_regs[1]);
-        cell_props(l, t, JR_S1, body);
     } else {
         shared_cell(l, cls, tab, t, slow);
         shared_head(l, cls, tab, t, (uint64_t)1 | (uint64_t)0x80 << 40, -1);
