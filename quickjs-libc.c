@@ -499,6 +499,12 @@ uint8_t *js_load_file(JSContext *ctx, size_t *pbuf_len, const char *filename)
 }
 
 /* load and evaluate a file */
+/* The functions of a file keep its text and need no copy. */
+static void js_free_source(JSRuntime *rt, void *opaque, const uint8_t *buf)
+{
+    js_free_rt(rt, (void *)buf);
+}
+
 static JSValue js_loadScript(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv)
 {
@@ -516,9 +522,8 @@ static JSValue js_loadScript(JSContext *ctx, JSValueConst this_val,
         JS_FreeCString(ctx, filename);
         return JS_EXCEPTION;
     }
-    ret = JS_Eval(ctx, (char *)buf, buf_len, filename,
-                  JS_EVAL_TYPE_GLOBAL);
-    js_free(ctx, buf);
+    ret = JS_EvalOwned(ctx, (char *)buf, buf_len, filename,
+                       JS_EVAL_TYPE_GLOBAL, js_free_source, NULL);
     JS_FreeCString(ctx, filename);
     return ret;
 }
@@ -947,8 +952,9 @@ JSModuleDef *js_module_load(JSContext *ctx, const char *module_name,
     }
     switch (type) {
     case JS_IMPORT_TYPE_JS:
-        val = JS_Eval(ctx, buf, buf_len, module_name,
-                      JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        val = JS_EvalOwned(ctx, buf, buf_len, module_name,
+                           JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY, js_free_source, NULL);
+        buf = NULL;
         break;
     case JS_IMPORT_TYPE_JSON:
         val = JS_ParseJSON(ctx, buf, buf_len, module_name);

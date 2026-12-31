@@ -127,8 +127,33 @@ static JSValue load_standalone_module(JSContext *ctx)
     return JS_GetModuleNamespace(ctx, m);
 }
 
+/* The text of a file: the functions of the program keep it and need no copy. It may be compiled twice (JS_EVAL_FLAG_TRY_MODULE). */
+typedef struct {
+    int uses;
+    uint8_t *buf;
+} FileText;
+
+static void file_text_free(JSRuntime *rt, void *opaque, const uint8_t *buf)
+{
+    FileText *t = opaque;
+
+    if (--t->uses == 0) {
+        js_free_rt(rt, t->buf);
+        js_free_rt(rt, t);
+    }
+}
+
+/* `text`: what `buf` belongs to, or NULL when it is the caller's */
+static JSValue eval_text(JSContext *ctx, const void *buf, int buf_len, const char *filename, int eval_flags, FileText *text)
+{
+    if (text == NULL)
+        return JS_Eval(ctx, buf, buf_len, filename, eval_flags);
+    text->uses++;
+    return JS_EvalOwned(ctx, buf, buf_len, filename, eval_flags, file_text_free, text);
+}
+
 static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
-                    const char *filename, int eval_flags)
+                    const char *filename, int eval_flags, FileText *text)
 {
     bool use_realpath;
     JSValue val;
@@ -137,8 +162,8 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
     if ((eval_flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE) {
         /* for the modules, we compile then run to be able to set
            import.meta */
-        val = JS_Eval(ctx, buf, buf_len, filename,
-                      eval_flags | JS_EVAL_FLAG_COMPILE_ONLY);
+        val = eval_text(ctx, buf, buf_len, filename,
+                        eval_flags | JS_EVAL_FLAG_COMPILE_ONLY, text);
         if (JS_IsUndefined(val)) { /* JS_EVAL_FLAG_TRY_MODULE */
             eval_flags = JS_EVAL_TYPE_GLOBAL;
             goto script;
@@ -157,7 +182,7 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
         val = js_std_await(ctx, val);
     } else {
     script:
-        val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
+        val = eval_text(ctx, buf, buf_len, filename, eval_flags, text);
     }
     if (JS_IsException(val)) {
         js_std_dump_error(ctx);
@@ -189,12 +214,20 @@ static int eval_file(JSContext *ctx, const char *filename, int module)
     uint8_t *buf;
     int ret, eval_flags;
     size_t buf_len;
+    FileText *text;
 
     buf = js_load_file(ctx, &buf_len, filename);
     if (!buf) {
         perror(filename);
         exit(1);
     }
+    text = js_malloc(ctx, sizeof(*text));
+    if (!text) {
+        js_free(ctx, buf);
+        js_std_dump_error(ctx);
+        return -1;
+    }
+    *text = (FileText){ 1, buf };
 
     if (module < 0 && !js__has_suffix(filename, ".mjs"))
         eval_flags = JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_TRY_MODULE;
@@ -202,8 +235,8 @@ static int eval_file(JSContext *ctx, const char *filename, int module)
         eval_flags = JS_EVAL_TYPE_MODULE;
     else
         eval_flags = JS_EVAL_TYPE_GLOBAL;
-    ret = eval_buf(ctx, buf, buf_len, filename, eval_flags);
-    js_free(ctx, buf);
+    ret = eval_buf(ctx, buf, buf_len, filename, eval_flags, text);
+    file_text_free(JS_GetRuntime(ctx), text, buf);
     return ret;
 }
 
@@ -817,7 +850,7 @@ start:
                 "globalThis.bjson = bjson;\n"
                 "globalThis.std = std;\n"
                 "globalThis.os = os;\n";
-            eval_buf(ctx, str, strlen(str), "<input>", JS_EVAL_TYPE_MODULE);
+            eval_buf(ctx, str, strlen(str), "<input>", JS_EVAL_TYPE_MODULE, NULL);
         }
 
         for(i = 0; i < include_count; i++) {
@@ -854,7 +887,7 @@ start:
             JS_FreeValue(ctx, args[2]);
         } else if (expr) {
             int flags = module ? JS_EVAL_TYPE_MODULE : 0;
-            if (eval_buf(ctx, expr, strlen(expr), "<cmdline>", flags))
+            if (eval_buf(ctx, expr, strlen(expr), "<cmdline>", flags, NULL))
                 goto fail;
         } else if (optind >= argc) {
             /* interactive mode */
