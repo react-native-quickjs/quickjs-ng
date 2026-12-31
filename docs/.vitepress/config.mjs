@@ -4,6 +4,7 @@ import { defineConfig } from 'vitepress';
 
 const branding = fileURLToPath(new URL('../branding', import.meta.url));
 const repo = 'https://github.com/streetwriters/turbojs';
+const site = 'https://turbojs.org';
 
 const sidebar = [
   {
@@ -111,11 +112,19 @@ const sidebar = [
 export default defineConfig({
   title: 'TurboJS',
   description: 'A JavaScript engine in C for embedding, based on QuickJS, with a JIT compiler, ahead-of-time compilation and WebAssembly.',
-  base: '/turbojs/',
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/turbojs/turbojs-icon.svg' }],
-    ['link', { rel: 'icon', sizes: '16x16 32x32 48x48', href: '/turbojs/favicon.ico' }],
-    ['link', { rel: 'apple-touch-icon', href: '/turbojs/png/turbojs-icon-180.png' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/turbojs-icon.svg' }],
+    ['link', { rel: 'icon', sizes: '16x16 32x32 48x48', href: '/favicon.ico' }],
+    ['link', { rel: 'apple-touch-icon', href: '/png/turbojs-icon-180.png' }],
+    ['meta', { property: 'og:site_name', content: 'TurboJS' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:image', content: `${site}/png/turbojs-social.png` }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+  ],
+  sitemap: { hostname: site },
+  transformHead: ({ title, description }) => [
+    ['meta', { property: 'og:title', content: title }],
+    ['meta', { property: 'og:description', content: description }],
   ],
   // VitePress copies only `public` when it builds
   vite: { publicDir: branding },
