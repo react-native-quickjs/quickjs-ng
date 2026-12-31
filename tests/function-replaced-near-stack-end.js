@@ -6,55 +6,54 @@ import { assert } from "./assert.js";
 
 const run = (src) => (0, eval)(src);
 const source = "(function (a, b) { let o = { x: a + b }; try { if (a > b) throw o; o.y = a; } catch (e) { o.y = e; } return o.x; })";
-const most = 4000;
+const small = (a, b) => a + b;
 
-// a function with n parameters after g, which have their place in the frame though no call passes them; it is optimized, and calls g
-function frame(n) {
-    const f = run(`(function (g${Array.from({ length: n }, (_, i) => ", p" + i).join("")}) { return g(1, 2); })`);
-    for (let i = 0; i < 3; i++)
-        f(() => 0);
-    return f;
+// g is called under `depth` calls through Reflect.apply, and between them `other` ones through functions that take more of the stack or less
+function below(depth, other, g) {
+    if (depth > 0)
+        return Reflect.apply(below, undefined, [depth - 1, other, g]);
+    if (other > 0)
+        return other & 1 ? [0].map(() => below(0, other - 1, g))[0] : +"a".replace(/a/, () => below(0, other - 1, g));
+    return g(1, 2);
 }
 
-function below(depth, f, g) {
-    return depth === 0 ? Reflect.apply(f, undefined, [g]) : Reflect.apply(below, undefined, [depth - 1, f, g]);
-}
-
-function fits(depth, f, g) {
+function fits(depth, other, g) {
     try {
-        return below(depth, f, g) === 3;
+        return below(depth, other, g) === 3;
     } catch (e) {
         assert(String(e).includes("stack"), true, String(e));
         return false;
     }
 }
 
-// a depth with little more than the room for the largest frame
-const largest = frame(most), small = (a, b) => a + b;
-let depth = 0;
-for (let step = 1 << 16; step > 0; step >>= 1) {
-    if (fits(depth + step, largest, small))
-        depth += step;
-}
-assert(depth > 0, true);
-
-let failed = -1, worked = 0;
-// the lowering wants 16 KB, the room of 2048 parameters; the failure can be 16 bytes wide
-for (let n = 1400; n < 2400; n += 2) {
-    const f = frame(n), g = run(source);
-    assert(g(1, 2), 3);
-    if (!fits(depth, f, g)) {
-        if (failed < 0)
-            failed = n;
-    } else {
-        worked++;
-        // the way down is compiled, too, and needs more or less stack when other code of it takes over: only what fails again there counts
-        for (let i = 0; i < 3 && failed >= 0; i++) {
-            if (fits(depth, frame(failed), run(source)))
-                failed = -1;
-        }
-        assert(failed, -1, `fits under a frame of ${n} parameters but not under one of ${failed}`);
+let worked = 0, failures = 0;
+for (let other = 0; other < 4; other++) {
+    // about the deepest call that fits
+    let depth = 0;
+    for (let step = 1 << 16; step > 0; step >>= 1) {
+        if (fits(depth + step, other, small))
+            depth += step;
     }
-    assert(g(1, 2), 3);
+    assert(depth > 100, true);
+    // from there up, over more than the 16 KB that the lowering wants
+    let fitted = -1;
+    for (let d = depth + 20; d > depth - 80; d--) {
+        const g = run(source);
+        assert(g(1, 2), 3);
+        if (fits(d, other, g)) {
+            worked++;
+            if (fitted < 0)
+                fitted = d;
+        } else {
+            failures++;
+            // the way down is compiled, too, and needs more or less stack when other code of it takes over: only what fits again deeper there counts
+            for (let i = 0; i < 3 && fitted >= 0; i++) {
+                if (!fits(fitted, other, run(source)))
+                    fitted = -1;
+            }
+            assert(fitted, -1, `fits at depth ${fitted} but not at ${d}`);
+        }
+        assert(g(1, 2), 3);
+    }
 }
-assert(worked > 0, true);
+assert(worked > 0 && failures > 0, true);
