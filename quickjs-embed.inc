@@ -241,7 +241,7 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
         return NULL;
     }
     JS_SET_CLASS(p, class_id);
-    JO_T(p)->extensible = 1;
+    JS_SET_EXTENSIBLE(p, 1);
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
     JS_SET_ROOM(p, sh->room);
     JS_SET_SHAPE(p, sh);
@@ -1726,7 +1726,7 @@ static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
             free_property(ctx->rt, &prop[i], prs[i].flags);
     js_free(ctx, prop);
     js_free_shape(ctx->rt, old);
-    JO_T(p)->extensible = 1;
+    JS_SET_EXTENSIBLE(p, 1);
     return 0;
 }
 

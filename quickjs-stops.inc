@@ -512,7 +512,7 @@ static int js_stops_template(const JSFunctionBytecode *b, int i)
 {
     for (; i < b->cpool_count; i++)
         if (JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(b->cpool[i])) == JS_CLASS_ARRAY &&
-            !JO_T(JS_VALUE_GET_OBJ(b->cpool[i]))->extensible)
+            !JS_EXTENSIBLE(JS_VALUE_GET_OBJ(b->cpool[i])))
             break;
     return i;
 }

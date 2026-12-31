@@ -142,7 +142,7 @@ static __attribute__((noinline)) JSValue jit_call_accessor(JSContext *ctx, JSObj
     rt->regvm_cur = NULL;
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
-    sf->is_strict_mode = JO_T(sf)->is_constructor = false;
+    sf->is_strict_mode = sf->is_constructor = false;
     sf->var_ref_count = 0;
     sf->cur_func = JIT_OBJVAL(p);
     sf->arg_count = max_int(argc, p->u.cfunc.length);
@@ -639,7 +639,7 @@ static JSValue JJ_CC jh_sort_take(JSContext *ctx, JSValue arr)
     if (v == NULL || n > JS_SORT_SMALL)
         return JS_NULL;
     p = JS_VALUE_GET_OBJ(arr);
-    if (!JO_T(p)->extensible || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n)
+    if (!JS_EXTENSIBLE(p) || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n)
         return JS_NULL;
     for (i = 0; i < n; i++) {
         if (JS_IsUndefined(v[i]))
@@ -1450,7 +1450,7 @@ static JSValue JJ_CC jh_splice(JSContext *ctx, JSValue callee, JSValue this_obj,
     uint32_t n, a, d, k;
     JSValue r, *v;
 
-    if (p == NULL || !JO_T(p)->extensible || JO_W(p)->gv_watched || JO_W(p)->is_prototype || JS_VALUE_GET_TAG(w[1]) != JS_TAG_INT || !jit_rel_index(w[0], p->u.array.count, &a))
+    if (p == NULL || !JS_EXTENSIBLE(p) || JO_W(p)->gv_watched || JO_W(p)->is_prototype || JS_VALUE_GET_TAG(w[1]) != JS_TAG_INT || !jit_rel_index(w[0], p->u.array.count, &a))
         return jh_call_native(ctx, callee, this_obj, w, argc);
     n = p->u.array.count;
     d = JS_VALUE_GET_INT(w[1]) < 0 ? 0 : (uint32_t)JS_VALUE_GET_INT(w[1]);
@@ -2851,7 +2851,7 @@ static inline __attribute__((always_inline)) int jit_put_name(JSContext *ctx, JS
         JSShape *sh = JS_SHAPE(p);
 
         if (likely(!JO_W(p)->is_exotic && !JO_W(p)->is_prototype && !JO_W(p)->gv_watched && sh->is_hashed)) {
-            JSPutAddEntry *pe = JO_T(p)->extensible ? js_putadd_probe(rt, sh, (JSAtom)atom) : NULL;
+            JSPutAddEntry *pe = JS_EXTENSIBLE(p) ? js_putadd_probe(rt, sh, (JSAtom)atom) : NULL;
 
             if (pe != NULL && unlikely(!JS_LEADS(p, pe->to_shape)))
                 return 0;
@@ -2918,7 +2918,7 @@ static JSValue JJ_CC jh_put_field(JSContext *ctx, JSValue o, JSValue v, uint64_t
         JSObject *p = JS_VALUE_GET_OBJ(o);
         JSProperty *pr;
 
-        if (JO_T(p)->extensible && !JO_W(p)->is_exotic && !JO_W(p)->is_prototype && !JO_W(p)->gv_watched && JS_SHAPE(p)->is_hashed &&
+        if (JS_EXTENSIBLE(p) && !JO_W(p)->is_exotic && !JO_W(p)->is_prototype && !JO_W(p)->gv_watched && JS_SHAPE(p)->is_hashed &&
             JS_SHAPE(p)->prop_count <= JS_PUTADD_MAX_PROPS && find_own_property(&pr, p, (JSAtom)atom) == NULL)
             pre = js_dup_shape(JS_SHAPE(p));
     }
@@ -3154,7 +3154,7 @@ general:
 /* Can the element behind the last one be added in place? The length may be larger already, as that of `new Array(n)` is. */
 static inline int jit_array_end(JSContext *ctx, JSObject *p)
 {
-    return JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JO_T(p)->extensible && JS_ARR_GENERIC(p) &&
+    return JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JS_EXTENSIBLE(p) && JS_ARR_GENERIC(p) &&
            (JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ? ctx->std_array_prototype :
             js_array_append_is_plain(ctx, p, p->u.array.count)) &&
            JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) == JS_TAG_INT && (get_shape_prop(JS_SHAPE(p))->flags & JS_PROP_WRITABLE) &&
@@ -3366,7 +3366,7 @@ static JSValue JJ_CC jh_init_fields(JSContext *ctx, JSValue func, JSValue o)
     int i, k = 0;
     JIT_ENTER(ctx, 2, func, o);
 
-    if (t != NULL && p != NULL && JO_T(p)->extensible && !JO_W(p)->is_exotic && !JO_W(p)->is_prototype && JS_SHAPE(p)->is_hashed)
+    if (t != NULL && p != NULL && JS_EXTENSIBLE(p) && !JO_W(p)->is_exotic && !JO_W(p)->is_prototype && JS_SHAPE(p)->is_hashed)
         for (i = 0; i < t->nc && k == 0; i++)
             if (JS_SHAPE(p) == t->from[i])
                 k = regvm_field_tpl_apply_shape(ctx, p, t, t->to[i]);
@@ -3483,7 +3483,7 @@ static JSValue JJ_CC jh_new_object(JSContext *ctx, uint64_t place)
 
         yn->site[Y_SITE_OF(p) & (Y_SITE_MAX - 1)].made--;
         ys->made++;
-        Y_SITE_OF(p) = Y_CHUNK_IDX | *slot;
+        Y_SITE_SET(p, *slot);
     }
     return jit_out(ctx, r);
 }
@@ -4925,6 +4925,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     js_blk_take(&rt->arena_state, bsi, q);
     h = container_of((void *)q, JSMallocBlockHeader, user_data);
     h->gc_notrace = 0;
+    JS_BLOCK_NO_OBJECT(h);
     h->in_zct = 0;
     h->enrolled = 0;
     ms->malloc_count++;

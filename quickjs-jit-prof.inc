@@ -572,13 +572,13 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
     } else if (kind == ACC_MARK) {
         /* where the shape led when the interpreter did it last time */
         to = find_hashed_shape_prop(rt, sh, atom, JS_PROP_C_W_E, JS_ROOM(p));
-        if (to == NULL || JO_W(p)->is_exotic || !JO_T(p)->extensible)
+        if (to == NULL || JO_W(p)->is_exotic || !JS_EXTENSIBLE(p))
             return 0;
         off = (uint32_t)sh->prop_count;
     } else if (kind == ACC_DEFINE) {
         JSPutAddEntry *e = js_putadd_probe_def(rt, sh, atom);
 
-        if (JO_W(p)->is_exotic || !JO_T(p)->extensible)
+        if (JO_W(p)->is_exotic || !JS_EXTENSIBLE(p))
             return 0;
         if (e != NULL) {
             to = e->to_shape;
@@ -596,7 +596,7 @@ static int prof_acc(JSContext *ctx, JSJitFn *jf, uint32_t pc, int kind, JSValue 
         JSProperty *q;
         JSShapeProperty *prs = find_own_property(&q, p, atom);
 
-        if (prs == NULL && kind == ACC_PUT && JO_T(p)->extensible &&
+        if (prs == NULL && kind == ACC_PUT && JS_EXTENSIBLE(p) &&
             !private) {
             /* a new property: where the shape led last time, when nothing it inherits from was in the way */
             JSPutAddEntry *e = js_putadd_probe(rt, sh, atom);
@@ -689,7 +689,7 @@ static int prof_store(JSContext *ctx, JSJitFn *jf, JSObject *p, JSShape **psh, J
         if (b->regvm_pic != NULL && b->regvm_pic[site].kind == REG_PIC_OWN_W && b->regvm_pic[site].shape == sh)
             return 0;
     } else {
-        if (!JO_T(p)->extensible)
+        if (!JS_EXTENSIBLE(p))
             return 0;
         if (b->regvm_pic != NULL && b->regvm_pic[n + site].kind == REG_PIC_ADD_W && b->regvm_pic[n + site].shape == sh &&
             b->regvm_pic[n + site].misses == (uint16_t)rt->ic_put_epoch) {
@@ -885,7 +885,7 @@ static int prof_copy(JSContext *ctx, JSJitFn *jf, uint32_t pc, const JSValue *v,
     for (k = 0; k < n; k++)
         if ((sh[k] = prof_spreads(v[k])) == NULL)
             return 0;
-    if (!JO_T(JS_VALUE_GET_OBJ(v[0]))->extensible)
+    if (!JS_EXTENSIBLE(JS_VALUE_GET_OBJ(v[0])))
         return 0;
     if (a != NULL && a->n == n) {
         for (k = 0; k < n && a->w[k].sh == sh[k]; k++)

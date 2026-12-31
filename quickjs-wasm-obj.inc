@@ -254,7 +254,7 @@ static JSValue jw_wrapped(JSContext *ctx, JWObj *o)
         js_free(ctx, w);
         return v;
     }
-    JO_T(JS_VALUE_GET_OBJ(v))->extensible = 0;
+    JS_SET_EXTENSIBLE(JS_VALUE_GET_OBJ(v), 0);
     w->next = NULL;
     w->js = JS_VALUE_GET_OBJ(v);
     w->obj = o;

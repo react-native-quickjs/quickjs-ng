@@ -213,7 +213,7 @@ static void js_keep_constructor_name(JSContext *ctx, JSObject *p)
     JSEmbedRT *e = &ctx->rt->embed;
     JSValue name;
 
-    if (!JO_T(p)->extensible || JO_W(p)->is_exotic || JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
+    if (!JS_EXTENSIBLE(p) || JO_W(p)->is_exotic || JS_SHAPE(p)->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]))
         return;
     name = get_func_name_value(ctx, js_known_constructor(p));
     if (!JS_IsString(name) || js_string_length(name) == 0) {
@@ -234,7 +234,7 @@ static void js_note_maker(JSContext *ctx, JSObject *proto, JSObject *ctor)
     JSEmbedRT *e = &ctx->rt->embed;
     JSValue name;
 
-    if (JO_W(proto)->is_exotic || !JO_T(proto)->extensible || !JS_IsUndefined(js_known_constructor(proto)))
+    if (JO_W(proto)->is_exotic || !JS_EXTENSIBLE(proto) || !JS_IsUndefined(js_known_constructor(proto)))
         return;
     name = get_func_name_value(ctx, JS_MKPTR(JS_TAG_OBJECT, ctor));
     if (!JS_IsString(name) || js_string_length(name) == 0 || !js_own_key(ctx, &e->maker_name))

@@ -125,15 +125,15 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
 {
     JSObject *p = (JSObject *)(cell + 8);
 
-    *(uint64_t *)cell = head + si;
+    Y_NEW_HEAD(cell, head + si);
     JS_HEAD_CLEAR(p);
-    JO_T(p)->extensible = true;
+    JS_SET_EXTENSIBLE(p, true);
     JO_T(p)->is_constructor = c->has_prototype;
     JS_SET_ROOM(p, sh->room);
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
     JO_T(p)->values_inline = c->closure_var_count != 0;
     JS_SET_ARR_KIND(p, 0x80);
-    Y_EPOCH_OF(p) = (uint16_t)(ctx->rt->nursery->ep48 >> 48);
+    Y_STAMP(p, ctx->rt->nursery);
     JS_SET_SHAPE(p, sh);
     JS_PROPS(p)[0].u.value = js_int32(c->defined_arg_count);
     JS_PROPS(p)[1].u.value = JS_MKPTR(JS_TAG_STRING, ctx->rt->atom_array[c->func_name == JS_ATOM_NULL ? JS_ATOM_empty_string : c->func_name]);

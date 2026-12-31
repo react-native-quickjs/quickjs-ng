@@ -45,7 +45,11 @@ static inline const uint32_t *gcp_base(const JSGCObjectHeader *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
-    if (Y_IS_CELL(idx))
+#if QJS_ONE_HEAD
+    if (js_is_obj(p) && !Y_REG(p))
+        return &om_page_of(p)->base;
+#endif
+    if (gc_is_cell(p))
         return &Y_SIDE_OF(Y_CHUNK_OF(p))->base;
     if (idx == JS_ARENA_FREE_NIL)
         return &gc_block_of(p)->base;
@@ -57,7 +61,11 @@ static inline uint32_t gcp_index(const JSGCObjectHeader *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
-    if (Y_IS_CELL(idx))
+#if QJS_ONE_HEAD
+    if (js_is_obj(p) && !Y_REG(p))
+        return om_page_of(p)->base + om_index(om_page_of(p), p);
+#endif
+    if (gc_is_cell(p))
         return Y_SIDE_OF(Y_CHUNK_OF(p))->base + y_cell_index(Y_CHUNK_OF(p), p);
     if (idx == JS_ARENA_FREE_NIL)
         return gc_block_of(p)->base;

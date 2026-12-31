@@ -51,6 +51,18 @@ static inline __attribute__((always_inline)) bool gc_box(JSRuntime *rt, uint32_t
         b->occ = NULL;
         return true;
     }
+#if QJS_ONE_HEAD
+    case GCB_OBJ_PAGE: {
+        JSObjPage *g = GCB_PTR(e);
+
+        b->first = (uint8_t *)(om_block(g, 0) + 1);
+        b->size = g->block_size;
+        b->n = g->n_blocks;
+        b->base = &g->base;
+        b->occ = NULL;
+        return true;
+    }
+#endif
     default:
         return false;
     }
@@ -91,9 +103,11 @@ static inline __attribute__((always_inline)) JSGCObjectHeader *gc_box_obj(const 
 
 /* ---- the numbers of objects ---- */
 
-#define GCR_CELL  0x80000000u   /* of a chunk of the nursery: its number in the range, and 11 bits for the cell; else the place, and 7 bits for the block */
-_Static_assert((65536 / Y_CELL_MIN) <= 1 << 11 && Y_REGION_SZ / 65536 <= 1 << 20, "a cell's number fits");
-_Static_assert((JS_ARENA_SIZE - sizeof(JSArena)) / 32 < 1 << 7 && GCB_MAX <= 1 << 24, "and a block's");
+#define GCR_CELL  0x80000000u   /* of a chunk of the nursery: its number in the range, and GCR_CELL_BITS for the cell; else the place, and GCR_BLOCK_BITS for the block */
+#define GCR_CELL_BITS  12
+#define GCR_BLOCK_BITS 8
+_Static_assert((65536 / Y_CELL_MIN) <= 1 << GCR_CELL_BITS && Y_REGION_SZ / 65536 <= 1 << (31 - GCR_CELL_BITS), "a cell's number fits");
+_Static_assert((JS_ARENA_SIZE - sizeof(JSArena)) / Y_CELL_MIN < 1 << GCR_BLOCK_BITS && GCB_MAX <= 1 << (31 - GCR_BLOCK_BITS), "and a block's");
 
 static inline JSArena *gc_arena_of(const void *p)
 {
@@ -105,17 +119,30 @@ static inline uint32_t gcr_of_cell(const void *p)
 {
     const YChunk *c = Y_CHUNK_OF(p);
 
-    return GCR_CELL | (uint32_t)(((uintptr_t)c - (uintptr_t)Y_BASE) >> 16) << 11 | y_cell_index(c, p);
+    return GCR_CELL | (uint32_t)(((uintptr_t)c - (uintptr_t)Y_BASE) >> 16) << GCR_CELL_BITS | y_cell_index(c, p);
+}
+/* Whether it is a cell of the nursery's range */
+static inline bool gc_is_cell(const void *p)
+{
+#if QJS_ONE_HEAD
+    if (js_is_obj(p))
+        return Y_REG(p);
+#endif
+    return Y_IS_CELL(js_rc(p)->u.block_idx);
 }
 static inline uint32_t gcr_of(const void *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
-    if (Y_IS_CELL(idx))
+#if QJS_ONE_HEAD
+    if (js_is_obj(p) && !Y_REG(p))
+        return om_page_of(p)->slot << GCR_BLOCK_BITS | om_index(om_page_of(p), p);
+#endif
+    if (gc_is_cell(p))
         return gcr_of_cell(p);
     if (idx == JS_ARENA_FREE_NIL)
-        return gc_block_of(p)->slot << 7;
-    return gc_arena_of(p)->slot << 7 | idx;
+        return gc_block_of(p)->slot << GCR_BLOCK_BITS;
+    return gc_arena_of(p)->slot << GCR_BLOCK_BITS | idx;
 }
 /* Where the number leads to; what is there may be anything. NULL: nowhere. */
 static inline void *gcr_where(JSRuntime *rt, uint32_t r)
@@ -123,18 +150,25 @@ static inline void *gcr_where(JSRuntime *rt, uint32_t r)
     uintptr_t e;
 
     if (r & GCR_CELL) {
-        YChunk *c = (YChunk *)((uintptr_t)Y_BASE + ((uintptr_t)(r & ~GCR_CELL) >> 11 << 16));
+        YChunk *c = (YChunk *)((uintptr_t)Y_BASE + ((uintptr_t)(r & ~GCR_CELL) >> GCR_CELL_BITS << 16));
         const YSide *sd = Y_SIDE_OF(c);
 
         /* the chunk can have larger cells by now, and fewer */
-        return (r & 2047) < sd->n ? (uint8_t *)c + 64 + (size_t)(r & 2047) * sd->stride + offsetof(JSMallocBlockHeader, user_data) : NULL;
+        return (r & ((1 << GCR_CELL_BITS) - 1)) < sd->n ? (uint8_t *)c + 64 + (size_t)(r & ((1 << GCR_CELL_BITS) - 1)) * sd->stride + offsetof(JSMallocBlockHeader, user_data) : NULL;
     }
-    e = rt->box[r >> 7];
+    e = rt->box[r >> GCR_BLOCK_BITS];
     if (GCB_KIND(e) == GCB_OBJS) {
         JSArena *ar = GCB_PTR(e);
 
-        return (r & 127) < ar->n_blocks ? ar->blocks + (size_t)(r & 127) * arena_block_sizes[ar->block_size_idx] + offsetof(JSMallocBlockHeader, user_data) : NULL;
+        return (r & ((1 << GCR_BLOCK_BITS) - 1)) < ar->n_blocks ? ar->blocks + (size_t)(r & ((1 << GCR_BLOCK_BITS) - 1)) * arena_block_sizes[ar->block_size_idx] + offsetof(JSMallocBlockHeader, user_data) : NULL;
     }
+#if QJS_ONE_HEAD
+    if (GCB_KIND(e) == GCB_OBJ_PAGE) {
+        JSObjPage *g = GCB_PTR(e);
+
+        return (r & ((1 << GCR_BLOCK_BITS) - 1)) < g->n_blocks ? om_block(g, r & ((1 << GCR_BLOCK_BITS) - 1)) + 1 : NULL;
+    }
+#endif
     return GCB_KIND(e) == GCB_BLOCK ? ((JSGCBlock *)GCB_PTR(e))->head.user_data : NULL;
 }
 /* The kinds of objects that are noted. Any other can only be found by a walk. */
@@ -152,7 +186,7 @@ static inline JSGCObjectHeader *gcr_object(JSRuntime *rt, uint32_t r)
     if (r & GCR_CELL) {
         const YChunk *c = Y_CHUNK_OF(p);
 
-        if (!(Y_OCC_OF(c)[(r & 2047) / 64] >> (r % 64) & 1) || Y_KIND(p) == 0x80)
+        if (!(Y_OCC_OF(c)[(r & ((1 << GCR_CELL_BITS) - 1)) / 64] >> (r % 64) & 1) || Y_KIND(p) == 0x80)
             return NULL;
     }
     return gc_noted_kind(JS_GC_TYPE(p)) && gc_is_object(p) ? (JSGCObjectHeader *)p : NULL;
@@ -162,7 +196,7 @@ static inline void gcr_ahead(JSRuntime *rt, uint32_t far, uint32_t near)
     void *p;
 
     if (!(far & GCR_CELL))
-        __builtin_prefetch(GCB_PTR(rt->box[far >> 7]), 0, 3);
+        __builtin_prefetch(GCB_PTR(rt->box[far >> GCR_BLOCK_BITS]), 0, 3);
     if ((p = gcr_where(rt, near)) != NULL)
         __builtin_prefetch(js_rc(p), 1, 3);
 }
@@ -204,6 +238,10 @@ static inline void gcb_has_objects(JSRuntime *rt, const void *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
+#if QJS_ONE_HEAD
+    if (js_is_obj(p))
+        return;                 /* its page is known from the start */
+#endif
     if (idx < Y_CHUNK_IDX) {
         JSArena *ar = gc_arena_of(p);
 
@@ -227,7 +265,7 @@ static no_inline void gc_fresh_flush(JSRuntime *rt)
             const void *near = rt->fresh[i + 8];
 
             __builtin_prefetch(js_rc(rt->fresh[i + 16]), 0, 3);
-            if (js_rc(near)->u.block_idx < Y_CHUNK_IDX && js_rc(near)->block_size_idx < JS_ARENA_BLOCK_SIZE_COUNT)
+            if (!QJS_ONE_HEAD && js_rc(near)->u.block_idx < Y_CHUNK_IDX && js_rc(near)->block_size_idx < JS_ARENA_BLOCK_SIZE_COUNT)
                 __builtin_prefetch(&gc_arena_of(near)->slot, 0, 3);
         }
         if (!gc_noted_kind(JS_GC_TYPE(p)))

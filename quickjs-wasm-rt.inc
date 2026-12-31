@@ -1489,7 +1489,7 @@ static JSValue js_wasm_func_call(JSContext *ctx, JSValueConst func_obj, JSValueC
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
-    JO_T(sf)->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
+    sf->is_constructor = (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0;
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     if (t->np > JW_ARGS && (a = js_malloc(ctx, t->np * sizeof(*a))) == NULL)
