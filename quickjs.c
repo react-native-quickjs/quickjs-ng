@@ -4916,12 +4916,12 @@ static inline size_t js_gc_limit_near(size_t limit) { return limit - (limit >> 2
 /* Half of what is left between `size` and the limit may be used before all is collected in one stop again. */
 static size_t js_gc_limit_half(size_t size, size_t limit) { return size + max_int64(size < limit ? (limit - size) >> 1 : 0, limit >> 6); }
 
-/* Garbage is looked for in pieces, which takes its time: is there none left? */
+/* Garbage is looked for in pieces, which takes its time, or after some growth, which the limit may not leave: is there none left? */
 static bool js_gc_last_chance(JSRuntime *rt)
 {
     size_t size = rt->malloc_state.malloc_size, limit = js_memory_limit(rt);
 
-    return rt->gcp.on && limit != 0 && size > js_gc_limit_near(limit) && size > rt->gc_last_at;
+    return limit != 0 && size > js_gc_limit_near(limit) && size > rt->gc_last_at;
 }
 
 /* A search has ended and `alive` is in use: when that is less than the last collection in one stop left, the next one is due earlier. */
@@ -4931,12 +4931,12 @@ static void js_gc_limit_alive(JSRuntime *rt, size_t alive)
         rt->gc_last_at = min_int64(rt->gc_last_at, js_gc_limit_half(alive, js_memory_limit(rt)));
 }
 
-/* A collector that takes its time is asked again where js_gc_last_chance begins to say yes, and above that whenever half of what is left has been used. */
+/* The collector is asked again where js_gc_last_chance begins to say yes, and above that whenever half of what is left has been used. */
 static void js_gc_near_limit(JSRuntime *rt, size_t size)
 {
     size_t limit = js_memory_limit(rt), last = js_gc_limit_near(limit);
 
-    if (rt->gcp.on && limit != 0 && rt->malloc_gc_threshold > last)
+    if (limit != 0 && rt->malloc_gc_threshold > last && rt->malloc_gc_threshold != SIZE_MAX)     /* that: the host wants none */
         rt->malloc_gc_threshold = size < last ? last : js_gc_limit_half(size, limit);
 }
 
@@ -5030,6 +5030,7 @@ static __attribute__((noinline)) void js_trigger_gc_slow(JSRuntime *rt, size_t s
             /* where it is put off no longer, this has to be asked again */
             if (rt->gc_deferred_limit != 0 && rt->malloc_gc_threshold > rt->gc_deferred_limit)
                 rt->malloc_gc_threshold = rt->gc_deferred_limit;
+            js_gc_near_limit(rt, rt->malloc_state.malloc_size);
 #if QJS_DRC
             /* A reconcile is far cheaper than a full collection and usually
                releases the parked memory. */
@@ -6053,8 +6054,10 @@ static inline void js_drc_malloc_pressure(JSRuntime *rt)
 #if QJS_DRC
     if (unlikely(rt->drc_malloc_mark != 0 &&
                  rt->malloc_state.malloc_size > rt->drc_malloc_mark &&
-                 (rt->zct_len != 0 || rt->zct_nobj != 0))) {
+                 (rt->zct_len != 0 || rt->zct_nobj != 0 || rt->malloc_state.malloc_limit != 0))) {
         rt->zct_limit = 0;
+        if (rt->zct_len + rt->zct_nobj == 0)    /* what the limit leaves is used by what cells in the nursery refer to */
+            rt->zct_nobj = 1;
     }
 #else
     (void)rt;
@@ -6731,6 +6734,10 @@ JSRuntime *JS_NewRuntime(void)
     return JS_NewRuntime2(&def_malloc_funcs, NULL);
 }
 
+#if QJS_DRC
+static void js_drc_rearm_malloc_mark(JSRuntime *rt);
+#endif
+
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
 {
 #if JS_ENABLE_DEBUGGER
@@ -6743,6 +6750,9 @@ void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
         rt->malloc_state.malloc_limit = limit;
     rt->gc_last_at = 0;
     js_gc_near_limit(rt, rt->malloc_state.malloc_size);
+#if QJS_DRC
+    js_drc_rearm_malloc_mark(rt);
+#endif
 }
 
 void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags)
@@ -7903,7 +7913,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     }
     /* The marks that start a collection move with the nursery (y_marks_move), so in the last eighth below a limit it is emptied before it is full, and
        js_drc_reconcile looks whether that was enough. Not in all of the last quarter: a program that lives there would have a small nursery for good. */
-    if (unlikely(rt->malloc_state.malloc_limit != 0) && rt->gcp.on && yn->nurs_n >= 4 && js_memory_limit(rt) != 0 &&
+    if (unlikely(rt->malloc_state.malloc_limit != 0) && yn->nurs_n >= 4 && js_memory_limit(rt) != 0 &&
         rt->malloc_state.malloc_size + y_chunk_sz > js_memory_limit(rt) - (js_memory_limit(rt) >> 3)) {
         k->cur = NULL;
         qjs_y_trip(ctx);
@@ -19328,6 +19338,9 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     if (slack < js_drc_slack_min)
         slack = js_drc_slack_min;
     rt->drc_malloc_mark = m + slack;
+    /* texts ask for no collection themselves: near the limit the next reconcile is where one is due */
+    if (js_memory_limit(rt) != 0 && rt->drc_malloc_mark > js_gc_limit_near(js_memory_limit(rt)))
+        rt->drc_malloc_mark = max_int64(min_int64(rt->drc_malloc_mark, rt->malloc_gc_threshold), m + (js_memory_limit(rt) >> 7));
     rt->drc_malloc_base = m;
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
