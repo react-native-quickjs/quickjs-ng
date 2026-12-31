@@ -1685,6 +1685,13 @@ JS_EXTERN JSValue JS_GetException(JSContext *ctx);
 JS_EXTERN bool JS_HasException(JSContext *ctx);
 JS_EXTERN bool JS_IsError(JSValueConst val);
 JS_EXTERN bool JS_IsUncatchableError(JSValueConst val);
+#if defined(QJS_FAIL_ALLOC) && QJS_FAIL_ALLOC
+/* Only in a build for tests/alloc-fail.c: the count of requests for memory starts again, and the one with the number `at` fails, with `all` every later one
+   too. 0: none. js_alloc_failed is called where one fails. */
+JS_EXTERN void JS_FailAlloc(JSRuntime *rt, uint64_t at, bool all);
+JS_EXTERN uint64_t JS_CountAllocs(JSRuntime *rt);
+JS_EXTERN extern void (*js_alloc_failed)(void);
+#endif
 JS_EXTERN void JS_SetUncatchableError(JSContext *ctx, JSValueConst val);
 JS_EXTERN void JS_ClearUncatchableError(JSContext *ctx, JSValueConst val);
 // Shorthand for:

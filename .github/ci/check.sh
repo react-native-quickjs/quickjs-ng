@@ -111,6 +111,12 @@ for name in "$@"; do
         modules*|intl-*)
             run "modules" modules
             run "profiles" env TMPDIR="$b" sh tests/profiles.sh "$b/qjs$exe";;
+        alloc-fail*)
+            step=1; case $name in *asan) step=5;; esac
+            for f in tests/alloc-fail/scripts/*.js; do
+                case $f in */compile.js|*/collect.js|*/hot.js) n=$((step * 10));; *) n=$step;; esac      # those make many more
+                run "$(basename "$f"), every request for memory fails (one of $n)" env ASAN_OPTIONS=detect_leaks=0 QJS_JIT_SYNC=1 QJS_JIT_TICK=50 "$b/alloc-fail" -j "$jobs" -s $n "$f"
+            done;;
         jit-asan)
             run "API" "$b/api-test$exe"
             run "JIT, in every mode" env ASAN_OPTIONS=detect_leaks=0 FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;

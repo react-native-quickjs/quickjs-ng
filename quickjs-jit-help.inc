@@ -4910,7 +4910,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     uint32_t len = a->len, wide = a->is_wide_char, n, bsi;
     JSValue r;
 
-    if (JS_VALUE_GET_TAG(b) != JS_TAG_STRING || a->kind != JS_STRING_KIND_SLICE || JS_ARENA_LARGE_BLOCKS_ONLY)
+    if (JS_VALUE_GET_TAG(b) != JS_TAG_STRING || a->kind != JS_STRING_KIND_SLICE || JS_ARENA_LARGE_BLOCKS_ONLY || QJS_FAIL_ALLOC)
         return JS_UNINITIALIZED;
     t = JS_VALUE_GET_STRING(b);
     n = t->len;

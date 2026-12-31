@@ -573,6 +573,9 @@ typedef struct JSMallocState {
    mimalloc, ...) sees roughly one request per arena refill instead of one per
    object. */
 
+#ifndef QJS_FAIL_ALLOC
+#define QJS_FAIL_ALLOC 0
+#endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
 #define JS_ARENA_BLOCK_SIZE_COUNT  33
@@ -1143,6 +1146,10 @@ struct JSRuntime {
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
+#if QJS_FAIL_ALLOC
+    bool fail_all;          /* every request from fail_at on, not only that one */
+    uint64_t fail_n, fail_at;
+#endif
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -5612,6 +5619,32 @@ static bool big_resize(JSRuntime *rt, JSMallocBlockHeader *h, size_t size)
 }
 #endif
 
+#if QJS_FAIL_ALLOC
+/* For tests/alloc-fail.c: the Nth request for memory fails, or all from the Nth on. Making the error is spared, as it is by the limit. */
+void (*js_alloc_failed)(void);
+void JS_FailAlloc(JSRuntime *rt, uint64_t at, bool all)
+{
+    rt->fail_n = 0;
+    rt->fail_at = at;
+    rt->fail_all = all;
+}
+uint64_t JS_CountAllocs(JSRuntime *rt) { return rt->fail_n; }
+static no_inline bool js_alloc_fails(JSRuntime *rt)
+{
+    if (rt->in_out_of_memory)
+        return false;
+    rt->fail_n++;
+    if (rt->fail_at == 0 || (rt->fail_all ? rt->fail_n < rt->fail_at : rt->fail_n != rt->fail_at))
+        return false;
+    if (js_alloc_failed != NULL)
+        js_alloc_failed();
+    return true;
+}
+#define JS_ALLOC_FAILS(rt) js_alloc_fails(rt)
+#else
+#define JS_ALLOC_FAILS(rt) false
+#endif
+
 static no_inline void *arena_malloc_large(JSRuntime *rt, size_t size)
 {
     JSMallocBlockHeader *b;
@@ -6032,6 +6065,8 @@ void *js_calloc_rt(JSRuntime *rt, size_t count, size_t size)
     if (size > 0)
         if (unlikely(count != (count * size) / size))
             return NULL;
+    if (JS_ALLOC_FAILS(rt))
+        return NULL;
 
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
@@ -6077,6 +6112,8 @@ void *js_malloc_rt(JSRuntime *rt, size_t size)
 
     /* Do not allocate zero bytes: behavior is platform dependent */
     if (unlikely(size == 0))
+        return NULL;
+    if (JS_ALLOC_FAILS(rt))
         return NULL;
 
     s = &rt->malloc_state;
@@ -6203,6 +6240,8 @@ void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size)
         js_free_rt(rt, ptr);
         return NULL;
     }
+    if (JS_ALLOC_FAILS(rt))
+        return NULL;
     old_size = js_arena_usable_size(rt, ptr);
     s = &rt->malloc_state;
     /* When malloc_limit is 0 (unlimited), malloc_limit - 1 will be SIZE_MAX. */
@@ -7863,7 +7902,7 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     YNursery *yn = rt->nursery;
     YCls *k;
 
-    if (yn == NULL || JS_QUIET(rt))
+    if (yn == NULL || JS_QUIET(rt) || JS_ALLOC_FAILS(rt))
         return 0;
     k = &yn->cls[idx];
     if (!k->ready) {
@@ -15635,7 +15674,7 @@ static inline __attribute__((always_inline)) void *js_plain_block_cached(JSRunti
     unsigned int bsi_ = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
     void *p;
 
-    if (bsi_ == 0xff || (p = rt->arena_state.cache[bsi_]) == NULL)
+    if (QJS_FAIL_ALLOC || bsi_ == 0xff || (p = rt->arena_state.cache[bsi_]) == NULL)
         return NULL;
     {
         size_t sz_ = offsetof(JSObject, u) + cap * sizeof(JSProperty);
@@ -15667,7 +15706,7 @@ static inline __attribute__((always_inline)) void *js_plain_block_ready(JSRuntim
     size_t used = ms->malloc_size;
     unsigned int bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
 
-    if (p != NULL || JS_ARENA_LARGE_BLOCKS_ONLY || bsi == 0xff || used + sizeof(JSObject) > rt->malloc_gc_threshold ||
+    if (p != NULL || JS_ARENA_LARGE_BLOCKS_ONLY || QJS_FAIL_ALLOC || bsi == 0xff || used + sizeof(JSObject) > rt->malloc_gc_threshold ||
         used + offsetof(JSObject, u) + cap * sizeof(JSProperty) > ms->malloc_limit - 1 || (p = js_arena_pop(rt, bsi, arena_block_sizes[bsi])) == NULL)
         return p;
     ms->malloc_count++;
@@ -15752,7 +15791,7 @@ y_old:
         p = NULL;
         /* A block from the cache is accounted like one from the arena (the release took it out of the accounting, so cached
            blocks do not count toward the collector trigger), but it skips the arena's own bookkeeping and the trigger test. */
-        if (bsi_ != 0xff && (p = rt->arena_state.cache[bsi_]) != NULL && likely(used_ + sz_ <= ms_->malloc_limit - 1)) {
+        if (!QJS_FAIL_ALLOC && bsi_ != 0xff && (p = rt->arena_state.cache[bsi_]) != NULL && likely(used_ + sz_ <= ms_->malloc_limit - 1)) {
             JSMallocBlockHeader *cb_ = container_of(p, JSMallocBlockHeader, user_data);
 
             ms_->malloc_count++;
@@ -15761,7 +15800,7 @@ y_old:
             cb_->gc_notrace = 0;
             cb_->in_zct = 0;
             cb_->enrolled = 0;
-        } else if (p = NULL, likely(!JS_ARENA_LARGE_BLOCKS_ONLY && bsi_ != 0xff &&
+        } else if (p = NULL, likely(!JS_ARENA_LARGE_BLOCKS_ONLY && !QJS_FAIL_ALLOC && bsi_ != 0xff &&
                    used_ + sizeof(JSObject) <= rt->malloc_gc_threshold &&
                    used_ + sz_ <= ms_->malloc_limit - 1)) {
             unsigned int bs_ = arena_block_sizes[bsi_];
@@ -22868,9 +22907,9 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         JS_FreeValue(ctx, prepare);
         JS_Throw(ctx, saved_exception);
     } else {
-        if (dbuf_error(&dbuf))
-            stack = JS_NULL;
-        else
+        stack = JS_EXCEPTION;
+        if (!dbuf_error(&dbuf)) {
+            saved_exception = JS_GetException(ctx);
             stack = JS_NewStringLen(ctx, (char *)dbuf.buf, dbuf.size);
             JS_Throw(ctx, saved_exception);
         }

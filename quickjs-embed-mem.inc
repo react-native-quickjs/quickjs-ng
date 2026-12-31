@@ -86,6 +86,8 @@ static QJSStore *js_store_alloc(JSRuntime *rt, size_t len, const uint64_t *max_l
     size_t size = max_len != NULL ? *max_len : len, k = js_store_size_of(size);
     QJSStore *s;
 
+    if (JS_ALLOC_FAILS(rt))
+        return NULL;
     if (rt->malloc_state.malloc_size + len > rt->malloc_state.malloc_limit - 1 && !JS_LIMIT_MOVES(rt, len))
         return NULL;
     if (k < JS_STORE_KEPT_SIZES) {
