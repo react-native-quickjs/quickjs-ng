@@ -21278,14 +21278,15 @@ static void gc_young(JSRuntime *rt)
         gc_young_edges(rt, o, 2, NULL);
         if (JS_OUTGROWN(o))
             js_free_rt(rt, JS_PROPS(o));
-        if (unlikely(--JS_REF_COUNT(JS_SHAPE(o)) <= 0))
-            js_free_shape0(rt, JS_SHAPE(o));
         if (JS_CLASS(o) == JS_CLASS_ARRAY && !JO_T(o)->values_inline)
 #if QJS_PACKED_ARRAYS
             js_free_rt(rt, JS_ARR_RAW(o));
 #else
             js_free_rt(rt, JS_ARR_VALS(o));
 #endif
+        /* last: the class of the object may be read from it */
+        if (unlikely(--JS_REF_COUNT(JS_SHAPE(o)) <= 0))
+            js_free_shape0(rt, JS_SHAPE(o));
     }
     for (i = 0; i < sp; i++) {
         JSObject *o = rt->young.stk[i];

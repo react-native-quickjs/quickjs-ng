@@ -430,8 +430,6 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
 
         if (JS_SHAPE_OUTGROWN(sh))
             js_free_block_acc(rt, JS_PROPS(p), acc);
-        if (unlikely(--JS_REF_COUNT(sh) <= 0))
-            js_free_shape0(rt, sh);
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
             if (!JO_T(p)->values_inline && JS_ARR_RAW(p) != NULL)
                 js_free_block_acc(rt, JS_ARR_RAW(p), acc);
@@ -446,6 +444,9 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
                 js_free_block_acc(rt, p->u.func.var_refs, acc);
             JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, b));
         }
+        /* last: the class of the object may be read from it */
+        if (unlikely(--JS_REF_COUNT(sh) <= 0))
+            js_free_shape0(rt, sh);
     }
     js_free_block_acc(rt, gp, acc);
 }
