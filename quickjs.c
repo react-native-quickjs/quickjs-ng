@@ -73112,7 +73112,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 #endif
 #if JS_ENABLE_DEBUGGER
     ctor_fd->own_text = (const uint8_t *)ctor_fd->source;
-    ctor_fd->own_end = ctor_fd->own_text + ctor_fd->source_len;
+    ctor_fd->own_end = ctor_fd->source != NULL ? ctor_fd->own_text + ctor_fd->source_len : NULL;
     ctor_fd->no_text = ctor_fd->source == NULL;
 #endif
     js_parse_set_source(s, ctor_fd, class_start_ptr, s->buf_ptr);
