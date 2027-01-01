@@ -194,8 +194,11 @@ static void js_jit_new(JSRuntime *rt)
         return;
     }
 #endif
-    J = js_mallocz_rt(rt, sizeof(*J));
+    rt->jit_none = JS_JIT_NO_EXEC;
+    if (rt->jit_host.rt != NULL && rt->jit_host.reserve == NULL)
+        return;
     rt->jit_none = JS_JIT_NO_MEMORY;
+    J = js_mallocz_rt(rt, sizeof(*J));
     if (J == NULL)
         return;
     jobs = js_mallocz_rt(rt, JIT_JOBS * sizeof(*jobs));
@@ -220,7 +223,7 @@ static void js_jit_new(JSRuntime *rt)
     J->owner = pthread_self();
     js_jit_fill_helpers(J->helper);
     jj_rx_helpers(J->helper);
-    J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch);
+    J->mem = js_jit_mem_new(J->mem_limit, (const void *)regvm_t_dispatch, js_jit_host(rt));
     i = js_jit_layout(rt, &J->lay, J->dec);
     if (i < 0) {
         js_jit_mem_free_all(J->mem);
@@ -854,13 +857,14 @@ static void js_jit_regexp(JSContext *ctx, JSReReq *e, const JSString *str, int s
             return;
         r->made |= (uint8_t)(1 << k);
         if (!J->rx_arena_ok) {
-            if (QJS_JIT_AHEAD || jj_arena_init(&J->rx_arena) != 0)
+            if (QJS_JIT_AHEAD || jj_arena_init(&J->rx_arena, js_jit_host(J->rt)) != 0)
                 return;
             J->rx_arena_ok = 1;
         }
         jj_arena_reset(&J->rx_arena);
         if (jj_rx_compile(&J->rx_arena, r->bc, r->bc_len, k ? 16 : 8, 0, &o) && jit_rx_place(J, r, k, &o))
             J->st_rx++;
+        jj_arena_count(&J->rx_arena);
     made:
         r->e.fn8 = (LreAotFn)(void *)r->code[0];
         r->e.fn16 = (LreAotFn)(void *)r->code[1];

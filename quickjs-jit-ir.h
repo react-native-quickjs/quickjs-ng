@@ -126,10 +126,13 @@ typedef struct JJArena {
     size_t used, top, cap, low;          /* zeroed memory grows from the start, the rest from the end */
     int oom;
     size_t dirty;                   /* below this, memory may hold what an earlier compile wrote */
+    JSJitHost *host;                /* NULL: the system */
+    size_t counted;                 /* what the host knows of */
 } JJArena;
-int jj_arena_init(JJArena *a);
+int jj_arena_init(JJArena *a, JSJitHost *host);
 void jj_arena_free(JJArena *a);
-int jj_arena_init_cap(JJArena *a, size_t cap);
+int jj_arena_init_cap(JJArena *a, size_t cap, JSJitHost *host);
+void jj_arena_count(JJArena *a);               /* tells the host how much was touched */
 void jj_arena_reset(JJArena *a);
 void *jj_alloc_raw(JJArena *a, size_t n);
 void *jj_alloc(JJArena *a, size_t n);          /* zeroed; NULL and a->oom past the cap */
@@ -1273,7 +1276,7 @@ int jj_step_regs(const JJLayout *lay, const uint8_t *code, uint32_t len, uint32_
 
 /* ---- code memory (quickjs-jit-mem.c) ---- */
 typedef struct JSJitMem JSJitMem;
-JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr);
+JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr, JSJitHost *host);
 void js_jit_mem_free_all(JSJitMem *m);
 void *js_jit_mem_alloc(JSJitMem *m, size_t size, int region);
 void js_jit_mem_free(JSJitMem *m, void *p, size_t size);

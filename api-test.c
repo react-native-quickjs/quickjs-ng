@@ -5,6 +5,9 @@
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 #include <string.h>
 #include "quickjs.h"
 #include "quickjs-libc.h"
@@ -5698,6 +5701,75 @@ static void captured_parameter_when_leaving(void)
     JS_FreeRuntime(rt);
 }
 
+#if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
+typedef struct { size_t held, code, in_use, most; int reserved, no_code; } JITHost;
+static void *jit_host_reserve(void *opaque, void *hint, size_t size, int code)
+{
+    JITHost *h = opaque;
+    int flags = MAP_PRIVATE | MAP_ANON;
+    void *p;
+
+    if (code && h->no_code)
+        return NULL;
+#ifdef MAP_JIT
+    flags |= code ? MAP_JIT : 0;
+    p = mmap(hint, size, PROT_READ | PROT_WRITE | (code ? PROT_EXEC : 0), flags, -1, 0);
+#else
+    p = mmap(hint, size, code ? PROT_NONE : PROT_READ | PROT_WRITE, flags, -1, 0);
+#endif
+    if (p == MAP_FAILED)
+        return NULL;
+    h->reserved++;
+    h->held += size;
+    h->code += code ? size : 0;
+    return p;
+}
+static void jit_host_release(void *opaque, void *base, size_t size, int code)
+{
+    JITHost *h = opaque;
+
+    h->reserved--;
+    h->held -= size;
+    h->code -= code ? size : 0;
+    munmap(base, size);
+}
+static void *jit_host_malloc(void *opaque, size_t size) { return malloc(size); }
+static void *jit_host_calloc(void *opaque, size_t count, size_t size) { return calloc(count, size); }
+static void jit_host_free(void *opaque, void *p) { free(p); }
+static void *jit_host_realloc(void *opaque, void *p, size_t size) { return realloc(p, size); }
+static void jit_host_used(void *opaque, size_t bytes)
+{
+    JITHost *h = opaque;
+
+    h->in_use = bytes;
+    if (bytes > h->most)
+        h->most = bytes;
+}
+
+/* What the JIT takes comes from the program's functions, and all of it goes back. Without room for code the runtime interprets. */
+static void jit_memory_of_the_host(void)
+{
+    static const char loop[] = "let s = 0; function add(i) { s += i % 7; return s } for (let i = 0; i < 3000000; i++) add(i); s";
+    static const JSMallocFunctions mf = { jit_host_calloc, jit_host_malloc, jit_host_free, jit_host_realloc, NULL };
+    int how;
+
+    for (how = 0; how < 3; how++) { /* as it is, no room for code, no functions for the JIT at all */
+        JITHost h = { .no_code = how == 1 };
+        const JSJITMemoryFunctions from = { &h, how == 2 ? NULL : jit_host_reserve, jit_host_release, jit_host_used };
+        JSRuntime *rt = JS_NewRuntime3(&mf, NULL, &from);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue v = JS_Eval(ctx, loop, strlen(loop), "<input>", JS_EVAL_TYPE_GLOBAL);
+        int32_t n;
+
+        assert(JS_ToInt32(ctx, &n, v) == 0 && n == 8999994);
+        assert(how == 0 ? h.code != 0 && h.most != 0 && h.most <= h.held : h.code == 0 && JS_GetJITMode(rt) <= 0);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        assert(h.reserved == 0 && h.held == 0 && h.in_use == 0);
+    }
+}
+#endif
+
 int main(void)
 {
     large_objects_growing();
@@ -5815,5 +5887,8 @@ int main(void)
     names_from_slices();
     parameter_set_to_undefined();
     captured_parameter_when_leaving();
+#if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
+    jit_memory_of_the_host();
+#endif
     return 0;
 }

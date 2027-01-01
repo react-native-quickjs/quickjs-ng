@@ -918,6 +918,24 @@ JS_EXTERN int JS_GetCompileMode(JSRuntime *rt);
    used to check stack overflow. */
 JS_EXTERN void JS_UpdateStackTop(JSRuntime *rt);
 JS_EXTERN JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
+#if defined(QJS_JIT) && QJS_JIT
+/* Where the JIT's memory comes from, in place of the system: for a host that counts it, or decides which runtimes may make code. What the JIT only
+   notes comes from the runtime's allocator then.
+   `reserve` gives the address of `size` bytes, a multiple of 64 KB for code, near `hint` if it can, or NULL. Nothing may be in use yet but what is
+   touched. For code it is memory that can be made executable: with MAP_JIT on macOS, elsewhere memory that mprotect() may change. Other memory can be
+   read and written, and is zero. After a NULL for code the
+   runtime makes none, and interprets; with no `reserve` at all it sets nothing up for the JIT.
+   `release` takes all of it back. `used`, which may be NULL, hears how many bytes of all that was reserved are in use, whenever that changes; what a
+   compile uses counts once it has ended. All three are called on the runtime's thread, while anything may run, so they must not call the engine. */
+typedef struct JSJITMemoryFunctions {
+    void *opaque;
+    void *(*reserve)(void *opaque, void *hint, size_t size, int code);
+    void (*release)(void *opaque, void *base, size_t size, int code);
+    void (*used)(void *opaque, size_t bytes);
+} JSJITMemoryFunctions;
+/* JS_NewRuntime2, with such functions. NULL: the system's memory. */
+JS_EXTERN JSRuntime *JS_NewRuntime3(const JSMallocFunctions *mf, void *opaque, const JSJITMemoryFunctions *jit);
+#endif
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 /* In place of JS_FreeRuntime when the process ends right after it: the system takes the memory back at once, freeing it object by object takes longer the
    more there is. The engine's threads are gone when it returns, no other thread wakes the runtime any more, and what JS_AddRuntimeFinalizer has been

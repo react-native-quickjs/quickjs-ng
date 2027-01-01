@@ -21,7 +21,7 @@
 
 #if QJS_WASM
 
-#if QJS_JIT_AHEAD
+#if QJS_WASM_INTERPRET
 #define GEN(w) 0
 #define LIVE(w) 0
 #else
@@ -3096,7 +3096,7 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
     memset(r, 0, sizeof(*r));
     if (w == NULL)
         return JWB_MEMORY;
-#if QJS_JIT_AHEAD
+#if QJS_WASM_INTERPRET
     g = NULL;
 #endif
     w->c = c;
@@ -3181,7 +3181,7 @@ int jw_build(JWComp *c, uint32_t f, int plain, int direct, JGraph *g, JWRd *r)
     return JWB_OK;
 }
 
-#if QJS_WASM_SIMD && !QJS_JIT_AHEAD
+#if QJS_WASM_SIMD && !QJS_WASM_INTERPRET
 #include "quickjs-wasm-loop.inc"
 #endif
 #endif /* QJS_WASM */

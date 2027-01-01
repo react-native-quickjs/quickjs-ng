@@ -368,6 +368,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JS_NewReferenceError`](./errors#JS_NewReferenceError) | Makes a `ReferenceError`. |
 | [`JS_NewRuntime`](./runtime#JS_NewRuntime) | Creates a runtime that takes its memory from the C allocator. |
 | [`JS_NewRuntime2`](./runtime#JS_NewRuntime2) | Creates a runtime that takes its memory from your own allocator. |
+| [`JS_NewRuntime3`](./runtime#JS_NewRuntime3) | The same, and the memory of the JIT comes from your functions. |
 | [`JS_NewSettledPromise`](./promises#JS_NewSettledPromise) | Makes a promise that is settled already, like `Promise.resolve()` and `Promise.reject()`. |
 | [`JS_NewStore`](./embed/buffers#JS_NewStore) | Creates a store for memory that you have. |
 | [`JS_NewStringExternal`](./strings#JS_NewStringExternal) | Makes a string whose text stays in memory of your own. |
@@ -662,6 +663,7 @@ Every function, macro and type in this reference. Use the search box to jump to 
 | [`JSInterruptHandler`](./runtime#JSInterruptHandler) | Decides whether the running script goes on. |
 | [`JSJITUnit`](./jit#JSJITUnit) | Code compiled ahead of time that is linked into the program. |
 | [`JSJobFunc`](./promises#JSJobFunc) | A job. |
+| [`JSJITMemoryFunctions`](./runtime#JSJITMemoryFunctions) | Where the memory of the JIT comes from, for `JS_NewRuntime3()`. |
 | [`JSLoadFileFunc`](./libc#JSLoadFileFunc) | Reads a file for `js_module_load()`. |
 | [`JSMallocFunctions`](./runtime#JSMallocFunctions) | The allocator given to `JS_NewRuntime2()`. |
 | [`JSMemoryUsage`](./memory#JSMemoryUsage) | Filled by `JS_ComputeMemoryUsage()`. |

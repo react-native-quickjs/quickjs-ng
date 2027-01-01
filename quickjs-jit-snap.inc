@@ -2330,7 +2330,7 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
     if (fb == NULL)
         return;
     fn->fb = fb;
-    if (job->in.count == 1 && b->jit != NULL && b->jit->cnt == NULL && (b->jit->cnt = malloc((fn->len + 1) * sizeof(uint32_t))) != NULL)
+    if (job->in.count == 1 && b->jit != NULL && b->jit->cnt == NULL && (b->jit->cnt = js_malloc_rt(b->realm->rt, (fn->len + 1) * sizeof(uint32_t))) != NULL)
         memset(b->jit->cnt, 0xff, (fn->len + 1) * sizeof(uint32_t));
     fn->cnt = job->in.count && b->jit != NULL ? b->jit->cnt : NULL;
     fn->weight = fn->cnt != NULL ? b->jit->weight : 0;
@@ -3140,6 +3140,7 @@ static __attribute__((noinline)) void js_jit_install(JSJit *J)
         JSJitJob *next = l->next;
 
         js_jit_finish(J->rt, l);
+        jj_arena_count(&l->in.arena);
         J->jobs_out--;
         l->next = J->free;
         J->free = l;
@@ -3235,7 +3236,7 @@ static void js_jit_request(JSContext *ctx, JSFunctionBytecode *b, uint32_t pc, i
     if (J->ctx != b->realm)
         js_jit_selfs_init(J, b->realm);
     if (!job->arena) {
-        if (jj_arena_init(&job->in.arena) != 0)
+        if (jj_arena_init(&job->in.arena, js_jit_host(rt)) != 0)
             return;
         job->arena = 1;
     }
