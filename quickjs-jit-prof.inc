@@ -142,8 +142,16 @@ static int prof_elem(JSContext *ctx, JSValue o, JSValue k, const JSValue *v, int
         return r | JF_SHAPE;
     p = JS_VALUE_GET_OBJ(o);
     if (JS_CLASS(p) == JS_CLASS_ARRAY) {
-        if (!JO_W(p)->fast_array || !JS_ARR_GENERIC(p))
+        if (!JO_W(p)->fast_array)
             return r | JF_SHAPE;
+#if QJS_PACKED_ARRAYS
+        if (!JS_ARR_GENERIC(p)) {
+            *cls = JJ_FB_PACKED + JS_ARR_KIND_OF(p);
+            if (v != NULL && !JS_IsNumber(*v))
+                r |= JF_SHAPE;
+            return !ik || i < p->u.array.count ? r : r | (v != NULL && i == p->u.array.count ? JF_OVERFLOW : JF_BOUNDS);
+        }
+#endif
         if (ik && v != NULL && i == p->u.array.count && jit_array_end(ctx, p))
             r |= JF_OVERFLOW;
         else if (ik && (i >= p->u.array.count || js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i])))
@@ -214,18 +222,61 @@ static int prof_length_kind(JSJitFn *jf, uint32_t pc, int kind)
     return prof_class(jf, pc, kind);
 }
 
+/* The arrays at a place turned out to have another storage than so far: the checks before loops that failed there asked for the old one, the next ones will not. */
+static void prof_new_kind(JSJit *J, JSJitFn *jf)
+{
+    uint32_t at;
+    JIns ins;
+
+    jf->widened = ++J->ntaught;
+    for (at = 0; at < (uint32_t)jf->b->regvm_len && jj_decode(&J->lay, jf->b->regvm_code, (uint32_t)jf->b->regvm_len, at, &ins) >= 0; at = ins.next)
+        jf->fb[at] &= (uint8_t)~JF_HOIST;
+}
+
 /* The receiver's kind at an element access. One place for plain arrays and one kind of typed array is common: a buffer from either. */
-static int prof_kind(JSJitFn *jf, uint32_t pc, int cls)
+static int prof_kind(JSJit *J, JSJitFn *jf, uint32_t pc, int cls)
 {
     uint8_t *q = &jf->fb[pc];
 
+#if QJS_PACKED_ARRAYS
+    if ((q[0] & JF_RAN) && cls < JJ_FB_BOTH) {
+        int typed = JJ_IS_MIXED(q[1]) ? q[1] & (JJ_MIXED_F64 - 1) : q[1] < 2 * JJ_FB_BOTH ? q[1] & (JJ_FB_BOTH - 1) : 0, now = cls > JJ_FB_PACKED ? cls - JJ_FB_PACKED : 0;
+        int kind = JJ_IS_MIXED(q[1]) ? (q[1] & JJ_MIXED_F64 ? JJ_PACKED_F64 : JJ_PACKED_I32) : typed > JJ_FB_PACKED ? typed - JJ_FB_PACKED : 0;
+
+        if (typed > JJ_FB_PACKED)
+            typed = 0;
+        if (typed == 0 && now == 0)
+            typed = cls;
+        if (kind < now)
+            kind = now;
+        /* a typed array and an array of numbers: with the plain arrays that is every kind such a place comes to have */
+        if (typed != 0 && kind != 0 && (cls == 0 || cls == typed || now != 0)) {
+            int all = JJ_FB_MIXED | typed | (kind == JJ_PACKED_F64 ? JJ_MIXED_F64 : 0);
+
+            if (q[1] == all)
+                return 0;
+            q[1] = (uint8_t)all;
+            prof_new_kind(J, jf);
+            return 1;
+        }
+    }
+#endif
     if ((q[0] & JF_RAN) && q[1] != cls && cls < JJ_FB_BOTH && q[1] < 2 * JJ_FB_BOTH) {
         int one = q[1] & (JJ_FB_BOTH - 1);
+
+        /* the first fraction stored in an array of ints makes it one of doubles: the site has one kind all the same */
+        if (one == JJ_FB_PACKED + JJ_PACKED_I32 && cls == JJ_FB_PACKED + JJ_PACKED_F64) {
+            q[1] += JJ_PACKED_F64 - JJ_PACKED_I32;
+            prof_new_kind(J, jf);
+            return 1;
+        }
 
         if (q[1] >= JJ_FB_BOTH ? cls == 0 || cls == one : cls == 0 || one == 0) {
             if (q[1] >= JJ_FB_BOTH)
                 return 0;
             q[1] = (uint8_t)(JJ_FB_BOTH | cls | one);
+            if (J->lay.off_arr_store != 0)
+                prof_new_kind(J, jf);
             return 1;
         }
     }
@@ -1336,6 +1387,44 @@ static int prof_call(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue callee, J
     return prof_target(ctx, jf, pc, callee, this_obj, all, nall, ctor) | news;
 }
 
+/* `v` comes to a place that has seen arrays of doubles. When it is an array of ints it becomes one of doubles, too, which it stays: so the place has one
+   kind, and not two that compiled code would have to ask for. */
+static inline void prof_doubles(JSContext *ctx, JSValue v, int seen)
+{
+#if QJS_PACKED_ARRAYS
+    if (seen && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(v)) == JS_CLASS_ARRAY && JO_W(JS_VALUE_GET_OBJ(v))->fast_array &&
+        JS_ARR_KIND_OF(JS_VALUE_GET_OBJ(v)) == JS_ARR_KIND_INT32 && js_arr_packed_widen(ctx, JS_VALUE_GET_OBJ(v)) < 0)
+        JS_FreeValue(ctx, JS_GetException(ctx));        /* it stays as it is */
+#endif
+    (void)ctx; (void)v; (void)seen;
+}
+
+/* Has the element access at `pc` seen doubles? */
+static inline int prof_saw_doubles(const JSJitFn *jf, uint32_t pc)
+{
+    const int cls = jf->fb[pc + 1];
+
+    return (jf->fb[pc] & JF_RAN) && (JJ_IS_MIXED(cls) ? (cls & JJ_MIXED_F64) != 0 : cls < 2 * JJ_FB_BOTH && (cls & (JJ_FB_BOTH - 1)) == JJ_FB_PACKED + JJ_PACKED_F64);
+}
+
+/* The storage of an array that a method is called on, or that a loop goes over. */
+static int prof_storage(JSContext *ctx, JSJitFn *jf, uint32_t pc, JSValue v)
+{
+    prof_doubles(ctx, v, jf->fb[pc + 1] & JJ_STORE_SAW(JJ_PACKED_F64));
+#if QJS_PACKED_ARRAYS
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(v)) == JS_CLASS_ARRAY) {
+        uint8_t now = jf->fb[pc + 1] | JJ_STORE_SAW(JS_ARR_KIND_OF(JS_VALUE_GET_OBJ(v)));
+
+        if (now != jf->fb[pc + 1]) {
+            jf->fb[pc + 1] = now;
+            return 1;
+        }
+    }
+#endif
+    (void)jf; (void)pc; (void)v;
+    return 0;
+}
+
 /* Record what the instruction at `ip` is about to do. Returns whether it taught anything. */
 static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_t *ip, JIns *s)
 {
@@ -1354,8 +1443,8 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
                                 FB_OR(pc, JF_RAN); news += prof_get(ctx, jf, o, (JSAtom)(atom), site); \
                                 if ((atom) == JS_ATOM_length) news += prof_length(jf, pc, o); } while (0)
 #define PUT()           FB_OR(pc, JF_RAN)
-#define ELEM(o, k_, v_) do { k = prof_elem(ctx, o, k_, v_, &cls); FB_OR(pc, k); \
-                             if (!(k & JF_SHAPE)) news += prof_kind(jf, pc, cls); else FB_OR(pc, JF_RAN); } while (0)
+#define ELEM(o, k_, v_) do { prof_doubles(ctx, o, prof_saw_doubles(jf, pc)); k = prof_elem(ctx, o, k_, v_, &cls); FB_OR(pc, k); \
+                             if (!(k & JF_SHAPE)) news += prof_kind(ctx->rt->jit, jf, pc, cls); else FB_OR(pc, JF_RAN); } while (0)
     switch (s->op) {
     case ROP_binary: case ROP_compare:
         if (v[1] == REG_BIN_IN) goto in_op;
@@ -1396,7 +1485,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
             k |= JF_SHAPE;
         FB_OR(pc, k);
         if (!(k & JF_SHAPE))
-            news += prof_kind(jf, pc, cls);
+            news += prof_kind(ctx->rt->jit, jf, pc, cls);
         if (JS_VALUE_GET_TAG(key) == JS_TAG_STRING || JS_VALUE_GET_TAG(key) == JS_TAG_SYMBOL)
             news += prof_acc(ctx, jf, pc, ACC_GET, o, key, JS_ATOM_NULL);       /* what a read would find says whether there is something */
         break;
@@ -1515,7 +1604,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         news += prof_call(ctx, jf, pc, PREG(v[1]), JS_UNDEFINED, &PREG(v[2]), v[3], 0) + prof_assign(ctx, jf, pc, PREG(v[1]), &PREG(v[2]), v[3]); break;
     case ROP_call_method:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[1]), PREG(v[2]), &PREG(v[3]), v[4], 0) + prof_assign(ctx, jf, pc, PREG(v[1]), &PREG(v[3]), v[4]); break;
+        news += prof_storage(ctx, jf, pc, PREG(v[2])) + prof_call(ctx, jf, pc, PREG(v[1]), PREG(v[2]), &PREG(v[3]), v[4], 0) + prof_assign(ctx, jf, pc, PREG(v[1]), &PREG(v[3]), v[4]); break;
     case ROP_construct:
         FB_OR(pc, JF_RAN);
         news += prof_call(ctx, jf, pc, PREG(v[1]), JS_UNDEFINED, &PREG(v[3]), v[4], 1); break;
@@ -1529,7 +1618,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         news += prof_call(ctx, jf, pc, PREG(v[0]), JS_UNDEFINED, &PREG(v[1]), v[2], 0) + prof_assign(ctx, jf, pc, PREG(v[0]), &PREG(v[1]), v[2]); break;
     case ROP_tail_call_method:
         FB_OR(pc, JF_RAN);
-        news += prof_call(ctx, jf, pc, PREG(v[0]), PREG(v[1]), &PREG(v[2]), v[3], 0) + prof_assign(ctx, jf, pc, PREG(v[0]), &PREG(v[2]), v[3]); break;
+        news += prof_storage(ctx, jf, pc, PREG(v[1])) + prof_call(ctx, jf, pc, PREG(v[0]), PREG(v[1]), &PREG(v[2]), v[3], 0) + prof_assign(ctx, jf, pc, PREG(v[0]), &PREG(v[2]), v[3]); break;
     case ROP_apply: {
         JSObject *w = JS_VALUE_GET_TAG(PREG(v[1] + 2)) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(PREG(v[1] + 2)) : NULL;
         int n = w != NULL && JS_CLASS(w) == JS_CLASS_ARRAY && JO_W(w)->fast_array && JS_ARR_GENERIC(w) ? (int)min_uint32(w->u.array.count, 255) : 0;
@@ -1542,7 +1631,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
         news += prof_super(ctx, jf, pc, PREG(v[2]), PREG(v[3])); break;
     case ROP_append: {
         JSObject *w = JS_VALUE_GET_TAG(PREG(v[0] + 2)) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(PREG(v[0] + 2)) : NULL;
-        int n = w != NULL && JS_CLASS(w) == JS_CLASS_ARRAY && JO_W(w)->fast_array && !JO_W(w)->holey && JS_ARR_GENERIC(w) && w->u.array.count <= 8 ?
+        int n = w != NULL && JS_CLASS(w) == JS_CLASS_ARRAY && JO_W(w)->fast_array && JS_ARR_PLAIN(w) && w->u.array.count <= 8 ?
                 (int)w->u.array.count + 1 : 255, o = jf->fb[pc + 1];
 
         /* always so many elements? */
@@ -1591,6 +1680,7 @@ static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_
     case ROP_iter_next: {
         JSValue it = PREG(v[0]), nx = PREG(v[0] + 1);
 
+        news += prof_storage(ctx, jf, pc, it);
         FB_OR(pc, JF_RAN | (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_VALUE_GET_TAG(nx) == JS_TAG_OBJECT &&
                             (jit_map_pairs(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) || jit_array_steps(JS_VALUE_GET_OBJ(it), JS_VALUE_GET_OBJ(nx)) == 2) ? JF_NONNUM : JF_FLOAT));
         /* the keys or the values of a Map or Set */

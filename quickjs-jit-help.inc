@@ -349,12 +349,11 @@ static JSValue JJ_CC jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue
 {
     JSValue sp[3] = { arr, pos, it };
     int r;
-#if !QJS_PACKED_ARRAYS
     JSObject *p = JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(arr) : NULL, *q;
 
     if (likely(p != NULL && JS_SHAPE(p) == ctx->array_shape && JS_VALUE_GET_TAG(pos) == JS_TAG_INT && Y_IS(p) && JS_CLASS(p) == JS_CLASS_ARRAY &&
                JO_W(p)->fast_array && JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_CLASS(q = JS_VALUE_GET_OBJ(it)) == JS_CLASS_ARRAY && JO_W(q)->fast_array &&
-               !JO_W(q)->holey && JS_ARR_GENERIC(q) && q != p && js_array_iteration_pristine(ctx, q))) {
+               JS_ARR_PLAIN(q) && q != p && js_array_iteration_pristine(ctx, q))) {
         uint32_t n = p->u.array.count, m = q->u.array.count;
 
         /* a nursery array counts none of its elements */
@@ -367,7 +366,6 @@ static JSValue JJ_CC jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue
             return JS_PROPS(p)[0].u.value;
         }
     }
-#endif
     JIT_ENTER_W(ctx, sp, 3, 0, JS_UNDEFINED);
 
     r = js_append_enumerate(ctx, sp + 3);
@@ -379,7 +377,6 @@ static JSValue JJ_CC jh_append(JSContext *ctx, JSValue arr, JSValue pos, JSValue
 static JSValue JJ_CC jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSValue v)
 {
     int r;
-#if !QJS_PACKED_ARRAYS
     JSObject *p = JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(arr) : NULL;
 
     if (likely(p != NULL && JS_SHAPE(p) == ctx->array_shape && JS_VALUE_GET_TAG(pos) == JS_TAG_INT && Y_IS(p) && JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array)) {
@@ -394,7 +391,6 @@ static JSValue JJ_CC jh_list_add(JSContext *ctx, JSValue arr, JSValue pos, JSVal
             return JS_UNDEFINED;
         }
     }
-#endif
     JIT_ENTER(ctx, 3, arr, pos, v);
 
     r = JS_DefinePropertyValueValue(ctx, arr, js_dup(pos), js_dup(v), JS_PROP_C_W_E | JS_PROP_THROW);
@@ -410,18 +406,27 @@ static JSValue JJ_CC jh_spread(JSContext *ctx, JSValue it, uint64_t more)
     JSValue sp[3];
     int r;
 
-    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_CLASS(p = JS_VALUE_GET_OBJ(it)) == JS_CLASS_ARRAY && JO_W(p)->fast_array && !JO_W(p)->holey &&
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_CLASS(p = JS_VALUE_GET_OBJ(it)) == JS_CLASS_ARRAY && JO_W(p)->fast_array && !JS_HOLEY(p) &&
         JS_ARR_GENERIC(p) && p->u.array.count - 1 < JS_YARR_LONG && js_array_iteration_pristine(ctx, p)) {
-#if !QJS_PACKED_ARRAYS
         if (more != 0 && p->u.array.count + more <= JS_YARR_LONG && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx)) {
             JSValue r = js_new_young_array_room(ctx, JS_ARR_VALS_RD(p), (int)p->u.array.count, (int)(p->u.array.count + more));
 
             if (likely(JS_VALUE_GET_TAG(r) != JS_TAG_UNINITIALIZED))
                 return jit_out(ctx, r);
         }
-#endif
         return jit_out(ctx, regvm_array_from_regs(ctx, JS_ARR_VALS_RD(p), (int)p->u.array.count));
     }
+#if QJS_PACKED_ARRAYS
+    if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT && JS_CLASS(p = JS_VALUE_GET_OBJ(it)) == JS_CLASS_ARRAY && JO_W(p)->fast_array && !JS_ARR_GENERIC(p) &&
+        js_array_iteration_pristine(ctx, p)) {
+        JSValue arr;
+
+        JIT_ENTER(ctx, 1, it);
+        arr = js_array_from_pristine(ctx, it);
+        JIT_LEAVE(ctx);
+        return jit_out(ctx, arr);
+    }
+#endif
     if (JS_VALUE_GET_TAG(it) == JS_TAG_OBJECT) {
         JSValue buf[JIT_SPREAD_MAP], arr;
 
@@ -1239,7 +1244,7 @@ static JSValue JJ_CC jh_index_of(JSContext *ctx, JSValue callee, JSValue this_ob
 
     int t = JS_VALUE_GET_TAG(w[0]), has = (const void *)JS_VALUE_GET_OBJ(callee)->u.cfunc.c_function.generic == (const void *)js_array_includes;
 
-    if (p == NULL || JS_CLASS(p) != JS_CLASS_ARRAY || !JO_W(p)->fast_array || JO_W(p)->holey || !JS_ARR_GENERIC(p) ||
+    if (p == NULL || JS_CLASS(p) != JS_CLASS_ARRAY || !JO_W(p)->fast_array || JS_HOLEY(p) || !JS_ARR_GENERIC(p) ||
         !(t == JS_TAG_STRING || t == JS_TAG_OBJECT || t == JS_TAG_SYMBOL || t == JS_TAG_INT || t == JS_TAG_BOOL || t == JS_TAG_NULL) ||
         JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != p->u.array.count)
         return jh_call_native(ctx, callee, this_obj, w, argc);
@@ -1446,7 +1451,7 @@ static JSValue JJ_CC jh_shift(JSContext *ctx, JSValue callee, JSValue this_obj, 
     JSObject *p = JS_VALUE_GET_TAG(this_obj) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(this_obj) : NULL;
 
     /* the case js_array_pop starts with, which calls nothing */
-    if (p != NULL && JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && !JO_W(p)->holey && JS_ARR_GENERIC(p) && p->u.array.count > 0 &&
+    if (p != NULL && JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JS_ARR_PLAIN(p) && p->u.array.count > 0 &&
         JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) == p->u.array.count &&
         (get_shape_prop(JS_SHAPE(p))->flags & JS_PROP_WRITABLE))
         return jit_out(ctx, js_array_pop(ctx, this_obj, 0, NULL, 1));
@@ -1654,7 +1659,6 @@ static JSValue JJ_CC jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
     JIT_ENTER(ctx, 2, callee, v);
 
     if (likely(JS_VALUE_GET_TAG(v) == JS_TAG_INT && JS_VALUE_GET_INT(v) >= 0)) {
-#if !QJS_PACKED_ARRAYS
         uint32_t n = (uint32_t)JS_VALUE_GET_INT(v), room = n + (n == 0);
         JSObject *p = room > JS_YARR_LONG || !JS_RELAXED_LOAD(y_interp_on) || y_formless || !y_mine(ctx) ? NULL :
                       room > JS_YARR_MAX ? js_young_long_array(ctx, 0, (int)room) :
@@ -1663,8 +1667,9 @@ static JSValue JJ_CC jh_new_array(JSContext *ctx, JSValue callee, JSValue v)
         r = p != NULL ? js_young_result(JIT_OBJVAL(p)) : js_new_array_room(ctx, n);
         if (likely(!JS_IsException(r)))
             JS_PROPS(JS_VALUE_GET_OBJ(r))[0].u.value = v;       /* its length is its first property */
-#else
-        r = js_array_constructor(ctx, JS_UNDEFINED, 1, &a);
+#if QJS_PACKED_ARRAYS
+        if (p == NULL && n >= JS_PACK_MIN && likely(!JS_IsException(r)))
+            JS_SET_PACKED(JS_VALUE_GET_OBJ(r), JS_ARR_KIND_INT32);
 #endif
     } else
         r = JS_CallConstructorInternal(ctx, callee, callee, 1, &a, 0);
@@ -3141,6 +3146,10 @@ static JSValue JJ_CC jh_get_elem(JSContext *ctx, JSValue o, JSValue k)
             if (JS_CLASS(p) == JS_CLASS_ARRAY) {
                 if (i < p->u.array.count && JS_ARR_GENERIC(p) && !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
                     return JS_ARR_VALS_RD(p)[i];
+#if QJS_PACKED_ARRAYS
+                if (i < p->u.array.count && !JS_ARR_GENERIC(p))
+                    return js_arr_packed_get(p, i);
+#endif
                 if (js_array_is_frozen(p) && i < js_array_held(p))
                     return JS_ARR_VALS_RD(p)[i];
                 if ((JS_ARR_GENERIC(p) || i >= p->u.array.count) && jit_array_absent(ctx, p, i))
@@ -3227,6 +3236,10 @@ static JSValue JJ_CC jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v
 
         if (js_bigint_array_put(p, i, v))
             return JS_UNDEFINED;
+#if QJS_PACKED_ARRAYS
+        if (JS_CLASS(p) == JS_CLASS_ARRAY && !JS_ARR_GENERIC(p) && js_arr_packed_put_quick(ctx, p, i, v))
+            return JS_UNDEFINED;
+#endif
         if (JS_CLASS(p) == JS_CLASS_ARRAY && i == p->u.array.count && jit_array_end(ctx, p)) {
             JIT_ENTER(ctx, 3, o, k, v);
 
@@ -3234,7 +3247,7 @@ static JSValue JJ_CC jh_put_elem(JSContext *ctx, JSValue o, JSValue k, JSValue v
             JIT_LEAVE(ctx);
             return unlikely(r < 0) ? JS_EXCEPTION : JS_UNDEFINED;
         }
-        if (JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JO_W(p)->holey && i < p->u.array.count && JS_ARR_GENERIC(p) &&
+        if (JS_CLASS(p) == JS_CLASS_ARRAY && JO_W(p)->fast_array && JS_HOLEY(p) && i < p->u.array.count && JS_ARR_GENERIC(p) &&
             (!js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]) || js_array_can_fill_hole_fast(ctx, p))) {
             JSValue old;
 
@@ -3699,10 +3712,8 @@ static JSValue JJ_CC jh_array_from(JSContext *ctx, uint64_t u0, uint64_t more, J
     (void)u0;
     (void)more;
     ctx->rt->jit->vals = &h;
-#if !QJS_PACKED_ARRAYS
     if (more != 0 && n + more <= JS_YARR_LONG && JS_RELAXED_LOAD(y_interp_on) && y_mine(ctx))
         r = js_new_young_array_room(ctx, w, (int)n, (int)(n + more));
-#endif
     if (JS_IsUninitialized(r))
         r = regvm_array_from_regs(ctx, w, (int)n);
     ctx->rt->jit->vals = h.prev;
@@ -3799,7 +3810,7 @@ static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr)
         return JS_NULL;
     p = JS_VALUE_GET_OBJ(arr);
     n = p->u.array.count;
-    if (!JO_W(p)->fast_array || JO_W(p)->holey || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT ||
+    if (!JO_W(p)->fast_array || JS_HOLEY(p) || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT ||
         (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n || n > 1u << 20)
         return JS_NULL;
     if (n <= 256) {
@@ -4039,7 +4050,7 @@ static int jit_array_step(JSContext *ctx, JSObject *t, uint32_t *pi, JSValue *pv
             if (!JS_ARR_GENERIC(p))
                 return -1;
             *pv = JS_ARR_VALS_RD(p)[i];
-            if (JO_W(p)->fast_array && unlikely(JO_W(p)->holey) && js_array_slot_is_hole(*pv)) {
+            if (JO_W(p)->fast_array && unlikely(JS_HOLEY(p)) && js_array_slot_is_hole(*pv)) {
                 if (!js_array_lacks(ctx, p, i))
                     return -1;
                 *pv = JS_UNDEFINED;
@@ -4967,6 +4978,30 @@ static uint64_t JJ_CC jh_grow(JSContext *ctx, JSValue o, uint64_t idx, uint64_t 
     JSObject *p = JS_VALUE_GET_OBJ(o);
     int r;
 
+#if QJS_PACKED_ARRAYS
+    if (how >= 4) {
+        uint32_t n = p->u.array.count, len;
+
+        if ((uint32_t)idx < n)
+            return 1;
+        if ((uint32_t)idx != n || JS_ARR_GENERIC(p) || !JO_W(p)->fast_array || !JS_EXTENSIBLE(p) || n >= INT32_MAX ||
+            JS_SHAPE(p)->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) || !ctx->std_array_prototype ||
+            JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || !(get_shape_prop(JS_SHAPE(p))->flags & JS_PROP_WRITABLE) ||
+            (unlikely(ctx->rt->mem.target != 0) && n >= p->u.array.u1.size && n >= JS_LARGE_REQUEST / sizeof(JSValue) / 2))
+            return 0;
+        len = (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value);
+        if ((how & 3) == 1 ? len != n : len < n)
+            return 0;
+        ctx->rt->aot_gc_hold++;
+        r = js_arr_packed_append(ctx, p, js_int32(0));
+        ctx->rt->aot_gc_hold--;
+        if (r < 0)
+            JS_FreeValue(ctx, JS_GetException(ctx));
+        else if (len == n)
+            JS_PROPS(p)[0].u.value = js_int32((int32_t)n + 1);
+        return r > 0;
+    }
+#endif
     if ((uint32_t)idx < p->u.array.count) {
         if (how == 2 && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[(uint32_t)idx])) {
             if (!js_array_can_fill_hole_fast(ctx, p))

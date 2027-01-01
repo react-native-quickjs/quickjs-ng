@@ -110,6 +110,7 @@ typedef struct Inst {
     PB *pb;
     BLoop loops[JJ_MAX_LOOP_DEPTH];
     int nloops;
+    uint8_t saw;                    /* the engine's own function for a method of arrays: the storage the arrays had that are `this` (JJ_STORE_SAW); else 0 */
     uint8_t bare;                   /* it has no frame while its code runs: one is made when that is left */
     JCtl *ctl, *ctls;               /* what is open now; every list made */
     JFin *fin;
@@ -154,6 +155,7 @@ typedef struct JB {
     const JIns *ins;
     uint32_t cur;                   /* block being filled, or JN_NONE */
     uint32_t pc;
+    uint8_t saw;                    /* of the next Inst */
     uint8_t small;                  /* the instruction being built seldom runs */
     uint32_t snap_pre, snap_pos;    /* of the current instruction, once made */
     int effect;                     /* the current instruction did something that shows */
@@ -263,6 +265,11 @@ uint32_t jb_varray(JB *jb, uint32_t n, const uint32_t *v);
 uint32_t jb_getter(JB *jb, const JJPicWay *w, uint32_t thisv);
 void jb_setter(JB *jb, const JJPicWay *w, uint32_t o, uint32_t v);
 uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k);
+int jb_saw_numbers(const JB *jb);
+uint32_t jb_pop_number(JB *jb, uint32_t o, int store);
+uint32_t jb_pop_value(JB *jb, uint32_t o);
+uint32_t jb_any_element(JB *jb, uint32_t o, uint32_t i, int store);
+uint32_t jb_push_number(JB *jb, uint32_t o, uint32_t v, int store);
 JJScan *jb_scan(JGraph *g, JJFn *fn);
 int jb_fail(JB *jb, const char *why);
 uint32_t jb_block(JB *jb);

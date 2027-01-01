@@ -183,6 +183,24 @@ static int reads_written(const JGraph *g, const JNode *n, uint32_t loop, const S
     return 0;
 }
 
+/* Does block `b` only run for arrays `o` of one storage, because a branch in the loop that starts at `head` asked? */
+static int by_storage(const JGraph *g, uint32_t b, uint32_t o, uint32_t head)
+{
+    uint32_t k;
+
+    for (k = 0; k < JJ_MAX_BLOCKS && b != head && b != JN_NONE; k++) {
+        const JNode *t;
+
+        b = g->b.v[b].idom;
+        if (b == JN_NONE)
+            break;
+        t = jj_at((JGraph *)g, g->b.v[b].last);
+        if (t->op == J_BRANCH && (t = jj_at((JGraph *)g, t->in[0]))->op == J_ICMP && (t = jj_at((JGraph *)g, t->in[0]))->op == J_LOAD_STORE_KIND && t->in[0] == o)
+            return 1;
+    }
+    return 0;
+}
+
 #define MAX_MOVED 64
 
 static void hoist(JGraph *g, uint32_t loop)
@@ -257,6 +275,9 @@ static void hoist(JGraph *g, uint32_t loop)
                 check = 2;
             /* a guess about an access that never ran says nothing about the loop when it is wrong */
             if (n->op == J_CHECK_ARR && n->aux == 1)
+                check = 2;
+            /* the arrays of a loop with a way for each storage have one of them: the check of the other would fail. It goes once the loop was split */
+            if (n->op == J_CHECK_ARR && !must && by_storage(g, b, in[0], L->header))
                 check = 2;
             /* an element may be read before the loop only where the first turn reads it, behind the test of its index */
             ok = (oi->flags & OF_PURE) && !jj_is_const(n) && !g->b.v[b].cold && !reads_written(g, n, loop, &sw) && !(check && L->nohoist && !must) &&
@@ -2315,6 +2336,11 @@ static void unsw_copy(Unsw *u, int k, uint32_t pre)
             } else {
                 for (j = 0; j < 3; j++)
                     n.in[j] = unsw_node(u, k, n.in[j]);
+                if ((n.op == J_UNBOX_I32 || n.op == J_UNBOX_F64) && jj_at(g, n.in[0])->op == J_BOX && jj_at(g, jj_at(g, n.in[0])->in[0])->rep == n.rep) {
+                    /* it was a value because of the other way */
+                    u->map[k][c] = jj_at(g, n.in[0])->in[0] + 1;
+                    continue;
+                }
             }
             n.snap = unsw_snap(u, k, n.snap);
             id = unsw_add(u, nb, n, c);
@@ -2699,7 +2725,10 @@ static uint32_t unswitch(JGraph *g, uint32_t loop)
         for (c = bl->first; c != JN_NONE; c = jj_at(g, c)->next)
             nodes++;
     }
-    if (nodes > UNSW_NODES || u->at[L.latch] == 0 || !unsw_gain(u))
+    /* which storage an array of numbers has is asked at each of its elements: not to ask is a gain already */
+    k = jj_at(g, br)->in[0];
+    k = jj_at(g, k)->op == J_ICMP && jj_at(g, jj_at(g, k)->in[0])->op == J_LOAD_STORE_KIND;
+    if (nodes > UNSW_NODES || u->at[L.latch] == 0 || (!k && !unsw_gain(u)))
         return 0;
     for (i = 0; i < u->nblk; i++)
         for (j = 0; j < 2; j++) {
@@ -2876,12 +2905,96 @@ static void one_loop(JGraph *g, uint32_t loop, int depth)
 
     hoist(g, loop);
     if (depth < 2 && !g->failed && (other = unswitch(g, loop)) != 0) {
+        g->nsplit++;
         one_loop(g, loop, depth + 1);
         one_loop(g, other, depth + 1);
         return;
     }
     if (!g->failed)
         counted(g, loop);
+}
+
+/* ---- equal nodes, once more ---- */
+
+/*
+ * Where a loop became one per case, values that two ways met for have one way left. Loads and checks behind them that differed are equal now:
+ * the later one goes, in a block where nothing was written between the two. A number that is only boxed for the states that exits go back to
+ * is kept there as it is.
+ */
+static int equal_again(JGraph *g)
+{
+    enum { HASH = 256 };
+    uint32_t heads[HASH], wrote[E_NCLASS], i, c, k, h, e, n0 = g->n.n, at = 1, done = 0, *to, *chain, *pos, *real;
+
+    to = jj_alloc(g->a, 4 * (n0 + 1) * sizeof(uint32_t));
+    if (to == NULL)
+        return 0;
+    chain = to + n0 + 1;
+    pos = chain + n0 + 1;
+    real = pos + n0 + 1;                    /* the uses by nodes */
+    for (i = 0; i < g->order.n; i++) {
+        memset(heads, 0, sizeof(heads));
+        memset(wrote, 0, sizeof(wrote));
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *n = jj_at(g, c);
+            const JJOpInfo *oi = &jj_ops[n->op];
+            uint32_t *in = jj_inputs(g, n);
+            int q, nin = jj_ninputs(n);
+
+            pos[c] = at++;
+            for (q = 0; q < nin; q++) {
+                while (in[q] != JN_NONE && to[in[q]] != 0)
+                    in[q] = to[in[q]] - 1;
+                if (in[q] != JN_NONE)
+                    real[in[q]]++;
+            }
+            for (k = 0; k < E_NCLASS; k++)
+                if (oi->wr >> k & 1)
+                    wrote[k] = pos[c];
+            if (!(oi->flags & OF_PURE) || (oi->flags & OF_POOL) || nin == 0 || jj_is_const(n) || n->op == J_PHI)
+                continue;
+            h = (n->op * 0x9e3779b1u ^ n->in[0] * 0x85ebca6bu ^ n->in[1] * 0xc2b2ae35u ^ n->aux * 0x165667b1u) >> 24;
+            for (e = heads[h]; e != 0; e = chain[e - 1]) {
+                const JNode *o = jj_at(g, e - 1);
+
+                if (o->op != n->op || o->in[0] != n->in[0] || o->in[1] != n->in[1] || o->in[2] != n->in[2] || o->aux != n->aux ||
+                    o->rep != n->rep || o->type != n->type || ((o->flags ^ n->flags) & NF_KNOWN))
+                    continue;
+                for (k = 0; k < E_NCLASS; k++)
+                    if ((oi->rd >> k & 1) && wrote[k] > pos[e - 1])
+                        break;
+                if (k == E_NCLASS)
+                    break;
+            }
+            if (e == 0) {
+                chain[c] = heads[h];
+                heads[h] = c + 1;
+                continue;
+            }
+            for (q = 0; q < nin; q++)
+                if (in[q] != JN_NONE)
+                    real[in[q]]--;
+            to[c] = e;
+            n->op = J_NOP;
+            n->snap = JN_NONE;
+            n->in[0] = n->in[1] = n->in[2] = JN_NONE;
+            done++;
+        }
+    }
+    if (done != 0)
+        replace_all(g, to, n0);
+    for (i = 0; i < g->ents.n; i++) {
+        uint32_t *v = &g->ents.v[i].node;
+        const JNode *b;
+
+        if (*v == JN_NONE || *v >= n0 || real[*v] != 0 || (b = jj_at(g, *v))->op != J_BOX || b->aux != 0)
+            continue;
+        if (jj_at(g, b->in[0])->rep == R_I32 || jj_at(g, b->in[0])->rep == R_F64) {
+            *v = b->in[0];
+            done++;
+        }
+    }
+    return done != 0;
 }
 
 /* ---- sums in ints ---- */
@@ -3944,6 +4057,12 @@ void jj_passes(JGraph *g)
             one_loop(g, k, 0);
     if (g->failed)
         return;
+    if (g->nsplit != 0 && equal_again(g)) {
+        mark_all(g);
+        if (g->a->oom)
+            return;
+        sweep(g);
+    }
     if (!g->cabi)
         checks = shape_checks(g);
     if (g->feats & GF_WRAP)

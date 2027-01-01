@@ -89,7 +89,7 @@ bool JS_IsDenseArray(JSValueConst v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return false;
     p = JS_VALUE_GET_OBJ(v);
-    if (JS_CLASS(p) != JS_CLASS_ARRAY || (!JO_W(p)->fast_array && !js_array_is_frozen(p)) || (JO_W(p)->fast_array && JO_W(p)->holey))
+    if (JS_CLASS(p) != JS_CLASS_ARRAY || (!JO_W(p)->fast_array && !js_array_is_frozen(p)) || (JO_W(p)->fast_array && JS_HOLEY(p)))
         return false;
     len = JS_PROPS(p)[0].u.value;
     return JS_VALUE_GET_TAG(len) == JS_TAG_INT && (uint32_t)JS_VALUE_GET_INT(len) == js_array_held(p);

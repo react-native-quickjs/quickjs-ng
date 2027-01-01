@@ -241,6 +241,8 @@ static uint32_t inline_call(JB *jb, int fni, uint32_t callee, uint32_t thisv, co
     g->in->seen += fn->weight * in->share;
     fn->inside += in->share;
     in->bare = 1;
+    in->saw = jb->saw;
+    jb->saw = 0;
     in->key = p->key * 31u + pc + 1;
     if (g->a->oom)
         return jb_fail(jb, "memory"), 0;
@@ -694,6 +696,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
     if (id == JI_AT) {
         const JNode *x;
         uint32_t o, i, n;
+        int store;
 
         if (argc < 1 || jb->effect || (fb & (JF_BOUNDS | JF_SHAPE | JF_TYPE | JF_NONNUM)) || !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_NUM) ||
             jb_virt(jb, thisv) != NULL)
@@ -701,7 +704,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         o = jb_obj(jb, thisv);
         if (jb->dead)
             return o;
-        jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+        store = jb_saw_numbers(jb);
+        jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, store != 0 ? JJ_ANY_STORE << 1 : 0, JX_SHAPE);
         i = jb_int(jb, args[0]);
         if (jb->dead)
             return o;
@@ -715,6 +719,8 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
             n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
         }
         jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, n, 0, JX_BOUNDS);
+        if (store != 0)
+            return jb_any_element(jb, o, i, store);
         return jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, 0, JX_BOUNDS);
     }
     if (id == JI_PUSH || id == JI_POP) {
@@ -738,9 +744,19 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
         }
         if (!(fb & JF_BOUNDS) && !jb->effect) {
             uint32_t o = jb_obj(jb, thisv), i, v;
+            int store = jb_saw_numbers(jb);
 
             if (jb->dead)
                 return o;
+            if (store != 0 && id == JI_POP)
+                return jb_pop_number(jb, o, store);
+            if (store != 0 && ((jj_at(g, args[0])->type & JT_NUM) == 0 || jj_at(g, args[0])->rep == R_OBJ || jb_virt(jb, args[0]) != NULL)) {
+                c[0] = o;
+                c[1] = args[0];
+                return jb_call(jb, J_CALL_H, JH_PUSH, R_TAG, JT_NUM, 2, c);
+            }
+            if (store != 0)
+                return jb_push_number(jb, o, args[0], store);
             jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, 0, JX_BOUNDS);
             if (id == JI_PUSH) {
                 v = jb_tag(jb, args[0]);
@@ -750,14 +766,7 @@ static uint32_t intrinsic(JB *jb, int id, const void *cfn, uint32_t callee, uint
                 jb->effect = 1;
                 return jb_node(jb, J_IADDW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0);
             }
-            jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 1, JX_BOUNDS);     /* a hole elsewhere does no harm */
-            i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
-            jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), i, 0, JX_BOUNDS);
-            i = jb_node(jb, J_ISUBW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0);
-            v = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, 0, JX_BOUNDS);
-            jb_check3(jb, J_STORE_ELEM, R_NONE, 0, o, i, jb_undef(jb), 0, JX_BOUNDS);
-            jb_node(jb, J_SHRINK, R_NONE, 0, o, JN_NONE, JN_NONE, 0);
-            return v;
+            return jb_pop_value(jb, o);
         }
         c[0] = thisv;
         c[1] = id == JI_PUSH ? args[0] : JN_NONE;
@@ -1198,14 +1207,15 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
     self.kind = JC_JS;
     self.fn = t->selffn;
     self.selffn = self.ishape = -1;
-    if (!may_inline(jb, &self, 0))
+    if (!may_inline(jb, &self, 0) || (t->selfchk == JH_SORT_TAKE && jb_saw_numbers(jb) != 0))
         return JN_NONE;
     if (jb_virt(jb, thisv) != NULL)
         thisv = jb_materialise(jb, thisv);
     thisv = jb_obj(jb, thisv);
     if (jb->dead)
         return thisv;
-    jb_check(jb, J_CHECK_ARR, R_NONE, 0, thisv, JN_NONE, 0, JX_SHAPE);
+    /* the function reads the elements itself; only the first of a reduction is read here */
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, thisv, JN_NONE, jb_saw_numbers(jb) != 0 ? JJ_ANY_STORE << 1 : 0, JX_SHAPE);
     v = jb_vfunc_of(jb, args[0]);
     cb = v != NULL ? args[0] : jb_obj(jb, args[0]);
     if (jb->dead)
@@ -1226,12 +1236,13 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
             uint32_t n, i = jb_i32(jb, 0);
 
             if (t->selfargs == 3)
-                jb_check(jb, J_CHECK_END, R_NONE, 0, thisv, JN_NONE, 0, JX_BOUNDS);
+                jb_check(jb, J_CHECK_END, R_NONE, 0, thisv, JN_NONE, jb_saw_numbers(jb) != 0, JX_BOUNDS);
             n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, thisv, JN_NONE, JN_NONE, 0);
             if (t->selfargs == 3)
                 i = jb_node(jb, J_ISUBW, R_I32, JT_INT, n, jb_i32(jb, 1), JN_NONE, 0);
             jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, i, n, 0, JX_BOUNDS);
-            a[1] = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, thisv, JN_NONE, JN_NONE, 0), i, thisv, 0, JX_BOUNDS);
+            a[1] = jb_saw_numbers(jb) != 0 ? jb_any_element(jb, thisv, i, jb_saw_numbers(jb)) :
+                   jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, thisv, JN_NONE, JN_NONE, 0), i, thisv, 0, JX_BOUNDS);
         }
         argc = 3;
     }
@@ -1244,7 +1255,12 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
             return r;
         a[argc++] = r;
     }
-    return inline_call(jb, t->selffn, jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj)), thisv, a, argc, dst, 0, JN_NONE, NULL);
+    {
+        uint32_t own = jb_obj(jb, jb_const(jb, (uint64_t)(uintptr_t)t->selfobj));
+
+        jb->saw = jb_saw_numbers(jb) != 0 ? jb->inst->fn->fb[jb->pc + 1] : 0;
+        return inline_call(jb, t->selffn, own, thisv, a, argc, dst, 0, JN_NONE, NULL);
+    }
 }
 
 /* `new Promise(f)`: the engine's JS version of it, built in here together with `f`. JN_NONE: not this time. */

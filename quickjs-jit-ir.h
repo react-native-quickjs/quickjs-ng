@@ -438,6 +438,7 @@ typedef struct JJLayout {
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
+    int32_t off_arr_store;                      /* where an array with holey_mask has the kind of its storage (JA_*); 0: all have values */
     int32_t off_home;
     int32_t off_ctx_array_shape, off_ctx_std;    /* the second: the byte that says that Array.prototype has no elements */
     uint8_t std_mask, holey_mask;
@@ -698,7 +699,7 @@ enum {
     X(CHECK_SHAPES, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) /* aux: first << 4 | count in shape lists */ \
     X(CHECK_CLASS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
     X(CHECK_LENGTH, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) /* an array that has its length inside */ \
-    X(CHECK_ARR, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) \
+    X(CHECK_ARR, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) /* aux 1: a guess about what never ran; from bit 1 the kind of its storage, 0: values */ \
     X(CHECK_PLAIN, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) /* extensible, not exotic, nobody's prototype; only calls can change that. aux: with room for so many properties */ \
     X(CHECK_WORD, R_NONE, 0, 0, OF_PURE | OF_CHECK) /* the value fits in a property that is a word (JJ_NARROW) */ \
     X(WORD_VALUE, R_TAG, 0, 0, OF_PURE) /* the value of a word (R_WORD) */ \
@@ -771,6 +772,8 @@ enum {
     X(LOAD_ELEMS, R_PTR, E_COUNT, 0, OF_PURE) \
     X(LOAD_COUNT, R_I32, E_COUNT, 0, OF_PURE) \
     X(LOAD_OPAQUE, R_PTR, E_ELEMS, 0, OF_PURE | OF_CHECK) /* the C structure behind an object of an embedder's class; none leaves the code */ \
+    X(LOAD_ROOM, R_I32, E_COUNT, 0, OF_PURE) /* how many more elements an array of values has room for, 0 for one with holes or another storage */ \
+    X(LOAD_STORE_KIND, R_I32, E_SHAPE, 0, OF_PURE) /* of an array: the kind of its storage, 0 for values and for most other objects. Only what runs in the engine changes it: the stores and appends here never do */ \
     X(LOAD_CLASS, R_I32, 0, 0, OF_PURE) /* the object's class, which never changes */ \
     X(LOAD_ELEM, R_TAG, E_ELEMS, 0, OF_PURE | OF_CHECK) /* a hole leaves the code */ \
     X(LOAD_TA, R_I32, E_ELEMS, 0, OF_PURE) /* aux: TA_*; float kinds give R_F64 */ \
@@ -785,7 +788,7 @@ enum {
     X(LEQ, R_BOOL, 0, 0, OF_PURE | OF_CHECK | OF_COLD) /* == of two values, as long as it runs no code; aux: invert */ \
     X(ELEM_OR, R_TAG, E_SHAPE | E_COUNT | E_ELEMS, 0, OF_PURE | OF_CHECK | OF_COLD) /* array, index: the element, or undefined when there is none; aux 1: whether there is one */ \
     X(CHECK_END, R_NONE, E_SHAPE | E_SLOT | E_COUNT, 0, OF_PURE | OF_CHECK) /* a plain array that ends with its last element; without holes, unless aux */ \
-    X(GROW, R_NONE, 0, E_SLOT | E_ELEMS | E_COUNT | E_KEEP, OF_COLD | OF_CHECK) /* array, index: there is an element, a new last one if need be */ \
+    X(GROW, R_NONE, 0, E_SLOT | E_ELEMS | E_COUNT | E_KEEP, OF_COLD | OF_CHECK) /* array, index: there is an element, a new last one if need be. aux: how; from bit 2 the kind of its storage, then only its end, and the element is not written */ \
     X(SHRINK, R_NONE, 0, E_SLOT | E_COUNT | E_KEEP, 0) /* array: without its last element, which holds nothing any more */ \
     X(CELL_PTR, R_PTR, E_COUNT, 0, OF_PURE) /* where the closure's variable `aux` lives; that only changes when its frame ends, in a call */ \
     X(LOAD_ABS, R_TAG, E_GLOBAL, 0, OF_PURE) /* aux: constant holding an address */ \
@@ -993,6 +996,7 @@ typedef struct JGraph {
     uint32_t *uses;                 /* per node, counted by the passes */
     uint32_t nuses;                 /* how many of them there is room for */
     uint32_t nvec;                  /* loops that got one with vectors in front */
+    uint32_t nsplit;                /* loops that became one per case */
     uint32_t put_epoch_used, iter_used, ta_put_used;
     uint32_t feats;                 /* GF_*: what the graph contains, so that a pass with nothing to do is not run */
     int cabi;                       /* an ordinary C function: no JS frame, no exits */
@@ -1124,8 +1128,17 @@ typedef struct JSJitSnap {
     uint16_t argc, dst;
     uint32_t flags;
 } JSJitSnap;
+#define JJ_PACKED_I32 1             /* JSObject.u.array.u1.kind */
+#define JJ_PACKED_F64 2
+#define JJ_STORE_VALUES 1           /* the second byte of a call of a method, or of a loop's step, whose receiver was an array: which kinds of storage it had */
+#define JJ_STORE_SAW(kind) (1 << (kind))
+#define JJ_ANY_STORE 3              /* of CHECK_ARR, in the place of a kind: whatever it is */
+#define JJ_FB_PACKED 60             /* plus a kind of storage: the class byte of an element access that saw such an array; typed arrays have smaller numbers */
 #define JJ_FB_STRING 254            /* the class byte of an element access that saw a string */
 #define JJ_FB_BOTH 64               /* plus a typed array's number: that kind and plain arrays */
+#define JJ_FB_MIXED 128             /* plus a typed array's number, and JJ_MIXED_F64: that kind, arrays of ints (or of doubles) and plain arrays */
+#define JJ_MIXED_F64 64
+#define JJ_IS_MIXED(cls) ((cls) >= JJ_FB_MIXED && (cls) < JJ_FB_STRING)
 #define JV_ARRAY 0xffffffffu        /* instead of a shape: an array of its fields */
 #define JV_CELL 0xfffffffeu         /* the cell of a captured variable: its value */
 #define JV_FUNC 0xfffffffdu         /* a closure: the function that makes it, its bytecode, the maker's own cells it captures */
@@ -1224,7 +1237,8 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
        JSK_CALL = JSK_N, JSK_CHARCODE,
        /* what a call does most often, and the call itself where that does not do */
        JSK_ARRAY, JSK_NEW, JSK_CELL, JSK_NATIVE, JSK_DIRECT, JSK_KINDS };
-#define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
+#define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | ((uint32_t)(num) & 3) << 12 | (uint32_t)(num) >> 2 << 16 | (uint32_t)(fp) << 14)
+#define JSK_NUM(key)                    ((int)((key) >> 12 & 3) | (int)((key) >> 16 & 0xff) << 2)
 #define JJ_NO_ROOM      0x100           /* in the argument of J_CHECK_PLAIN: it must not have the room */
 #if QJS_HEAD8
 #define JJ_FLAG_EXOTIC  1

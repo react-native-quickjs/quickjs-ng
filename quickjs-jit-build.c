@@ -4151,7 +4151,19 @@ static uint32_t instance_of(JB *jb, uint32_t a, uint32_t b)
 
 static uint32_t named_in(JB *jb, uint32_t key, uint32_t o);
 
-static int ta_kind(JB *jb, int cls);
+static int fb_kind(JB *jb, int cls);
+
+/* In the engine's own function for a method of arrays an element is always one of `this`, and the call says what storage that had: what the function
+   itself saw comes from every call of the method. The class byte of the site, and its other feedback in `fb`. */
+static int self_class(const JB *jb, int *fb)
+{
+    const int saw = jb->inst->saw;
+
+    *fb = JF_RAN;
+    return (saw & JJ_STORE_VALUES ? JJ_FB_BOTH : 0) + JJ_FB_PACKED + (saw & JJ_STORE_SAW(JJ_PACKED_F64) ? JJ_PACKED_F64 : JJ_PACKED_I32);
+}
+
+static void check_fb_class(JB *jb, uint32_t o, int cls);
 static uint32_t elem_index(JB *jb, uint32_t k, int fb);
 
 static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
@@ -4170,8 +4182,8 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
         if (sub == REG_BIN_IN && ((r = named_in(jb, a, b)) != JN_NONE || jb->dead))
             return r != JN_NONE ? r : a;
         /* an index into an array: there when the element is, and the read that follows needs the same tests */
-        if (sub == REG_BIN_IN && !jb->effect && !(jj_at(jb->g, a)->type & ~JT_NUM) && may_be(jb, b, JT_OBJ) && jb->inst->fn->fb[jb->pc] == 0 &&
-            jb->inst->fn->fb[jb->pc + 1] == 0 && jb_virt(jb, b) == NULL) {
+        if (sub == REG_BIN_IN && !jb->effect && !(jj_at(jb->g, a)->type & ~JT_NUM) && may_be(jb, b, JT_OBJ) &&
+            (jb->inst->saw != 0 || (jb->inst->fn->fb[jb->pc] == 0 && jb->inst->fn->fb[jb->pc + 1] == 0)) && jb_virt(jb, b) == NULL) {
             jb_get_element(jb, b, a);
             return jb->dead ? a : jb_bool(jb, 1);
         }
@@ -4179,7 +4191,7 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
             int fb = jb->inst->fn->fb[jb->pc], cls = jb->inst->fn->fb[jb->pc + 1];
 
             if (!(fb & (JF_SHAPE | JF_TYPE | JF_NONNUM)) &&
-                (cls == 0 || (cls < JJ_FB_BOTH && ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) != TA_NONE))) {
+                (cls == 0 || (cls < JJ_FB_PACKED && fb_kind(jb, cls) != TA_NONE))) {
                 b = jb_obj(jb, b);
                 if (!jb->dead)
                     a = elem_index(jb, a, fb);
@@ -4191,7 +4203,7 @@ static uint32_t binary(JB *jb, int sub, uint32_t a, uint32_t b)
                     return jb_check(jb, J_ELEM_OR, R_TAG, JT_BOOL, b, a, 1, JX_SHAPE);
                 }
                 /* a typed array has its elements and never looks further for a number */
-                jb_check(jb, J_CHECK_CLASS, R_NONE, 0, b, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+                check_fb_class(jb, b, cls);
                 return jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a, jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, b, JN_NONE, JN_NONE, 0), JN_NONE, JCC_B);
             }
         }
@@ -5088,6 +5100,34 @@ static int ta_kind(JB *jb, int cls)
     return cls >= lay->cls_ta_first && cls <= lay->cls_ta_last ? lay->ta_kind[cls - lay->cls_ta_first] : TA_NONE;
 }
 
+/* The kind of the elements that stand side by side in an object of the class `cls`, as the feedback has it (not 0); TA_NONE: it has none. */
+static int fb_kind(JB *jb, int cls)
+{
+    if (cls > JJ_FB_PACKED && cls < JJ_FB_BOTH)
+        return cls == JJ_FB_PACKED + JJ_PACKED_I32 ? TA_I32 : TA_F64;
+    return ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1);
+}
+
+/* The class byte of a place that met a typed array, arrays of numbers and maybe plain ones becomes the one of typed and plain arrays. Returns the one of
+   the arrays of numbers, or 0. */
+static int mixed_class(int *cls)
+{
+    const int all = *cls;
+
+    if (!JJ_IS_MIXED(all))
+        return 0;
+    *cls = JJ_FB_BOTH + (all & (JJ_MIXED_F64 - 1));
+    return JJ_FB_PACKED + (all & JJ_MIXED_F64 ? JJ_PACKED_F64 : JJ_PACKED_I32);
+}
+
+static void check_fb_class(JB *jb, uint32_t o, int cls)
+{
+    if (cls > JJ_FB_PACKED)
+        jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, (uint32_t)(cls - JJ_FB_PACKED) << 1, JX_SHAPE);
+    else
+        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+}
+
 static uint32_t elem_index(JB *jb, uint32_t k, int fb)
 {
     /* seen as a double, too: a whole one is as good */
@@ -5104,8 +5144,9 @@ static int never_ran(const JB *jb, int fb)
 
 static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb);
 
-/* An access that met plain arrays and typed arrays of one kind: each has code of its own. v: what is stored, or JN_NONE. The result is as it is stored. */
-static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
+/* An access that met plain arrays and typed arrays of one kind: each has code of its own. v: what is stored, or JN_NONE. The result is as it is stored.
+   rest: 0, or the class byte of the arrays of numbers that it met, too. */
+static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int rest, int fb)
 {
     PEdge e[2];
     uint32_t vals[2], n = 0, t, not, dom = jb->cur, r;
@@ -5113,8 +5154,12 @@ static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, i
 
     if (v != JN_NONE)
         v = jb_tag(jb, v);
-    not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_CLASS, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0),
-                               jb_i32(jb, (int32_t)jb->g->lay->cls_ta_first + cls - 1), JN_NONE, JCC_EQ), &t);
+    if (cls > JJ_FB_PACKED)
+        not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_STORE_KIND, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0),
+                                   jb_i32(jb, cls - JJ_FB_PACKED), JN_NONE, JCC_EQ), &t);
+    else
+        not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_CLASS, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0),
+                                   jb_i32(jb, (int32_t)jb->g->lay->cls_ta_first + cls - 1), JN_NONE, JCC_EQ), &t);
     if (jb->g->failed)
         return 0;
     for (i = 0; i < 2 && !jb->g->failed; i++) {
@@ -5122,7 +5167,9 @@ static uint32_t elem_both(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, i
             jb->cur = t;
         else
             jb_enter(jb, not);
-        if (v != JN_NONE)
+        if (i != 0 && rest != 0)
+            r = elem_both(jb, o, k, v, rest, 0, fb);
+        else if (v != JN_NONE)
             put_in(jb, o, k, v, i == 0 ? cls : 0, fb), r = JN_NONE;
         else
             r = get_in(jb, o, k, i == 0 ? cls : 0, fb);
@@ -5238,7 +5285,12 @@ static uint32_t named_in(JB *jb, uint32_t key, uint32_t o)
 uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
 {
     JJFn *fn = jb->inst->fn;
-    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
+    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, both, rest;
+
+    if (jb->inst->saw != 0)
+        cls = self_class(jb, &fb);
+    rest = mixed_class(&cls);
+    both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
 
     {
         int32_t at = varray_elem(jb, o, k);
@@ -5270,7 +5322,7 @@ uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
     if (both)
         cls -= JJ_FB_BOTH;
     /* the class number of a typed array does not fit a byte: the recorder stores its distance from the first one, plus one */
-    kind = cls != 0 && cls != 255 ? ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) : TA_NONE;
+    kind = cls != 0 && cls != 255 ? fb_kind(jb, cls) : TA_NONE;
     if (jb->effect || cls == 255 || (cls != 0 && kind == TA_NONE) || (fb & (JF_SHAPE | (cls != 0 ? JF_BOUNDS : 0) | JF_TYPE | JF_NONNUM)) ||
         !may_be(jb, o, JT_OBJ) || !may_be(jb, k, JT_NUM) || jb_virt(jb, o) != NULL) {
         uint32_t args[2] = { o, k };
@@ -5280,18 +5332,18 @@ uint32_t jb_get_element(JB *jb, uint32_t o, uint32_t k)
     if (jb->dead) return o;
     k = elem_index(jb, k, fb);
     if (jb->dead) return o;
-    return both ? elem_both(jb, o, k, JN_NONE, cls, fb) : get_in(jb, o, k, cls, fb);
+    return both ? elem_both(jb, o, k, JN_NONE, cls, rest, fb) : get_in(jb, o, k, cls, fb);
 }
 
 static uint32_t get_in(JB *jb, uint32_t o, uint32_t k, int cls, int fb)
 {
     uint32_t n, e, r;
-    int kind = cls != 0 ? ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) : TA_NONE;
+    int kind = cls != 0 ? fb_kind(jb, cls) : TA_NONE;
 
     if (cls == 0)
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, never_ran(jb, fb), JX_SHAPE);
     else
-        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+        check_fb_class(jb, o, cls);
     if (cls == 0 && (fb & JF_BOUNDS))
         return jb_check(jb, J_ELEM_OR, R_TAG, JT_ANY, o, k, 0, JX_SHAPE);
     n = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
@@ -5308,7 +5360,7 @@ static uint32_t get_in(JB *jb, uint32_t o, uint32_t k, int cls, int fb)
 static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
 {
     JJFn *fn = jb->inst->fn;
-    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
+    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, rest = mixed_class(&cls), both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
 
     {
         int32_t at = varray_elem(jb, o, k);
@@ -5330,15 +5382,15 @@ static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
         return;
     if (both)
         cls -= JJ_FB_BOTH;
-    kind = cls != 0 && cls != 255 ? ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) : TA_NONE;
+    kind = cls != 0 && cls != 255 ? fb_kind(jb, cls) : TA_NONE;
     if (jb->effect || cls == 255 || (cls != 0 && kind == TA_NONE) || (fb & (JF_SHAPE | (cls != 0 ? JF_BOUNDS : 0) | JF_TYPE | JF_NONNUM)) ||
         !may_be(jb, o, JT_OBJ) || !may_be(jb, k, JT_NUM) || jb_virt(jb, o) != NULL ||
-        (cls != 0 && (!may_be(jb, v, JT_NUM) || jb->g->lay->ta_frozen))) {
+        (cls != 0 && (!may_be(jb, v, JT_NUM) || (cls < JJ_FB_PACKED && jb->g->lay->ta_frozen)))) {
         uint32_t args[3] = { o, k, v };
         jb_call(jb, J_CALL_H, (fb & JF_NONNUM) && may_be(jb, k, JT_STR) && may_be(jb, o, JT_OBJ) ? JH_PUT_NAMED : JH_PUT_ELEM, R_NONE, 0, 3, args);
         return;
     }
-    if (cls != 0)
+    if (cls != 0 && cls < JJ_FB_PACKED)
         jb->g->ta_put_used = 1;
     o = jb_obj(jb, o);
     if (!jb->dead)
@@ -5346,22 +5398,223 @@ static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
     if (jb->dead)
         return;
     if (both)
-        elem_both(jb, o, k, v, cls, fb);
+        elem_both(jb, o, k, v, cls, rest, fb);
     else
         put_in(jb, o, k, v, cls, fb);
 }
 
+/* Element `k`, which there is, of an array of numbers gets `v`, which is one of them. */
+static void put_number(JB *jb, uint32_t o, uint32_t k, uint32_t v, int kind)
+{
+    uint32_t e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
+
+    jb_node(jb, J_STORE_TA, R_NONE, 0, e, k, v, (uint32_t)kind);
+    if (!jb->g->failed) {
+        /* the array itself must outlive the pointer into its buffer: aux 1 keeps this use of it */
+        jb_raw(jb, J_CHECK_OBJ, R_OBJ, JT_OBJ, o, JN_NONE, JN_NONE, 1);
+        jj_at(jb->g, jb->g->n.n - 1)->flags |= NF_KNOWN;
+    }
+}
+
+/* The kind of the storage of numbers that arrays had at a call or at a loop's step (JJ_STORE_SAW); 0: only values. Ints and doubles: an array of ints
+   became one of doubles there, as they do. */
+int jb_saw_numbers(const JB *jb)
+{
+    int saw = jb->inst->fn->fb[jb->pc + 1];
+
+    return jb->g->lay->off_arr_store == 0 ? 0 : saw & JJ_STORE_SAW(JJ_PACKED_F64) ? JJ_PACKED_F64 : saw & JJ_STORE_SAW(JJ_PACKED_I32) ? JJ_PACKED_I32 : 0;
+}
+
+/* Element `i`, which there is, of an array of numbers of the kind `store`, which was checked. */
+static uint32_t get_number(JB *jb, uint32_t o, uint32_t i, int store)
+{
+    return jb_node(jb, J_LOAD_TA, store == JJ_PACKED_F64 ? R_F64 : R_I32, store == JJ_PACKED_F64 ? JT_DBL : JT_INT,
+                   jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, store == JJ_PACKED_F64 ? TA_F64 : TA_I32);
+}
+
+/* One of several ways that were split off is done: its result, if it got to its end. */
+static void arm_end(JB *jb, PEdge *e, uint32_t *vals, uint32_t *n, uint32_t r, int *all)
+{
+    if (!jb->dead && jb->cur != JN_NONE) {
+        vals[*n] = jb_tag(jb, r);
+        jb_end_block(jb);
+        *all |= jb->dirty;
+        e[*n].env = NULL;
+        e[(*n)++].from = jb->cur;
+    }
+}
+
+/* Element `i`, which there is, of an array of any storage, where numbers were seen: of the kind `store`, or values. */
+uint32_t jb_any_element(JB *jb, uint32_t o, uint32_t i, int store)
+{
+    PEdge e[2];
+    uint32_t vals[2], n = 0, t, not, dom = jb->cur, r;
+    int effect = jb->effect, dirty = jb->dirty, all = jb->dirty;
+
+    if (!(jb->inst->fn->fb[jb->pc + 1] & JJ_STORE_VALUES)) {
+        jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, (uint32_t)store << 1, JX_SHAPE);
+        return get_number(jb, o, i, store);
+    }
+    not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_STORE_KIND, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0), jb_i32(jb, store), JN_NONE, JCC_EQ), &t);
+    if (jb->g->failed)
+        return o;
+    jb->cur = t;
+    arm_end(jb, e, vals, &n, get_number(jb, o, i, store), &all);
+    jb->dead = 0;
+    jb->effect = effect;
+    jb->dirty = dirty;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    jb_enter(jb, not);
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, 0, JX_SHAPE);
+    r = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, 0, JX_BOUNDS);
+    arm_end(jb, e, vals, &n, r, &all);
+    jb->dead = 0;
+    if (jb->g->failed || n == 0) {
+        jb->dead = 1;
+        return o;
+    }
+    r = jb_join(jb, dom, e, n, vals);
+    jb->effect = effect;
+    jb->dirty = all;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    return r;
+}
+
+/* `o.pop()` of an array of values, which was checked. */
+uint32_t jb_pop_value(JB *jb, uint32_t o)
+{
+    uint32_t i, v;
+
+    jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 1, JX_BOUNDS);     /* a hole elsewhere does no harm */
+    i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), i, 0, JX_BOUNDS);
+    i = jb_node(jb, J_ISUBW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0);
+    v = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0), i, o, 0, JX_BOUNDS);
+    jb_check3(jb, J_STORE_ELEM, R_NONE, 0, o, i, jb_undef(jb), 0, JX_BOUNDS);
+    jb_node(jb, J_SHRINK, R_NONE, 0, o, JN_NONE, JN_NONE, 0);
+    return v;
+}
+
+/* `o.pop()` where arrays of numbers of the kind `store` were seen. */
+uint32_t jb_pop_number(JB *jb, uint32_t o, int store)
+{
+    PEdge e[2];
+    uint32_t vals[2], n = 0, t, not = JN_NONE, dom = jb->cur, i, r = o;
+    int effect = jb->effect, dirty = jb->dirty, all = jb->dirty;
+
+    if (jb->inst->fn->fb[jb->pc + 1] & JJ_STORE_VALUES) {
+        not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_STORE_KIND, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0), jb_i32(jb, store), JN_NONE, JCC_EQ), &t);
+        if (jb->g->failed)
+            return o;
+        jb->cur = t;
+    }
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, (uint32_t)store << 1, JX_BOUNDS);
+    jb_check(jb, J_CHECK_END, R_NONE, 0, o, JN_NONE, 1, JX_BOUNDS);
+    i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    jb_check(jb, J_CHECK_BOUNDS, R_NONE, 0, jb_i32(jb, 0), i, 0, JX_BOUNDS);
+    if (!jb->dead) {
+        r = get_number(jb, o, jb_node(jb, J_ISUBW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0), store);
+        jb_node(jb, J_SHRINK, R_NONE, 0, o, JN_NONE, JN_NONE, 0);
+    }
+    if (not == JN_NONE)
+        return r;
+    arm_end(jb, e, vals, &n, r, &all);
+    jb->dead = 0;
+    jb->effect = effect;
+    jb->dirty = dirty;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    jb_enter(jb, not);
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, 0, JX_BOUNDS);
+    if (!jb->dead)
+        r = jb_pop_value(jb, o);
+    arm_end(jb, e, vals, &n, r, &all);
+    jb->dead = 0;
+    if (jb->g->failed || n == 0) {
+        jb->dead = 1;
+        return o;
+    }
+    r = jb_join(jb, dom, e, n, vals);
+    jb->effect = 1;
+    jb->dirty = all;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    return r;
+}
+
+/* `o.push(v)` where arrays of numbers of the kind `store` were seen. An array begins as one of values and becomes one of numbers when it grows: one that has
+   room is stored into here in either form, and the helper does the rest. */
+uint32_t jb_push_number(JB *jb, uint32_t o, uint32_t v, int store)
+{
+    PEdge e[3];
+    uint32_t vals[3], n = 0, t, not, dom = jb->cur, i, r, c[2] = { o, v };
+    int effect = jb->effect, dirty = jb->dirty, all = jb->dirty;
+
+    jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, JJ_ANY_STORE << 1, JX_BOUNDS);
+    not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_STORE_KIND, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0), jb_i32(jb, store), JN_NONE, JCC_EQ), &t);
+    if (jb->g->failed)
+        return o;
+    jb->cur = t;
+    r = store == JJ_PACKED_F64 ? jb_dbl(jb, v) : jb_int(jb, v);
+    if (!jb->dead) {
+        i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+        jb_check(jb, J_GROW, R_NONE, 0, o, i, 1 | (uint32_t)store << 2, JX_BOUNDS);
+        jb->effect = 1;
+        put_number(jb, o, i, r, store == JJ_PACKED_F64 ? TA_F64 : TA_I32);
+        arm_end(jb, e, vals, &n, jb_node(jb, J_IADDW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0), &all);
+    }
+    jb->dead = 0;
+    jb->effect = effect;
+    jb->dirty = dirty;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    jb_enter(jb, not);
+    not = jb_split(jb, jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, jb_node(jb, J_LOAD_ROOM, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0), jb_i32(jb, 0), JN_NONE, JCC_GT), &t);
+    if (jb->g->failed)
+        return o;
+    jb->cur = t;
+    r = jb_tag(jb, v);
+    i = jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, o, JN_NONE, JN_NONE, 0);
+    jb_check(jb, J_GROW, R_NONE, 0, o, i, 1, JX_BOUNDS);
+    jb_check3(jb, J_STORE_ELEM, R_NONE, 0, o, i, r, 0, JX_BOUNDS);
+    jb->effect = 1;
+    arm_end(jb, e, vals, &n, jb_node(jb, J_IADDW, R_I32, JT_INT, i, jb_i32(jb, 1), JN_NONE, 0), &all);
+    jb->dead = 0;
+    jb->effect = effect;
+    jb->dirty = dirty;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    jb_enter(jb, not);
+    arm_end(jb, e, vals, &n, jb_call(jb, J_CALL_H, JH_PUSH, R_TAG, JT_NUM, 2, c), &all);
+    jb->dead = 0;
+    if (jb->g->failed || n == 0) {
+        jb->dead = 1;
+        return o;
+    }
+    r = jb_join(jb, dom, e, n, vals);
+    jb->effect = 1;
+    jb->dirty = all;
+    jb->snap_pre = jb->snap_pos = JN_NONE;
+    return r;
+}
+
 static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
 {
-    uint32_t n, e;
-    int kind = cls != 0 ? ta_kind(jb, jb->g->lay->cls_ta_first + cls - 1) : TA_NONE;
+    uint32_t n;
+    int kind = cls != 0 ? fb_kind(jb, cls) : TA_NONE;
 
     if (cls == 0)
         jb_check(jb, J_CHECK_ARR, R_NONE, 0, o, JN_NONE, never_ran(jb, fb), JX_SHAPE);
     else
-        jb_check(jb, J_CHECK_CLASS, R_NONE, 0, o, JN_NONE, (uint32_t)(jb->g->lay->cls_ta_first + cls - 1), JX_SHAPE);
+        check_fb_class(jb, o, cls);
     if (cls == 0)
         v = jb_tag(jb, v);              /* nothing comes between making room and the store, so that they can be one */
+    if (cls > JJ_FB_PACKED && (fb & JF_OVERFLOW)) {
+        /* once there is room nothing may fail any more: the number is known to fit before */
+        v = kind >= TA_F32 ? jb_dbl(jb, v) : jb_int(jb, v);
+        if (jb->dead)
+            return;
+        jb_check(jb, J_GROW, R_NONE, 0, o, k, (uint32_t)(cls - JJ_FB_PACKED) << 2, JX_BOUNDS);
+        jb->effect = 1;
+        put_number(jb, o, k, v, kind);
+        return;
+    }
     if (cls == 0 && (fb & JF_BOUNDS)) {
         /* anywhere: over a hole or past the end, too */
         jb_check(jb, J_GROW, R_NONE, 0, o, k, 2, JX_SHAPE);
@@ -5378,6 +5631,8 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
     }
     if (kind >= TA_F32) {
         v = jb_dbl(jb, v);
+    } else if (cls > JJ_FB_PACKED) {
+        v = jb_int(jb, v);              /* any other number gives the array another storage */
     } else if (kind == TA_U8C) {
         if (jj_at(jb->g, v)->rep == R_F64 || (fb & JF_FLOAT)) {
             /* rounds to even, and NaN gives 0: FROUND, then the clamp of the saturating conversion */
@@ -5392,13 +5647,7 @@ static void put_in(JB *jb, uint32_t o, uint32_t k, uint32_t v, int cls, int fb)
     }
     if (jb->dead)
         return;
-    e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, o, JN_NONE, JN_NONE, 0);
-    jb_node(jb, J_STORE_TA, R_NONE, 0, e, k, v, (uint32_t)kind);
-    if (!jb->g->failed) {
-        /* the array itself must outlive the pointer into its buffer: aux 1 keeps this use of it */
-        jb_raw(jb, J_CHECK_OBJ, R_OBJ, JT_OBJ, o, JN_NONE, JN_NONE, 1);
-        jj_at(jb->g, jb->g->n.n - 1)->flags |= NF_KNOWN;
-    }
+    put_number(jb, o, k, v, kind);
 }
 
 static uint32_t get_length(JB *jb, uint32_t o, int site)

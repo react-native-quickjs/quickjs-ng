@@ -156,6 +156,10 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_arr_kind = offsetof(JSObject, arr_kind);
 #endif
     l->off_arr_size = offsetof(JSObject, u.array.u1.size);
+#if QJS_PACKED_ARRAYS
+    static_assert(JJ_PACKED_I32 == JS_ARR_KIND_INT32 && JJ_PACKED_F64 == JS_ARR_KIND_FLOAT64, "kinds of storage");
+    l->off_arr_store = offsetof(JSObject, u.array.u1.kind);
+#endif
     l->off_func_props = sizeof(JSObject);
     l->off_home = offsetof(JSObject, u.func.home_object);
     l->off_ctx_array_shape = offsetof(JSContext, array_shape);
@@ -867,9 +871,7 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[Y_CLS_CELL] = 0;
     /* what a class not used yet will have, so that code does not depend on what ran before */
     static_assert(JJ_PLAIN_ROOM_MAX == JS_OBJ_LEARNED_INLINE_MAX, "the room an object is given at most");
-#if !QJS_PACKED_ARRAYS
     static_assert(JJ_ARRAY_EMPTY == JS_YARR_EMPTY, "the room of an empty array");
-#endif
     for (i = 1; i <= JJ_PLAIN_ROOM_MAX; i++) {
         uint32_t c = y_plain_cls(i), bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[y_plain_cap(i)]);
 
@@ -878,7 +880,6 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[c] = arena_block_sizes[bsi];
         l->y_head[c] = (uint64_t)Y_CHUNK_IDX | (uint64_t)bsi << 16 | (uint64_t)JS_PLAIN_GCBYTE() << 24 | (uint64_t)Y_RCB << 32;
     }
-#if !QJS_PACKED_ARRAYS
     for (i = 1; i <= JS_YARR_MAX; i++) {
         uint32_t c = 4 + (uint32_t)i, bsi;
 
@@ -888,7 +889,6 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         l->y_stride[c] = arena_block_sizes[bsi];
         l->y_head[c] = (uint64_t)Y_CHUNK_IDX | (uint64_t)bsi << 16 | (uint64_t)JS_PLAIN_GCBYTE() << 24 | (uint64_t)Y_RCB << 32;
     }
-#endif
     {
 #if QJS_HEAD8
         JSObjHead h = { .word = JS_HEAD_OBJECT };

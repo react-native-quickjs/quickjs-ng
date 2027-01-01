@@ -4440,13 +4440,16 @@ static void emit_store(L *l, uint32_t n)
 
 /* Room for one more element of the array `a` at its end, `b`; `t` is free. To `ex` when the element is there already, to `ok` when that is for the
    engine to do; goes on at `ex`. `how`: 1, the array's length is its number of elements; 2, an element that is a hole goes to the engine.
-   With `val`, a value without a count, that one is stored, and it goes on at `end` behind the store. */
+   With `val`, a value without a count, that one is stored, and it goes on at `end` behind the store. From bit 2 on `how` has the kind of a
+   storage of numbers: the new element is written by the store behind this. */
 static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, uint32_t ex, uint32_t val, uint32_t end)
 {
     JAsm *A = &l->A;
     const JJLayout *lay = l->lay;
     uint32_t bad = val != JN_NONE ? lay->flags_event : 0;
+    const uint32_t kind = how >> 2;
 
+    how &= 3;
     ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
     ja_cmp(A, 0, b, JR_S0);
     if (how == 2) {
@@ -4496,6 +4499,10 @@ static void append_fast(L *l, int a, int b, int t, uint32_t how, uint32_t ok, ui
         ja_opi(A, JA_ADD, 0, JR_S1, b, 1);
     }
     ja_st(A, JSZ_32, JR_S1, a, lay->off_arr_count);
+    if (kind != 0) {
+        ja_bind(A, ex);
+        return;
+    }
     ob_elems(l, t, a);
     if (val != JN_NONE) {
         ja_stx(A, JSZ_64, gp(l, val, JR_S1), t, b);
@@ -5193,10 +5200,20 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_jcc(A, JCC_NE, in);
         ob_test_fast(l, arr);
         ja_jcc(A, JCC_EQ, in);
-        ob_kind(l, JR_S1, arr);
-        ja_opi(A, JA_AND, 0, JR_S1, JR_S1, 0x3f);
-        ja_cmpi(A, 0, JR_S1, 0);
-        ja_jcc(A, JCC_NE, in);
+        if (lay->off_arr_store != 0) {
+            uint32_t values = ja_label(A);
+
+            ja_testi(A, JSZ_8, arr, lay->off_fast_byte, lay->holey_mask);
+            ja_jcc(A, JCC_EQ, values);
+            ja_cmpmi32(A, arr, lay->off_arr_store, 0);
+            ja_jcc(A, JCC_NE, in);
+            ja_bind(A, values);
+        } else {
+            ob_kind(l, JR_S1, arr);
+            ja_opi(A, JA_AND, 0, JR_S1, JR_S1, 0x3f);
+            ja_cmpi(A, 0, JR_S1, 0);
+            ja_jcc(A, JCC_NE, in);
+        }
         ja_ld(A, JSZ_32, ix, JR_S0, lay->off_ctl_pc);
         ja_ld(A, JSZ_32, JR_S1, arr, lay->off_arr_count);
         ja_cmp(A, 0, ix, JR_S1);
@@ -5495,8 +5512,30 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_jcc(A, JCC_AE, ex);
         break;
     case J_CHECK_ARR:
-        ob_is_array(l, gp(l, x->in[0], JR_S0));
-        ja_jcc(A, JCC_NE, ex);
+        ob_is_array(l, gp(l, x->in[0], JR_S0), x->aux >> 1 == JJ_ANY_STORE ? 2 : x->aux > 1);
+        if (lay->off_arr_store == 0) {
+            ja_jcc(A, JCC_NE, ex);
+        } else if (x->aux >> 1 == JJ_ANY_STORE) {
+            ja_jcc(A, JCC_NE, ex);
+        } else if (x->aux > 1) {
+            ja_jcc(A, JCC_NE, ex);
+            a = gp(l, x->in[0], JR_S0);
+            ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_store);
+            ja_cmpi(A, 0, JR_S0, (int32_t)(x->aux >> 1));
+            ja_jcc(A, JCC_NE, ex);
+        } else {
+            uint32_t ok = ja_label(A);
+
+            /* one without holes, as most are, passes with one comparison; the other may have holes or another storage */
+            ja_jcc(A, JCC_EQ, ok);
+            ob_is_array(l, gp(l, x->in[0], JR_S0), 1);
+            ja_jcc(A, JCC_NE, ex);
+            a = gp(l, x->in[0], JR_S0);
+            ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_store);
+            ja_cmpi(A, 0, JR_S0, 0);
+            ja_jcc(A, JCC_NE, ex);
+            ja_bind(A, ok);
+        }
         break;
     case J_CHECK_PLAIN: {
         const uint32_t room = x->aux & ~JJ_NO_ROOM;
@@ -6384,6 +6423,39 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ja_jcc(A, JCC_EQ, ex);
         gput(l, n, d);
         break;
+    case J_LOAD_ROOM: {
+        uint32_t not = ja_label(A);
+
+        a = gp(l, x->in[0], JR_S0);
+        ob_flags(l, JR_S1, a);
+        ja_opi(A, JA_AND, 0, JR_S1, JR_S1, lay->holey_mask);
+        ja_opi(A, JA_XOR, 0, JR_S1, JR_S1, lay->holey_mask);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_EQ, not);
+        ja_ld(A, JSZ_32, JR_S1, a, lay->off_arr_size);
+        ja_ld(A, JSZ_32, JR_S0, a, lay->off_arr_count);
+        ja_op(A, JA_SUB, 0, JR_S1, JR_S1, JR_S0);
+        ja_bind(A, not);
+        d = gdst(l, n, JR_S0);
+        ja_mov(A, d, JR_S1);
+        gput(l, n, d);
+        break;
+    }
+    case J_LOAD_STORE_KIND: {
+        uint32_t not = ja_label(A);
+
+        a = gp(l, x->in[0], JR_S0);
+        ob_flags(l, JR_S1, a);
+        ja_opi(A, JA_AND, 0, JR_S1, JR_S1, lay->holey_mask);
+        ja_cmpi(A, 0, JR_S1, 0);
+        ja_jcc(A, JCC_EQ, not);
+        ja_ld(A, JSZ_32, JR_S1, a, lay->off_arr_store);
+        ja_bind(A, not);
+        d = gdst(l, n, JR_S0);
+        ja_mov(A, d, JR_S1);
+        gput(l, n, d);
+        break;
+    }
     case J_LOAD_CLASS:
         a = gp(l, x->in[0], JR_S0);
         d = gdst(l, n, JR_S0);
@@ -6912,7 +6984,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         }
         gp(l, x->in[0], a);
         gp(l, x->in[1], b);
-        v = x->aux != 1 ? grown_value(l, n) : JN_NONE;
+        v = x->aux != 1 && x->aux < 4 ? grown_value(l, n) : JN_NONE;
         append_fast(l, a, b, t, x->aux, ok, ex, v, l->grown);
         break;
     }
@@ -8413,7 +8485,7 @@ const uint8_t *jj_shared(JJArena *a, const JJLayout *lay, uint32_t key, uint32_t
 {
     L *l = jj_alloc(a, sizeof(*l));
     LShared h;
-    int r[3], k, i, kind = (int)(key >> 24), num = key >> 12 & 3, n = kind == JSK_SEQ || (kind >= JSK_CALL && kind != JSK_CHARCODE) ? 0 : kind == JSK_TRUTHY ? 1 : kind == JSK_STORE_ELEM ? 3 : 2;
+    int r[3], k, i, kind = (int)(key >> 24), num = JSK_NUM(key), n = kind == JSK_SEQ || (kind >= JSK_CALL && kind != JSK_CHARCODE) ? 0 : kind == JSK_TRUTHY ? 1 : kind == JSK_STORE_ELEM ? 3 : 2;
     uint32_t word = (key & 0xfff) | (key >> 14 & 1 ? JK_FP : 0) | JK_AUX(num), set = ALL_GPR;
 
     if (l == NULL || (l->g = jj_alloc(a, sizeof(*l->g))) == NULL || (l->A.buf = jj_alloc_raw(a, l->A.cap = 2048)) == NULL)

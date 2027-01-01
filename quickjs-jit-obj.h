@@ -234,40 +234,42 @@ static void ob_has_length(L *l, int o)
 
 /* Whether the object is an array with elements of the usual kind: the condition EQ. The class, the array's kind (without the top two bits, which mark an
    object of the nursery and one that outlived it) and the fast bit are in one word. */
-static void ob_is_array(L *l, int o)
+/* odd 0: one that holds values, and no holes where holes are told apart (off_arr_store); 1: one marked with holey_mask; 2: either. EQ: it is. */
+static void ob_is_array(L *l, int o, int odd)
 {
     OB(l);
     int up = 8 * (lay->off_class - lay->off_flags);
+    uint32_t mask = lay->fast_mask | (lay->off_arr_store != 0 && odd != 2 ? lay->holey_mask : 0u), want = lay->fast_mask | (odd == 1 ? lay->holey_mask : 0u);
 
     if (lay->one_head) {
         uint32_t ok = ja_label(A);
 
 #if JJ_X64
         if (!l->g->in->link) {
-            ja_cmpmi32(A, o, lay->off_shape, (int32_t)lay->arr_head);
+            ja_cmpmi32(A, o, lay->off_shape, (int32_t)(lay->arr_head | (odd == 1 ? lay->holey_mask : 0u)));
             ja_jcc(A, JCC_EQ, ok);
         }
 #endif
         ja_ld(A, JSZ_32, JR_S0, o, lay->off_shape);
         ja_opi(A, JA_AND, 0, JR_S1, JR_S0, (int32_t)lay->shape_mask);
-        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, lay->fast_mask);
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)mask);
         ja_ld(A, JSZ_16, JR_S1, JR_S1, lay->off_class);
         ja_opi(A, JA_SHL, 0, JR_S1, JR_S1, 8);
         ja_op(A, JA_OR, 0, JR_S0, JR_S0, JR_S1);
-        ja_cmpi(A, 0, JR_S0, (int32_t)((uint32_t)lay->cls_array << 8 | lay->fast_mask));
+        ja_cmpi(A, 0, JR_S0, (int32_t)((uint32_t)lay->cls_array << 8 | want));
         ja_bind(A, ok);
         return;
     }
     if (lay->small_head) {
         ja_ld(A, JSZ_16, JR_S0, o, lay->off_flags);
-        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)(OB_IS_ARRAY | lay->fast_mask));
-        ja_cmpi(A, 0, JR_S0, (int32_t)(OB_IS_ARRAY | lay->fast_mask));
+        ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)(OB_IS_ARRAY | mask));
+        ja_cmpi(A, 0, JR_S0, (int32_t)(OB_IS_ARRAY | want));
         return;
     }
     ja_ld(A, JSZ_64, JR_S0, o, lay->off_flags);
-    ja_movi(A, JR_S1, (uint64_t)0xffff << up | (uint64_t)0x3f << (8 * (lay->off_arr_kind - lay->off_flags)) | lay->fast_mask);
+    ja_movi(A, JR_S1, (uint64_t)0xffff << up | (uint64_t)0x3f << (8 * (lay->off_arr_kind - lay->off_flags)) | mask);
     ja_op(A, JA_AND, 1, JR_S0, JR_S0, JR_S1);
-    cmp_const(l, JR_S0, (uint64_t)lay->cls_array << up | lay->fast_mask, K_NUMBER);
+    cmp_const(l, JR_S0, (uint64_t)lay->cls_array << up | want, K_NUMBER);
 }
 
 /* The byte of the header with the mark of an object that waits for the collector */

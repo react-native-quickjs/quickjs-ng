@@ -202,6 +202,7 @@ typedef struct JSJitFn {
     uint32_t failed[JIT_MAX_FAILED];/* loops it gave up on */
     uint32_t ticks;
     uint32_t taught;                /* JSJit.ntaught when fb2 last grew */
+    uint32_t widened;               /* ... when a site's arrays of ints last became arrays of doubles */
     uint32_t seen, quiet, budget;   /* instructions profiled, since the last news, and at most */
     uint32_t nins;
     uint32_t *cnt;                  /* for a file: how often each block ran, by its first instruction; ~0 elsewhere (JJFn.cnt) */
@@ -1036,7 +1037,7 @@ static JSObject *jit_plain_array(JSContext *ctx, JSValue v)
     if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
         return NULL;
     p = JS_VALUE_GET_OBJ(v);
-    if (JS_CLASS(p) != JS_CLASS_ARRAY || JS_SHAPE(p) != ctx->array_shape || !JO_W(p)->fast_array || JO_W(p)->holey || !JS_ARR_GENERIC(p) || p == ap ||
+    if (JS_CLASS(p) != JS_CLASS_ARRAY || JS_SHAPE(p) != ctx->array_shape || !JO_W(p)->fast_array || JS_HOLEY(p) || !JS_ARR_GENERIC(p) || p == ap ||
         JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT || (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != p->u.array.count)
         return NULL;
     if (unlikely(rt->arr_same[0] != ap)) {
@@ -2176,7 +2177,7 @@ static JSValue js_jit_reflect_construct(JSContext *ctx, JSValueConst func, JSVal
     b = co->u.func.function_bytecode;
     p = JS_VALUE_GET_OBJ(args);
     if (b->is_derived_class_constructor || !js_jit_new_enters(b) || b->realm != ctx || b->jit_opt == NULL || js_jit_deep(ctx->rt) ||
-        !(JS_CLASS(p) == JS_CLASS_ARRAY || JS_CLASS(p) == JS_CLASS_ARGUMENTS) || !JO_W(p)->fast_array || JO_W(p)->holey || !JS_ARR_GENERIC(p) ||
+        !(JS_CLASS(p) == JS_CLASS_ARRAY || JS_CLASS(p) == JS_CLASS_ARGUMENTS) || !JO_W(p)->fast_array || JS_HOLEY(p) || !JS_ARR_GENERIC(p) ||
         (n = p->u.array.count) > countof(v) || JS_SHAPE(p)->prop_count == 0 || get_shape_prop(JS_SHAPE(p))[0].atom != JS_ATOM_length ||
         (get_shape_prop(JS_SHAPE(p))[0].flags & JS_PROP_TMASK) != 0 || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT ||
         (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n || ctx->interrupt_counter <= 1)
@@ -2342,10 +2343,10 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
 
             for (j = 0; j < vo[i]->n; j++)
                 u[j] = js_dup(ST_VAL(x, x->co->words[vo[i]->first + j]));
-            if (vo[i]->shape == JV_ARRAY) {
+            if (vo[i]->shape == JV_ARRAY && js_array_ensure_generic(ctx, p) == 0) {
                 if (vo[i]->n != 0)
                     memcpy(JS_ARR_VALS(p), u, vo[i]->n * sizeof(u[0]));
-            } else if (js_fields_init(ctx, p, u, vo[i]->n)) {
+            } else if (vo[i]->shape == JV_ARRAY || js_fields_init(ctx, p, u, vo[i]->n)) {
                 while (j > 0)
                     JS_FreeValue(ctx, u[--j]);
                 return -1;
@@ -3863,7 +3864,7 @@ static void jit_log_val(JSRuntime *rt, FILE *f, JSValue v)
         {
             uint32_t n = JO_W(p)->fast_array ? p->u.array.count : 0, i;
 
-            fprintf(f, "array(%" PRIx64 "):%s%s:%u:", *(uint64_t *)((char *)p + 16), JO_W(p)->fast_array ? "fast" : "slow", JO_W(p)->holey ? "+holes" : "", n);
+            fprintf(f, "array(%" PRIx64 "):%s%s:%u:", *(uint64_t *)((char *)p + 16), JO_W(p)->fast_array ? "fast" : "slow", JS_HOLEY(p) ? "+holes" : "", n);
             for (i = 0; i < n && i < 4 && JS_ARR_GENERIC(p); i++)
                 fprintf(f, "%s%d", i ? "," : "", JS_VALUE_GET_TAG(JS_ARR_VALS_RD(p)[i]));
         }
@@ -4051,7 +4052,9 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
             }
         }
         if (e->reason == JX_HOIST) {
-            jf->fb[pc] |= JF_HOIST;
+            /* code from before the arrays here got another storage says nothing about the next */
+            if (co->born >= jf->widened)
+                jf->fb[pc] |= JF_HOIST;
         } else if (e->reason == JX_HOIST2) {
             jf->fb[(uint32_t)b->regvm_len + 2 + pc] |= 4;
         } else if (e->reason == JX_LOOP || e->reason == JX_LOOP2) {

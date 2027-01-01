@@ -335,7 +335,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
         more = jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a[2], jb_node(jb, J_STR_LEN, R_I32, JT_INT, a[0], JN_NONE, JN_NONE, 0), JN_NONE, JCC_LT);
         r = idx = und;
     } else if (arr) {
-        jb_check(jb, J_CHECK_ARR, R_NONE, 0, a[0], JN_NONE, 0, JX_SHAPE);
+        jb_check(jb, J_CHECK_ARR, R_NONE, 0, a[0], JN_NONE, jb_saw_numbers(jb) != 0 ? JJ_ANY_STORE << 1 : 0, JX_SHAPE);
         more = jb_node(jb, J_ICMP, R_BOOL, JT_BOOL, a[2], jb_node(jb, J_LOAD_COUNT, R_I32, JT_INT, a[0], JN_NONE, JN_NONE, 0), JN_NONE, JCC_LT);
         r = idx = und;
     } else if (pair) {
@@ -383,7 +383,7 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     jb->cur = no;
     if (arr)
         /* the length says when a loop ends, and it may be more than the array has elements: the engine goes on then */
-        jb_check(jb, J_CHECK_END, R_NONE, 0, a[0], JN_NONE, 0, JX_BOUNDS);
+        jb_check(jb, J_CHECK_END, R_NONE, 0, a[0], JN_NONE, jb_saw_numbers(jb) != 0, JX_BOUNDS);
     in->env[w] = in->env[at] = in->env[w + 2] = und;
     in->env[w + 3] = jb_bool(jb, 1);
     if (!arr && !str)
@@ -394,9 +394,12 @@ static void iter_step(JB *jb, Inst *in, const JIns *s)
     jb->dirty = dirty;
     jb_enter(jb, yes);
     if (arr) {
-        uint32_t e = jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, a[0], JN_NONE, JN_NONE, 0);
+        int store = jb_saw_numbers(jb);
 
-        r = jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, e, a[2], a[0], 0, JX_BOUNDS);
+        r = store != 0 ? jb_any_element(jb, a[0], a[2], store) :
+            jb_check3(jb, J_LOAD_ELEM, R_TAG, JT_ANY, jb_node(jb, J_LOAD_ELEMS, R_PTR, 0, a[0], JN_NONE, JN_NONE, 0), a[2], a[0], 0, JX_BOUNDS);
+        if (jb->dead || g->failed)
+            return;
         idx = jb_node(jb, J_IADDW, R_I32, JT_INT, a[2], jb_i32(jb, 1), JN_NONE, 0);
         jj_at(g, idx)->flags |= NF_NONNEG;
     } else if (str && (fb & JF_OVERFLOW)) {

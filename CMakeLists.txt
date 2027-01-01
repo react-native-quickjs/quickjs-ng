@@ -360,6 +360,10 @@ xoption(QJS_FIELD4 "Ordinary objects with fields of 4 bytes where all their valu
 if(QJS_FIELD4)
     target_compile_definitions(qjs PUBLIC QJS_FIELD4=1)
 endif()
+xoption(QJS_PACKED_ARRAYS "Arrays of numbers keep them as int32 or double (64-bit)" OFF)
+if(QJS_PACKED_ARRAYS)
+    target_compile_definitions(qjs PUBLIC QJS_PACKED_ARRAYS=1)
+endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 # The interpreter: the register VM with values of one word, which is the fastest, wherever the compiler and the processor can have it, and the stack VM
 # elsewhere. What CMAKE_C_FLAGS says of QJS_REGVM is kept as it is, and then nothing is chosen here.
