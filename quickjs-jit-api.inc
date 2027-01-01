@@ -563,7 +563,7 @@ static void js_jit_context_init(JSContext *ctx)
     ctx->jit_keep[JSK_SEQ] = (const void *)jit_k_seq;
     ctx->jit_keep[JSK_NOTE] = (const void *)jit_k_note;
     ctx->jit_keep[JSK_YOUNG] = ctx->rt->nursery != NULL ? ctx->rt->nursery->cls : NULL;
-    ctx->jit_keep[JSK_HELPERS] = ctx->rt->jit->helper;
+    ctx->jit_keep[JSK_HELPERS] = ctx->rt->jit != NULL ? ctx->rt->jit->helper : NULL;  /* without memory for the JIT nothing is compiled */
     ctx->jit_ptr = 0xffffffffffffu;
     ctx->jit_exc = JJ_EXCEPTION;
     ctx->jit_undef = JJ_UNDEFINED;
