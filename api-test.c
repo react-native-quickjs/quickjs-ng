@@ -5660,6 +5660,7 @@ static void names_from_slices(void)
     JS_FreeRuntime(rt);
 }
 
+#if defined(QJS_JIT) && QJS_JIT
 /* What compiled code hands to the interpreter when it throws has a parameter that was set to undefined. */
 static void parameter_set_to_undefined(void)
 {
@@ -5701,6 +5702,7 @@ static void captured_parameter_when_leaving(void)
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
 }
+#endif
 
 #if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
 typedef struct { size_t held, code, in_use, most; int reserved, no_code; } JITHost;
@@ -5964,8 +5966,10 @@ int main(void)
     jit_objects_without_a_nursery();
 #endif
     names_from_slices();
+#if defined(QJS_JIT) && QJS_JIT
     parameter_set_to_undefined();
     captured_parameter_when_leaving();
+#endif
 #if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
     jit_memory_of_the_host();
     jit_compiles_within_the_limit();
