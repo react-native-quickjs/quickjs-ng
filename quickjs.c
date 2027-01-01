@@ -6086,12 +6086,19 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
     int n_blocks, block_size, size, i;
 
     block_size = arena_block_sizes[block_size_idx];
-    /* the first four are small: a small program has few blocks of most sizes. 16 bytes less, so that one still
-       fits a size class of the allocator together with what that adds */
+    /* the first four are small: a small program has few blocks of most sizes */
     list = &rt->arena_state.arena_list[block_size_idx];
     for (i = 0, el = list->next; i < 4 && el != list; i++)
         el = el->next;
-    size = (JS_ARENA_SIZE >> (2 - i / 2)) - 16;
+    size = JS_ARENA_SIZE >> (2 - i / 2);
+#if JS_ARENA_REGIONS
+    if (rt->arena_state.regions_on && rt->arena_state.n_plain >= JS_REGION_AFTER)
+        size = JS_ARENA_SIZE;           /* a place in a region is as large in any case */
+#endif
+    /* 16 bytes less where a host gives the memory, so that one still fits a size class of its allocator together with what that adds. Elsewhere that would
+       only cost the last block of the sizes that fill an arena: one of 7 of 576 bytes. */
+    if (rt->mf.js_malloc != js_def_malloc)
+        size -= 16;
     n_blocks = (size - (int)sizeof(JSArena)) / block_size;
     if (!gcb_room(rt))
         return NULL;
@@ -22541,6 +22548,16 @@ static void js_free_source_text(JSRuntime *rt, JSSourceText *t)
             t->free_buf(rt, t->free_buf_opaque, (const uint8_t *)t->buf);
         js_free_rt(rt, t);
     }
+}
+
+/* Would copies of what the functions that point into the text need take less? Not where a script has it in any case. */
+static inline bool js_text_sparse(const JSSourceText *t)
+{
+    return t->used < t->len / 2
+#if QJS_EMBED || JS_ENABLE_DEBUGGER
+        && !t->kept
+#endif
+        ;
 }
 
 /* Does the text stay whatever becomes of the functions that point into it? It is that of a file of which others are still to be read. */
@@ -106450,11 +106467,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         JSSourceText *t = b->source_text;
 
         t->used -= b->source_len;
-        if (t->used < t->len / 2
-#if QJS_EMBED || JS_ENABLE_DEBUGGER
-            && !t->kept
-#endif
-            )
+        if (js_text_sparse(t))
             t->sparse = rt->source_text_sparse = true;
         js_free_source_text(rt, t);
     } else
@@ -114385,7 +114398,7 @@ static void js_lazy_source_read(JSRuntime *rt, JSLazySource *src)
         JSSourceText *t = src->file_text;
 
         /* js_unshare_source_texts passed it over so far */
-        if (src->unread == 1 && t && t->used < t->len / 2)
+        if (src->unread == 1 && t && js_text_sparse(t))
             t->sparse = rt->source_text_sparse = true;
 #endif
         return;
