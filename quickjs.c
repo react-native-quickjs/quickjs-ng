@@ -148180,13 +148180,39 @@ static void js_weakref_finalizer(JSRuntime *rt, JSValueConst val)
 }
 
 #if QJS_HEAD8
-/* There is no flag for it: an object can be in the list more than once. */
+/* There is no flag for it: an object can be in the list more than once, until the list is full (js_kept_once). */
 static bool js_kept_lately(const JSRuntime *rt, const JSObject *p)
 {
     for (int i = rt->kept_count; i > 0 && i > rt->kept_count - 16; i--)
         if (JS_VALUE_GET_TAG(rt->kept_targets[i - 1]) == JS_TAG_OBJECT && JS_VALUE_GET_PTR(rt->kept_targets[i - 1]) == p)
             return true;
     return false;
+}
+#endif
+
+#if QJS_HEAD8
+static int js_kept_cmp(const void *a, const void *b, void *opaque)
+{
+    const uint64_t x = (uintptr_t)JS_VALUE_GET_PTR(*(const JSValue *)a), y = (uintptr_t)JS_VALUE_GET_PTR(*(const JSValue *)b);
+
+    (void)opaque;
+    return x < y ? -1 : x > y;
+}
+/* The list is full: each target stays in it once. Returns whether that made room enough not to ask for this again soon. */
+static no_inline bool js_kept_once(JSRuntime *rt)
+{
+    JSValue *tab = rt->kept_targets;
+    int i, k = 0, n = rt->kept_count;
+
+    rqsort(tab, n, sizeof(*tab), js_kept_cmp, NULL);
+    for (i = 0; i < n; i++) {
+        if (k != 0 && JS_VALUE_GET_PTR(tab[k - 1]) == JS_VALUE_GET_PTR(tab[i]))
+            JS_FreeValueRT(rt, tab[i]);         /* never the last reference */
+        else
+            tab[k++] = tab[i];
+    }
+    rt->kept_count = k;
+    return k <= rt->kept_size - rt->kept_size / 4;
 }
 #endif
 
@@ -148206,6 +148232,11 @@ static int js_keep_target(JSContext *ctx, JSValueConst target)
                 return 0;
         }
     }
+#if QJS_HEAD8
+    if (rt->kept_count == rt->kept_size && rt->kept_count >= 64 && !js_kept_once(rt) &&
+        js_resize_array(ctx, (void **)&rt->kept_targets, sizeof(rt->kept_targets[0]), &rt->kept_size, rt->kept_size + 1))
+        return -1;
+#endif
     if (js_resize_array(ctx, (void **)&rt->kept_targets, sizeof(rt->kept_targets[0]), &rt->kept_size, rt->kept_count + 1))
         return -1;
     rt->kept_targets[rt->kept_count++] = js_dup(target);
