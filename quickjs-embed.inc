@@ -251,11 +251,13 @@ static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned 
     if (!sh)
         return NULL;
     js_trigger_gc(ctx->rt, body);
-    p = js_gc_mallocz(ctx, body + sh->room * sizeof(JSProperty));
+    p = js_obj_malloc(ctx, body + sh->room * sizeof(JSProperty));
     if (!p) {
         js_free_shape(ctx->rt, sh);
         return NULL;
     }
+    memset(p, 0, body + sh->room * sizeof(JSProperty));
+    JS_HEAD_CLEAR(p);
     JS_SET_CLASS(p, class_id);
     JS_SET_EXTENSIBLE(p, 1);
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
