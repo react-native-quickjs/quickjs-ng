@@ -582,7 +582,11 @@ typedef struct JSMallocState {
    of its shape, and the room for properties follows from the size of its block. There is no place then for the kind of a packed array, hosts of QJS_EMBED know
    the other layout, and with AddressSanitizer a block does not know its size. */
 #ifndef QJS_SHAPE32
+#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX && !QJS_PACKED_ARRAYS && !QJS_EMBED && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC)
+#define QJS_SHAPE32 1
+#else
 #define QJS_SHAPE32 0
+#endif
 #endif
 #ifndef QJS_SMALL_HEAD
 #define QJS_SMALL_HEAD QJS_SHAPE32
