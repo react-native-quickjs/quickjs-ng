@@ -5515,6 +5515,30 @@ static void js_gc_near_limit(JSRuntime *rt, size_t size)
         rt->malloc_gc_threshold = size < last ? last : js_gc_limit_half(size, limit);
 }
 
+/* What the external memory has grown by since the last collection. */
+static inline size_t js_gc_external_grown(JSRuntime *rt)
+{
+#if QJS_EMBED
+    int64_t grown = rt->embed.external - rt->embed.external_then;
+
+    return grown > 0 ? (size_t)grown : 0;
+#else
+    return 0;
+#endif
+}
+
+/* Whether that and the heap's growth ask for a collection. A reconcile frees none of the former. */
+static inline bool js_gc_external_due(JSRuntime *rt, size_t size)
+{
+#if QJS_EMBED
+    size_t grown = js_gc_external_grown(rt);
+
+    return grown != 0 && rt->malloc_state.malloc_size + size + grown > rt->malloc_gc_threshold + rt->embed.external_taken;
+#else
+    return false;
+#endif
+}
+
 static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
 {
     size_t limit = rt->malloc_state.malloc_limit;
@@ -5522,6 +5546,7 @@ static void js_gc_rearm_pace(JSRuntime *rt, size_t before, size_t after)
     js_gc_rearm_pace0(rt, before, after);
 #if QJS_EMBED
     rt->embed.external_taken = 0;
+    rt->embed.external_then = rt->embed.external;
 #endif
     {
         size_t cap = GC_YOUNG_STEP << rt->gc_cyc_empty_streak;
@@ -5633,7 +5658,7 @@ static inline __attribute__((always_inline)) void js_trigger_gc_now(JSRuntime *r
                 (rt->zct_len != 0 || rt->zct_nobj != 0)) {
                 js_drc_reconcile_some(rt, rt->gcp.slice * 3);
                 if (rt->malloc_state.malloc_size + size <=
-                    rt->malloc_gc_threshold) {
+                    rt->malloc_gc_threshold && !js_gc_external_due(rt, size)) {
                     /* A reconcile is not a collection: the threshold stays where the last collection put it (its result plus the growth step).
                        Moving it up with the heap, as every rearm did, made it follow the uncollected cyclic garbage and never be reached. */
                     GC_STAT_COUNT(gc_trig[1]);
@@ -22759,7 +22784,7 @@ static bool js_gc_admit(JSRuntime *rt)
     size_t size = rt->malloc_state.malloc_size, window;
     uint64_t est, budget;
 
-    if (rt->gc_yield_ok)
+    if (rt->gc_yield_ok || js_gc_external_grown(rt) > size)     /* then as much as it looks at may go elsewhere */
         return true;
     if (off < 0)
         off = js_env("QJS_GC_NOADMIT") != NULL;

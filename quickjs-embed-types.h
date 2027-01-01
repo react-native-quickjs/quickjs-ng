@@ -128,6 +128,7 @@ typedef struct JSEmbedRT {
     QJSGlobalNameHook *global_name;
     int64_t external;
     size_t external_taken; /* by how much external memory has brought the next collection forward */
+    int64_t external_then; /* `external` at the last collection, or the least since */
     int64_t buffer_bytes; /* in the stores that the engine made; malloc_size has them too */
     uint32_t hash_seed;
     /* blocks of small stores that wait for the next buffer, by size: js_store_drop */
