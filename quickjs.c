@@ -20373,13 +20373,17 @@ static void y_collect(JSRuntime *rt)
 #endif
 }
 
-/* Frees what gc_wait had no memory to note. All else that waited is freed, so what still has the mark is one of these. */
+/* Frees what gc_wait had no memory to note. All else that waited is freed, so what still has the mark is one of these: those that wait for a later
+   piece are without it meanwhile. */
 static no_inline void gc_free_lost(JSRuntime *rt)
 {
     JSGCObjectHeader *p;
+    uint32_t i, n = 0;
 
     rt->zero_lost = false;
     rt->gc_phase = JS_GC_PHASE_DECREF;
+    for (; n < rt->gcp.dying.n; n++)
+        JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[n], 0);
     GC_EACH(rt, p) {
         if (!JS_GC_IN_ZCT(p) || JS_GC_ENROLLED(p))
             continue;
@@ -20387,7 +20391,11 @@ static no_inline void gc_free_lost(JSRuntime *rt)
             free_gc_object(rt, p);
         else
             JS_SET_GC_IN_ZCT(p, 0);
+        for (; n < rt->gcp.dying.n; n++)        /* what died with it */
+            JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[n], 0);
     }
+    for (i = 0; i < n; i++)
+        JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[i], 1);
     rt->gc_phase = JS_GC_PHASE_NONE;
     if (rt->zero.n != 0)
         free_zero_refcount(rt);
