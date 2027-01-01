@@ -2297,7 +2297,7 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
     const uint8_t *locals;
     JWIFn *f = NULL;
     JTCtl *c;
-    JT ws, *w = &ws;
+    JT ws, *w = &ws, kept = { 0 };     /* kept: the large arrays of the first time, for the second */
     int wide;
 
     jw_memory_as(m);
@@ -2305,6 +2305,9 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
         memset(w, 0, sizeof(*w));
         w->m = m;
         w->wide = (uint8_t)wide;
+        w->c = kept.c, w->cap = kept.cap;
+        w->st = kept.st, w->capst = kept.capst;
+        w->ctl = kept.ctl, w->capctl = kept.capctl;
         w->p = m->bytes + b->off;
         w->cmpat = w->undo = NOWHERE;
         jt_forget(w);
@@ -2375,6 +2378,10 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
         if (!w->oom && !w->again) {
             size_t code = sizeof(*f) + w->n * sizeof(*w->c), tries = w->ntries * sizeof(*w->tries);
 
+            jw_free(w->st);             /* they can be larger than the code */
+            jw_free(w->ctl);
+            w->st = NULL;
+            w->ctl = NULL;
             f = jw_malloc(code + tries + w->nclauses * sizeof(*w->clauses));
 #if JW_TEST_ENV
             if (probe == NULL)
@@ -2404,14 +2411,15 @@ static JWIFn *jw_translate(const JWModule *m, uint32_t i, JWProbe *probe)
         }
 done:
         jw_free(w->lslot);
-        jw_free(w->c);
-        jw_free(w->st);
-        jw_free(w->ctl);
         jw_free(w->tries);
         jw_free(w->clauses);
         jw_free(w->marks);
+        kept = *w;
         if (!w->again)
             break;
     }
+    jw_free(kept.c);
+    jw_free(kept.st);
+    jw_free(kept.ctl);
     return f;
 }
