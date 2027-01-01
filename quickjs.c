@@ -89182,10 +89182,10 @@ struct JSLowerBlock {
     uint64_t data[];
 };
 
-static __attribute__((noinline)) bool lower_scratch_grow(JSContext *ctx)
+static __attribute__((noinline)) bool lower_scratch_grow(JSContext *ctx, size_t need)
 {
     JSRuntime *rt = ctx->rt;
-    size_t size = rt->lower_block == NULL ? LOWER_SCRATCH_FIRST : LOWER_SCRATCH_SIZE;
+    size_t size = rt->lower_block == NULL && need <= LOWER_SCRATCH_FIRST - sizeof(struct JSLowerBlock) ? LOWER_SCRATCH_FIRST : LOWER_SCRATCH_SIZE;
     struct JSLowerBlock *b = js_malloc(ctx, size);
 
     if (!b)
@@ -89220,7 +89220,7 @@ static no_inline void *lower_malloc(JSContext *ctx, size_t size)
     if (unlikely(size > LOWER_LARGE))
         return lower_malloc_large(ctx, size);
     if (unlikely(rt->lower_block == NULL || (size_t)(rt->lower_block->end - rt->lower_ptr) < size + 8)) {
-        if (!lower_scratch_grow(ctx))
+        if (!lower_scratch_grow(ctx, size + 8))
             return NULL;
     }
     p = rt->lower_ptr + 8;
