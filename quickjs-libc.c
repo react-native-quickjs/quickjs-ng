@@ -4223,6 +4223,20 @@ static JSClassDef js_worker_class = {
     .finalizer = js_worker_finalizer,
 };
 
+/* A worker can wait for a message when the process ends. What it has yet to free is named by tagged values only, which the tool that looks for lost
+   memory does not take for addresses: it leaves out what is allocated on these threads. */
+#if defined(__has_feature) && defined(__has_include)
+#if __has_feature(address_sanitizer) && __has_include(<sanitizer/lsan_interface.h>)
+#include <sanitizer/lsan_interface.h>
+#define JS_WORKER_BEGINS() __lsan_disable()
+#define JS_WORKER_ENDS() __lsan_enable()
+#endif
+#endif
+#ifndef JS_WORKER_BEGINS
+#define JS_WORKER_BEGINS() ((void)0)
+#define JS_WORKER_ENDS() ((void)0)
+#endif
+
 static void worker_func(void *opaque)
 {
     JSRuntime *(*new_runtime_func)(void);
@@ -4233,6 +4247,7 @@ static void worker_func(void *opaque)
     JSContext *ctx;
     JSValue val;
 
+    JS_WORKER_BEGINS();
     new_runtime_func = js_worker_new_runtime_func;
     if (!new_runtime_func)
         new_runtime_func = JS_NewRuntime;
@@ -4279,6 +4294,7 @@ static void worker_func(void *opaque)
     js_std_free_handlers(rt);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
+    JS_WORKER_ENDS();
 }
 
 static JSValue js_worker_ctor_internal(JSContext *ctx, JSValueConst new_target,

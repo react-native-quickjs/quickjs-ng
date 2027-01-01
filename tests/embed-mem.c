@@ -480,6 +480,8 @@ static int32_t fast_kind(JSValue *self, const Str *s, bool b)
 }
 
 static int payload = 77;
+// a slot holds its value without a count
+static void result(const QJSHostCall *c, JSValue v) { c->implicit[0] = v; qjs_uncount(JS_GetRuntime(cur), v); }
 static void slow_ptr(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewInt32(cur, JS_IsObject(c->argv[0]) ? payload : -1); }
 static uint32_t fast_ptr(JSValue *self, int *p) { nfast++; return (uint32_t)*p; }
 
@@ -558,7 +560,7 @@ static void slow_big(const QJSHostCall *c)
 
     nslow++;
     if (JS_ToBigInt64(cur, &v, c->argv[0]) == 0)
-        c->implicit[0] = JS_NewBigInt64(cur, v);
+        result(c, JS_NewBigInt64(cur, v));
     else
         JS_FreeValue(cur, JS_GetException(cur));
 }
@@ -569,7 +571,7 @@ static void slow_ubig(const QJSHostCall *c)
 
     nslow++;
     if (JS_ToBigInt64(cur, &v, c->argv[0]) == 0)
-        c->implicit[0] = JS_NewBigUint64(cur, (uint64_t)v);
+        result(c, JS_NewBigUint64(cur, (uint64_t)v));
     else
         JS_FreeValue(cur, JS_GetException(cur));
 }
@@ -581,7 +583,7 @@ static void slow_at(const QJSHostCall *c)
     int i = (int)arg(c, 0);
 
     nslow++;
-    c->implicit[0] = i < 0 ? JS_NULL : JS_NewHostData(cur, &numbers[i & 3], JS_NULL);
+    result(c, i < 0 ? JS_NULL : JS_NewHostData(cur, &numbers[i & 3], JS_NULL));
 }
 static void slow_deref(const QJSHostCall *c) { nslow++; c->implicit[0] = JS_NewInt32(cur, **(int **)((char *)JS_VALUE_GET_PTR(c->argv[0]) + QJS_OBJECT_DATA_OFFSET)); }
 static int *fast_at(JSValue *self, int32_t i) { nfast++; return i < 0 ? NULL : &numbers[i & 3]; }
