@@ -246,20 +246,21 @@ static void large(bool target)
 /* Compiled code goes and comes back while it makes objects: the memory in use passes the borders again and again */
 #define COMPILED "class A { constructor(i) { this.i = i; } get() { return this.i + 1; } } class B extends A { constructor(i) { super(i); this.b = i; } }" \
     "const C = A.bind(null); let n = 0, all = [];" \
-    "for (let i = 0; i < 360000; i++) { const x = i % 3 ? new C(i) : new B(i); n += x.get() - i; all.push(x); if (all.length > %d) all = []; } n"
+    "for (let i = 0; i < 360000; i++) { const x = i %% 3 ? new C(i) : new B(i); n += x.get() - i; all.push(x); if (all.length > %d) all = []; } n"
 static void compiled(void)
 {
     char src[800];
     size_t mb;
-    int questions = 0;
+    int questions = 0, n;
 
     what = "compiled";
-    for (mb = 2; mb <= 8; mb += 2) {
+    /* how many objects are as large as the target depends on the build: more of them until one comes near */
+    for (n = 11000; n <= 29000 && questions == 0; n += 6000) for (mb = 2; mb <= 8; mb += 2) {
         JSContext *ctx = start(mb * MB, 0);
         Asked a = { 0, JS_MEMORY_RAISE, 64 << 10 };         /* so that the target stays near what is in use */
 
         JS_SetMemoryHandler(JS_GetRuntime(ctx), asked, &a);
-        snprintf(src, sizeof(src), COMPILED, (int)mb * 11000);
+        snprintf(src, sizeof(src), COMPILED, (int)mb * n);
         CHECK(run(ctx, src) == 360000, "target %d MB", (int)mb);
         questions += a.n;
         end(ctx);

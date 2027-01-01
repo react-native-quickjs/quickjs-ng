@@ -15176,6 +15176,9 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     sh->y_waits = 0;
     sh->y_site = 0;
     sh->names = NULL;
+#if QJS_HEAD8
+    sh->is_dda = sh->is_uncatchable = 0;
+#endif
     return sh;
 }
 
@@ -22390,9 +22393,9 @@ static void js_run_gc1(JSRuntime *rt, bool young);
 #if QJS_EMBED
 static void js_gc_empty_dead_regs(JSRuntime *rt);
 #endif
-static no_inline void js_run_gc(JSRuntime *rt, bool young)
+static no_inline SS_NO_ASAN void js_run_gc(JSRuntime *rt, bool young)
 {
-    /* The registers of the program are saved in this frame, above the block, which is at its end. */
+    /* The registers of the program are saved in this frame, above the block, which is at its end. The address sanitizer would put the block elsewhere. */
     __builtin_unwind_init();
     rt->gc_stack = (uintptr_t)__builtin_alloca(sizeof(uintptr_t));
     rt->gc_runs += !young;
@@ -41909,7 +41912,8 @@ regvm_pic_install(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2],
    pre-add shape, extensible and non-exotic, and no prototype interceptor has
    appeared. Grow the property array if needed, install the new shape, and
    write the slot with a duplicated value. Returns 1 on a hit, 0 on a miss, -1
-   after an allocation threw. */
+   after an allocation threw. Without `b` the caller has looked whether the object
+   gets that very shape (JS_LEADS). */
 static inline __attribute__((always_inline)) int regvm_put_add_apply_i(JSContext *ctx, JSFunctionBytecode *b, JSObject *p, JSValue v,
                                                                        int site, int yok, JSShape *nsh, uint32_t off)
 {
@@ -48904,7 +48908,7 @@ static int regvm_define_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov,
             JSShapeProperty *prs;
             if (likely(JS_EXTENSIBLE(po) && !JO_W(po)->is_prototype && JS_SHAPE(po)->is_hashed)) {
                 JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, JS_SHAPE(po), atom);
-                if (pe != NULL) {
+                if (pe != NULL && likely(JS_LEADS(po, pe->to_shape))) {
                     int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
                     if (likely(ah > 0))
                         return 0;
@@ -51852,7 +51856,7 @@ static int regvm_define_private_value(JSContext *ctx, JSFunctionBytecode *b, JSV
         if (likely(!JO_W(po)->is_exotic && JS_EXTENSIBLE(po) && !JO_W(po)->is_prototype && JS_SHAPE(po)->is_hashed)) {
             JSAtom atom = js_symbol_to_atom(ctx, kv);
             JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, JS_SHAPE(po), atom);
-            if (pe != NULL) {
+            if (pe != NULL && likely(JS_LEADS(po, pe->to_shape))) {
                 /* the shape has no such property, so the definition cannot already exist */
                 int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
                 if (likely(ah > 0))
@@ -70368,8 +70372,12 @@ static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
     vd->func_pool_idx = -1;
     if (name == JS_ATOM__with_)
         fd->has_with_var = true;
-    if (update_var_htab(ctx, fd))
+    if (update_var_htab(ctx, fd)) {
+        /* the table is for one less, and a function whose code is made later is tried again with both */
+        JS_FreeAtom(ctx, name);
+        fd->var_count--;
         goto fail;
+    }
     return fd->var_count - 1;
  fail:
     dbuf_set_error(&fd->byte_code);
@@ -105939,11 +105947,12 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         b->arg_count = fd->arg_count;
         b->defined_arg_count = fd->defined_arg_count;
         b->var_ref_count = fd->var_ref_count;
-        js_free(ctx, fd->args);
-        js_free(ctx, fd->vars);
-        js_free(ctx, fd->vars_htab);
-        js_free(ctx, fd->scope_index);
     }
+    /* they may be there although none is counted (js_drop_params_code) */
+    js_free(ctx, fd->args);
+    js_free(ctx, fd->vars);
+    js_free(ctx, fd->vars_htab);
+    js_free(ctx, fd->scope_index);
     b->cpool_count = fd->cpool_count;
     if (b->cpool_count) {
         b->cpool = (void *)((uint8_t*)b + cpool_offset);

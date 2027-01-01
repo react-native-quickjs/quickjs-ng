@@ -4062,6 +4062,26 @@ static void nursery_switch(void)
     JS_FreeRuntime(rt);
 }
 
+/* Compiled code reads a field of an object that it has not made yet, in a runtime without a nursery. */
+static void own_field_without_nursery(void)
+{
+    static const char code[] =
+        "class P { constructor(a, b) { this.a = a; this.b = b } }"
+        "function who() { return this }"
+        "function make(i) { const o = { p: new P(i, 1), list: [i, i + 1], more: [i] }; o.bound = who.bind(o.p); return o }"
+        "let bad = 0; for (let i = 0; i < 20000; i++) { const o = make(i); if (o.bound() !== o.p) bad++ } bad === 0";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue ret;
+
+    assert(JS_SetNursery(rt, false) == 0);
+    ctx = JS_NewContext(rt);
+    ret = eval(ctx, code);
+    assert(JS_IsBool(ret) && JS_VALUE_GET_BOOL(ret));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* Two runtimes in turn on one thread: each has its own cells, and the one that ends takes none of the other's. */
 static void nursery_in_turn(void)
 {
@@ -4534,7 +4554,7 @@ static void deferred_collection(void)
     assert(!JS_HasPendingGC(rt));
     JS_RunPendingGC(rt);                /* nothing to do */
     JS_SetGCDeferred(rt, true, (size_t)1 << 30);
-    ret = eval(ctx, "run(200000)");
+    ret = eval(ctx, "run(300000)");
     assert(!JS_IsException(ret));
     JS_FreeValue(ctx, ret);
     full = JS_GetMallocSize(rt);
@@ -5365,7 +5385,7 @@ static void large_store(void)
     int32_t bad = -1;
 
     store.room = countof(store.p);
-    JS_SetMemoryTarget(rt, 4 << 20);
+    JS_SetMemoryTarget(rt, 5 << 20);      /* splitting one of them takes three */
     assert(JS_SetLargeStore(rt, &f, 1) == 0);
     r = JS_Eval(ctx, make, strlen(make), "<make>", 0);
     if (JS_IsException(r))
@@ -5619,6 +5639,7 @@ int main(void)
     loop_constant_kept();
     nursery_waits();
     nursery_switch();
+    own_field_without_nursery();
     nursery_in_turn();
     nursery_first_ends();
 #if JS_HAVE_THREADS

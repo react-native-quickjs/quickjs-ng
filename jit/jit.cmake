@@ -212,6 +212,10 @@ if(QJS_JIT)
         get_target_property(tpl_defs qjs COMPILE_DEFINITIONS)
         add_library(qjs_tpl OBJECT quickjs.c)
         target_compile_definitions(qjs_tpl PRIVATE ${tpl_defs} QJS_JIT_TPL=1)
+        # the handlers are compiled without the sanitizers, for the objects that the engine has with them
+        if(QJS_ENABLE_ASAN AND NOT QJS_HEAD8)
+            target_compile_definitions(qjs_tpl PRIVATE QJS_SHAPE32=0)
+        endif()
         target_include_directories(qjs_tpl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         # the tool reads ELF, which Clang can write for Windows as well
         set(tpl_target -fpie)

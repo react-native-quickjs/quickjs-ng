@@ -250,7 +250,8 @@ static void load_const(L *l, int d, uint64_t v, int raw)
         ja_movi(&l->A, d, v & ~((uint64_t)1 << 63));
         return;
     }
-    if (l->A.link && v > 0xffffffffu && (raw || v >> 48 < JJ_TAG_COUNTED_END))
+    /* numbers for helpers are marked as such, so what is left is an address, also where it is a small one, such as that of a shape */
+    if (l->A.link && v > (raw ? 0xffffu : 0xffffffffu) && (raw || v >> 48 < JJ_TAG_COUNTED_END))
         ja_ldlink(&l->A, d, link_slot(l, v, raw ? JLK_RAW : JLK_VALUE));
 #if JJ_X64
     else if (!raw && !l->g->cabi && (v == JJ_EXCEPTION || v == JJ_UNDEFINED || v == JJ_FALSE || v == (uint64_t)JJ_TAG_COUNTED_END << 48))
@@ -263,6 +264,7 @@ static void load_const(L *l, int d, uint64_t v, int raw)
 static void load_addr(L *l, int d, const void *p) { load_const(l, d, (uint64_t)(uintptr_t)p, 1); }
 
 static void cmp_const(L *l, int r, uint64_t v);
+static void cmp_shape(L *l, int r, const void *sh);
 #include "quickjs-jit-obj.h"
 
 /* A general register holding `n`; `scratch` when it has none of its own. */
@@ -4091,6 +4093,16 @@ static void cmp_const(L *l, int r, uint64_t v)
     load_const(l, JR_S1, v, 0);
     ja_cmp(&l->A, 1, r, JR_S1);
 }
+/* The same with the address of a shape: code for another process has it from its table, however small it is. */
+static void cmp_shape(L *l, int r, const void *sh)
+{
+    if (!l->A.link) {
+        cmp_const(l, r, (uint64_t)(uintptr_t)sh);
+        return;
+    }
+    load_const(l, JR_S1, (uint64_t)(uintptr_t)sh, 1);
+    ja_cmp(&l->A, 1, r, JR_S1);
+}
 
 /* Set the flags for a comparison other than of doubles; returns the condition under which it holds. */
 static int emit_flags(L *l, uint32_t n)
@@ -4817,7 +4829,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         ob_shape(l, JR_S0, a);
         ok = ja_label(A);
         for (k = 0; k < (int)(x->aux & 15); k++) {
-            cmp_const(l, JR_S0, (uint64_t)(uintptr_t)l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
+            cmp_shape(l, JR_S0, l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
             if (k + 1 < (int)(x->aux & 15))
                 ja_jcc(A, JCC_EQ, ok);
             else
@@ -5781,7 +5793,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             a = gp(l, x->in[0], JR_S0);
             ob_shape(l, JR_S0, a);
             for (k = 0; k < (int)(x->aux & 15); k++) {
-                cmp_const(l, JR_S0, (uint64_t)(uintptr_t)l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
+                cmp_shape(l, JR_S0, l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
                 if (k + 1 < (int)(x->aux & 15))
                     ja_jcc(A, JCC_EQ, hit);
                 else

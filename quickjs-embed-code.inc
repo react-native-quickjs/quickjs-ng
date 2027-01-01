@@ -1151,7 +1151,7 @@ static void js_embed_module_gone(JSContext *ctx, JSModuleDef *m)
     struct list_head *el;
 
     if (m->script) {
-        if (js_script_of(m->script) != NULL && js_script_of(m->script)->module == m) { /* the script can be gone before the module */
+        if (!JS_IS_GONE(m->script) && js_script_of(m->script)->module == m) { /* the script can be gone before the module */
             /* the scripts of an `eval` in it name it too */
             list_for_each(el, &ctx->rt->embed.scripts)
                 if (list_entry(el, JSScript, link)->module == m)
