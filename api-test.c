@@ -4312,7 +4312,7 @@ static void deferred_collection(void)
     assert(!JS_HasPendingGC(rt));
     JS_RunPendingGC(rt);                /* nothing to do */
     JS_SetGCDeferred(rt, true, (size_t)1 << 30);
-    ret = eval(ctx, "run(200000)");
+    ret = eval(ctx, "run(300000)");
     assert(!JS_IsException(ret));
     JS_FreeValue(ctx, ret);
     full = JS_GetMallocSize(rt);
@@ -5143,7 +5143,7 @@ static void large_store(void)
     int32_t bad = -1;
 
     store.room = countof(store.p);
-    JS_SetMemoryTarget(rt, 4 << 20);
+    JS_SetMemoryTarget(rt, 5 << 20);      /* splitting one of them takes three */
     assert(JS_SetLargeStore(rt, &f, 1) == 0);
     r = JS_Eval(ctx, make, strlen(make), "<make>", 0);
     if (JS_IsException(r))
