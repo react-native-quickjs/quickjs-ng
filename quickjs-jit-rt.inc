@@ -4090,16 +4090,15 @@ static void jit_note_exit(JSContext *ctx, JitState *x, JSJitExit *e)
 
 /* ---- with the function's bytecode ---- */
 
-static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
+/* Free the code of the function and all that was recorded about it. */
+static void jit_fn_clear(JSRuntime *rt, JSFunctionBytecode *b, JSJitFn *jf)
 {
-    JSJitFn *jf = b->jit;
     JSJitCode *co, *next;
     uint32_t i;
     int k;
 
     if (rt->jit->record != NULL)
         js_jit_speed_keep(rt, jf);
-    b->jit = NULL;
     b->jit_opt = NULL;
     if (jf->waits)
         list_del(&jf->wlink);
@@ -4135,7 +4134,6 @@ static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
         js_jit_base_free(rt->jit, jf->base);
     if (rt->jit->br_fn == jf)
         rt->jit->br_f = NULL;
-    list_del(&jf->link);
     js_free_rt(rt, jf->calls);
     js_free_rt(rt, jf->gets);
     js_free_rt(rt, jf->accs);
@@ -4144,7 +4142,41 @@ static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
     free(jf->cnt);
     for (k = 0; k < jf->nloop; k++)
         js_free_rt(rt, jf->ltypes[k]);
+}
+
+static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    JSJitFn *jf = b->jit;
+
+    b->jit = NULL;
+    jit_fn_clear(rt, b, jf);
+    list_del(&jf->link);
     js_free_rt(rt, jf);
+}
+
+/* The function begins anew, as if it had never run: its code and what was recorded hold shapes, functions and objects that may belong to a context
+   that is gone. Not while something runs. The record itself stays, a suspended generator may ask it for code. */
+static void js_jit_forget(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    JSJitFn *jf = b->jit;
+    struct list_head link;
+    uint8_t ctor;
+
+    if (jf == NULL || rt->jit_act != NULL || rt->current_stack_frame != NULL)
+        return;
+    jit_fn_clear(rt, b, jf);
+    link = jf->link;
+    ctor = jf->ctor;
+    memset(jf, 0, sizeof(*jf));
+    jf->link = link;
+    jf->b = b;
+    jf->sup = 3;
+    jf->ctor = ctor;
+    if (b->jit_nat != NULL)
+        b->jit_nat = ctor ? rt->jit->ctor_stub : rt->jit->call_stub;
+    b->jit_any = NULL;
+    b->regvm_light_fast = b->regvm_light && (b->regvm_pic != NULL || b->regvm_pic_count == 0);
+    js_jit_set_tab(rt, b);
 }
 
 static void js_jit_mark_fn(JSRuntime *rt, JSFunctionBytecode *b, JS_MarkFunc *mark_func)

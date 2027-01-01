@@ -1775,6 +1775,7 @@ struct JSJitRx;
 static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
 static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
 static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
+static void js_jit_forget(JSRuntime *rt, struct JSFunctionBytecode *b);
 #define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
 #define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
 /* A function with optimized code is called through it, not through a light frame of the interpreter. */
@@ -22315,6 +22316,9 @@ static void js_site_caches_reset(JSRuntime *rt, JSFunctionBytecode *b)
 {
     int i;
 
+#if QJS_JIT
+    js_jit_forget(rt, b);
+#endif
 #if QJS_REGVM
     if (b->regvm_pic) {
         const uint32_t n = (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
