@@ -3057,6 +3057,50 @@ static void small_start(void)
     JS_FreeRuntime(rt);
 }
 
+static size_t asked[16];
+static int asked_n;
+
+static void *asked_malloc(void *opaque, size_t size)
+{
+    if (size >= 500 && asked_n < (int)countof(asked))
+        asked[asked_n++] = size;
+    return malloc(size);
+}
+
+static void *asked_calloc(void *opaque, size_t count, size_t size)
+{
+    return calloc(count, size);
+}
+
+static void asked_free(void *opaque, void *ptr)
+{
+    free(ptr);
+}
+
+static void *asked_realloc(void *opaque, void *ptr, size_t size)
+{
+    return realloc(ptr, size);
+}
+
+/* the first arenas of a block size are small, and each leaves room for what the allocator adds to a power of two */
+static void small_arenas(void)
+{
+    static const JSMallocFunctions mf = { asked_calloc, asked_malloc, asked_free, asked_realloc, NULL };
+    JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+    void *blocks[32];
+    int i;
+
+    asked_n = 0;
+    for (i = 0; i < (int)countof(blocks); i++)
+        assert((blocks[i] = js_malloc_rt(rt, 500)) != NULL);
+    assert(asked_n > 4);
+    for (i = 0; i < asked_n; i++)
+        assert(asked[i] <= (i < 2 ? 1024 : i < 4 ? 2048 : 4096) - 16);
+    for (i = 0; i < (int)countof(blocks); i++)
+        js_free_rt(rt, blocks[i]);
+    JS_FreeRuntime(rt);
+}
+
 static size_t min_step_most;
 
 static void min_step_look(JSRuntime *rt)
@@ -6162,6 +6206,7 @@ int main(void)
     bytecode_without_debug();
     small_start();
     first_scratch_block();
+    small_arenas();
     compile_leaves_nothing();
     constructor_leaves_nothing();
     gc_min_step();

@@ -6082,13 +6082,16 @@ static no_inline JSArena *arena_new(JSRuntime *rt, int block_size_idx)
 {
     JSMallocBlockHeader *b;
     JSArena *ar;
-    struct list_head *list;
+    struct list_head *list, *el;
     int n_blocks, block_size, size, i;
 
     block_size = arena_block_sizes[block_size_idx];
-    /* the first ones are small: a small program has few blocks of most sizes */
+    /* the first four are small: a small program has few blocks of most sizes. 16 bytes less, so that one still
+       fits a size class of the allocator together with what that adds */
     list = &rt->arena_state.arena_list[block_size_idx];
-    size = list_empty(list) ? JS_ARENA_SIZE / 4 : list->next == list->prev ? JS_ARENA_SIZE / 2 : JS_ARENA_SIZE;
+    for (i = 0, el = list->next; i < 4 && el != list; i++)
+        el = el->next;
+    size = (JS_ARENA_SIZE >> (2 - i / 2)) - 16;
     n_blocks = (size - (int)sizeof(JSArena)) / block_size;
     if (!gcb_room(rt))
         return NULL;
@@ -12244,7 +12247,7 @@ static int JS_InitAtoms(JSRuntime *rt)
     rt->atom_count = 0;
     rt->atom_size = 0;
     rt->atom_free_index = 0;
-    if (JS_ResizeAtomHash(rt, 1024)) // there are at least 587 predefined atoms
+    if (JS_ResizeAtomHash(rt, 2048)) // the predefined atoms and those of a context are more than half of 1024, where it would grow
         return -1;
 
     p = js_atom_init;
@@ -13163,7 +13166,7 @@ static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
         return -1;
 
     if (class_id >= rt->class_count) {
-        new_size = max_int(JS_CLASS_INIT_COUNT,
+        new_size = max_int(JS_CLASS_INIT_COUNT + 8, /* room for the first ones of a host */
                            max_int(class_id + 1, rt->class_count * 3 / 2));
 
         /* reallocate the context class prototype array, if any */
