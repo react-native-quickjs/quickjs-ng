@@ -2744,6 +2744,7 @@ static void sites_of_a_freed_context(void)
         while (JS_IsJobPending(rt))
             JS_ExecutePendingJob(rt, &two);
         JS_RunGCWithoutSiteCaches(rt);
+        JS_RunGCWithoutSiteCaches(rt);      /* what was still in the nursery goes with the second */
         v = JS_Eval(one, look, strlen(look), "a", 0);
         if (JS_VALUE_GET_TAG(v) != JS_TAG_BOOL || !JS_VALUE_GET_BOOL(v))
             printf("kept by: %s\n", uses[i]);
@@ -5797,6 +5798,57 @@ static void jit_compiles_within_the_limit(void)
 }
 #endif
 
+#if defined(QJS_JIT) && QJS_JIT
+/* The same for compiled code, for what was noted for it, and for the object it shares for the literal of a regular expression. */
+static void compiled_sites_of_a_freed_context(void)
+{
+    static const char *const uses[] = {
+        "o => o.a", "o => o.f()", "o => { o.a = 2 }", "o => new o.K", "o => o.list.length", "o => o.list.map(x => x)", "o => { for (const x of o.list); }",
+        "o => class extends o.K {}", "o => o.ends('ab')",
+    };
+    static const char made[] =
+        "class P { f() { return 'x' } ends(s) { return /b$/.test(s) } } class O extends P { a = 1; list = [1, 2]; K = class { x = 1 } }; new O";
+    static const char go[] = "globalThis.seen = new WeakRef(Object.getPrototypeOf(o)); for (let i = 0; i < 20000; i++) use(o); delete globalThis.o; 0";
+    static const char look[] = "for (let i = 0; i < 200000; i++); seen.deref() === undefined";
+    size_t i;
+    int tries, gone;
+
+    for (i = 0; i < sizeof(uses) / sizeof(uses[0]); i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *one, *two;
+        JSValue global, v;
+
+        JS_SetNursery(rt, false);
+        one = JS_NewContext(rt);
+        two = JS_NewContext(rt);
+        global = JS_GetGlobalObject(one);
+        JS_SetPropertyStr(one, global, "use", JS_Eval(one, uses[i], strlen(uses[i]), "a", 0));
+        v = JS_Eval(two, made, strlen(made), "b", 0);
+        assert(!JS_IsException(v));
+        JS_SetPropertyStr(one, global, "o", v);
+        v = JS_Eval(one, go, strlen(go), "a", 0);
+        assert(!JS_IsException(v));
+        JS_FreeContext(two);
+        while (JS_IsJobPending(rt))
+            JS_ExecutePendingJob(rt, &two);
+        /* a compile that is under way keeps what it was given until it ends */
+        for (tries = gone = 0; !gone && tries < 2000; tries++) {
+            JS_RunGCWithoutSiteCaches(rt);
+            v = JS_Eval(one, look, strlen(look), "a", 0);
+            gone = JS_VALUE_GET_TAG(v) == JS_TAG_BOOL && JS_VALUE_GET_BOOL(v);
+            while (JS_IsJobPending(rt))
+                JS_ExecutePendingJob(rt, &two);
+        }
+        if (!gone)
+            printf("kept by: %s\n", uses[i]);
+        assert(gone);
+        JS_FreeValue(one, global);
+        JS_FreeContext(one);
+        JS_FreeRuntime(rt);
+    }
+}
+#endif
+
 int main(void)
 {
     large_objects_growing();
@@ -5917,6 +5969,9 @@ int main(void)
 #if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
     jit_memory_of_the_host();
     jit_compiles_within_the_limit();
+#endif
+#if defined(QJS_JIT) && QJS_JIT
+    compiled_sites_of_a_freed_context();
 #endif
     return 0;
 }

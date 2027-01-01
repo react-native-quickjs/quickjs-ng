@@ -510,11 +510,22 @@ static void js_jit_free(JSRuntime *rt)
     rt->jit = NULL;
 }
 
+static void jit_selfs_drop(JSJit *J)
+{
+    int i;
+
+    J->ctx = NULL;
+    for (i = 0; i < SELF_COUNT; i++) {
+        JS_FreeValueRT(J->rt, J->selfs[i]);
+        JS_FreeValueRT(J->rt, J->selfb[i]);
+        J->selfs[i] = J->selfb[i] = JS_UNDEFINED;
+    }
+}
+
 /* A context is going away. Code refers to its own context only, and is freed with its functions, which hold the context. */
 static void js_jit_free_context(JSContext *ctx)
 {
     JSJit *J = ctx->rt->jit;
-    int i;
 
     if (J != NULL)
         jit_lits_free(ctx->rt, ctx);
@@ -522,12 +533,21 @@ static void js_jit_free_context(JSContext *ctx)
         return;
     if (!QJS_JIT_AHEAD)
         js_jit_speed_close(ctx->rt);
-    J->ctx = NULL;
-    for (i = 0; i < SELF_COUNT; i++) {
-        JS_FreeValueRT(ctx->rt, J->selfs[i]);
-        JS_FreeValueRT(ctx->rt, J->selfb[i]);
-        J->selfs[i] = J->selfb[i] = JS_UNDEFINED;
-    }
+    jit_selfs_drop(J);
+}
+
+/* See JS_RunGCWithoutSiteCaches: before the functions forget what they met. */
+static void js_jit_forget(JSRuntime *rt)
+{
+    JSJit *J = rt->jit;
+
+    jit_sweep(rt);
+    if (!J->lits_busy)
+        jit_lits_free(rt, NULL);
+    if (J->ctx == NULL)
+        return;
+    jit_selfs_drop(J);
+    J->selfs_tried--;                       /* making them again is not the turn of another realm */
 }
 
 /* Compiled code compares and masks values with these; it may be there before anything is compiled in this context. */

@@ -1769,6 +1769,9 @@ static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
 static void js_jit_here(JSRuntime *rt);
 static void js_jit_set_limit(JSRuntime *rt);
+static void js_jit_forget_met(JSRuntime *rt, struct JSFunctionBytecode *b);
+static void js_jit_forget(JSRuntime *rt);
+static void jit_sweep(JSRuntime *rt);
 #if QJS_EMBED
 static void js_jit_never(JSRuntime *rt, JSValueConst func);
 #endif
@@ -1777,7 +1780,6 @@ struct JSJitRx;
 static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
 static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
 static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
-static void js_jit_forget(JSRuntime *rt, struct JSFunctionBytecode *b);
 #define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
 #define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
 /* A function with optimized code is called through it, not through a light frame of the interpreter. */
@@ -4850,6 +4852,7 @@ static inline void js_aot_mark_prototype(JSRuntime *rt, JSObject *p);
 enum { JS_AOT_EV_ADD = 1, JS_AOT_EV_STORE, JS_AOT_EV_EDIT, JS_AOT_EV_PROTO, JS_AOT_EV_CONSTRUCT };
 static void js_aot_obj_event(JSRuntime *rt, JSObject *p, int ev, JSAtom atom, JSValueConst val);
 static void js_aot_facts_free(JSRuntime *rt);
+static void js_aot_facts_sweep(JSRuntime *rt);
 static inline void js_aot_content_store(JSRuntime *rt, JSObject *p, uint32_t slot, JSValue v);
 static int init_shape_hash(JSRuntime *rt);
 static __exception int js_get_length32(JSContext *ctx, uint32_t *pres,
@@ -22419,9 +22422,6 @@ static void js_site_caches_reset(JSRuntime *rt, JSFunctionBytecode *b)
 {
     int i;
 
-#if QJS_JIT
-    js_jit_forget(rt, b);
-#endif
 #if QJS_REGVM
     if (b->regvm_pic) {
         const uint32_t n = (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
@@ -22470,8 +22470,21 @@ static void js_drop_site_caches(JSRuntime *rt)
             all[i++] = (JSFunctionBytecode *)p;
         }
     }
-    for (i = 0; i < n; i++)
+#if QJS_JIT
+    if (rt->jit != NULL)
+        js_jit_forget(rt);
+#endif
+    for (i = 0; i < n; i++) {
         js_site_caches_reset(rt, all[i]);
+#if QJS_JIT
+        if (all[i]->jit != NULL)
+            js_jit_forget_met(rt, all[i]);
+#endif
+    }
+#if QJS_JIT
+    if (rt->jit != NULL)
+        jit_sweep(rt);          /* what forgot, as far as no frame is in it */
+#endif
     for (i = 0; i < n; i++)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, all[i]));
     js_table_free(rt, all);
@@ -22488,6 +22501,7 @@ static void js_gc_drop_look(JSRuntime *rt)
         rt->gc_drop_sites = false;
         js_drop_site_caches(rt);
     }
+    js_aot_facts_sweep(rt);     /* the objects of those that broke */
     js_putadd_release(rt);
     if (rt->forin_shape) {
         js_free_shape(rt, rt->forin_shape);
