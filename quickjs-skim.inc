@@ -875,7 +875,8 @@ static int skim_postfix(JSParseState *s, JSSkim *k, bool call)
     }
 }
 
-static int skim_unary(JSParseState *s, JSSkim *k)
+/* `operand`: of a unary operator, which leaves a `**` after it to that one: `-a ** b` is an error. */
+static int skim_unary_of(JSParseState *s, JSSkim *k, bool operand)
 {
     int kind, tok = s->token.val;
 
@@ -889,7 +890,7 @@ static int skim_unary(JSParseState *s, JSSkim *k)
 
         SKIM_TRY(skim_enter(s, k));
         SKIM_NEXT();
-        kind = skim_unary(s, k);
+        kind = skim_unary_of(s, k, true);
         SKIM_TRY(kind);
         k->depth--;
         if (s->token.val == TOK_POW || (tok == TOK_DELETE && (kind == SKIM_NAME || k->private_uses != private_uses)))
@@ -898,7 +899,7 @@ static int skim_unary(JSParseState *s, JSSkim *k)
     }
     case TOK_INC: case TOK_DEC:
         SKIM_NEXT();
-        kind = skim_unary(s, k);
+        kind = skim_unary_of(s, k, true);
         if (kind <= SKIM_VALUE)
             return -1;
         skim_assigned(k, kind);
@@ -916,14 +917,19 @@ static int skim_unary(JSParseState *s, JSSkim *k)
         }
         break;
     }
-    if (s->token.val == TOK_POW) {
+    if (s->token.val == TOK_POW && !operand) {
         SKIM_TRY(skim_enter(s, k));
         SKIM_NEXT();
-        SKIM_TRY(skim_unary(s, k));
+        SKIM_TRY(skim_unary_of(s, k, false));
         k->depth--;
         kind = SKIM_VALUE;
     }
     return kind;
+}
+
+static int skim_unary(JSParseState *s, JSSkim *k)
+{
+    return skim_unary_of(s, k, false);
 }
 
 /* `#x in a` and the operators after it; the token is that name. */
