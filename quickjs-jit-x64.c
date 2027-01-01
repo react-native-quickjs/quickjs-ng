@@ -606,6 +606,8 @@ static void mul_imm(JAsm *A, int w, int d, int a, int32_t v)
 
 void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v)
 {
+    uint32_t at;
+
     if (op == JA_MUL && v > 0) {
         int k = __builtin_ctz((uint32_t)v);
 
@@ -658,6 +660,7 @@ void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v)
         return;
     }
     ja_mov(A, d, a);
+    at = A->len;
     rex(A, w, 0, 0, d, 0);
     if (op == JA_SHL || op == JA_SHR || op == JA_SAR || op == JA_ROR) {
         b1(A, 0xc1);
@@ -671,6 +674,10 @@ void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v)
         b1(A, 0x81);
         modrm(A, 3, alu_ext[op], d);
         b4(A, (uint32_t)v);
+    }
+    if (op == JA_AND) {
+        A->cmp0 = at;                   /* the processor joins it with a jump behind it, as it does a comparison */
+        A->cmp1 = A->len;
     }
     if (op == JA_AND && v >= 0) {
         A->zat = A->len;                /* the flags are those of the result */
