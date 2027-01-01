@@ -12584,11 +12584,8 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p)
         return;
     }
 #endif
-    /* free the string structure */
-#ifdef ENABLE_DUMPS // JS_DUMP_LEAKS
-    list_del(&p->link);
-#endif
-    js_free_rt(rt, p);
+    p->atom_type = 0;           /* a slice may have become a name: the string with its characters goes with it */
+    js_free_string0(rt, p);
     rt->atom_count--;
     assert(rt->atom_count >= 0);
 }

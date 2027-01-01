@@ -5634,6 +5634,28 @@ static void jit_objects_without_a_nursery(void)
 }
 #endif
 
+/* A part of a long string that became the name of a property lets go of the whole string when it goes. */
+static void names_from_slices(void)
+{
+    static const char names[] =
+        "const o = {}; for (let k = 0; k < 2000; k++) { const long = '9'.repeat(3000) + k; for (let i = 1; i < 5; i++) o[long.substring(i)] }";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage before, after;
+    JSValue v;
+
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &before);
+    v = JS_Eval(ctx, names, strlen(names), "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.malloc_size < before.malloc_size + (2 << 20));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     large_objects_growing();
@@ -5748,5 +5770,6 @@ int main(void)
 #if defined(QJS_JIT) && QJS_JIT
     jit_objects_without_a_nursery();
 #endif
+    names_from_slices();
     return 0;
 }
