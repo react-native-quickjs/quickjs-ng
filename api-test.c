@@ -4892,6 +4892,27 @@ static void large_blocks_counted(void)
     JS_FreeRuntime(rt);
 }
 
+/* A parameter that a closure captures keeps what a loop wrote when compiled code is left behind the loop. */
+static void captured_parameter_when_leaving(void)
+{
+    static const char code[] =
+        "(() => { const f = c => { try { throw 1 } catch { } finally { for (let j = 0; j < 3000; j++) c = j } const h = () => c; return c };"
+        " for (let k = 0; k < 300; k++) if (f(-1) !== 2999) return k; return -1 })()";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue v;
+    int32_t at;
+
+    JS_SetJITMode(rt, 2);
+    ctx = JS_NewContext(rt);
+    v = JS_Eval(ctx, code, strlen(code), "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(v));
+    assert(JS_ToInt32(ctx, &at, v) == 0);
+    assert(at == -1);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     native_fields();
@@ -4984,5 +5005,6 @@ int main(void)
     collection_bound();
     deferred_collection();
     leave_runtime();
+    captured_parameter_when_leaving();
     return 0;
 }

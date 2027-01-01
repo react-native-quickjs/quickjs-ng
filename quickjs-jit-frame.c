@@ -655,6 +655,8 @@ void jf_hand_over(JB *jb)
         n = jb_res(jb, in->env[e]);
         if (!(live[e >> 6] >> (e & 63) & 1) || (jj_at(jb->g, n)->op == J_PARAM && jj_at(jb->g, n)->aux == i))
             continue;
+        if (in->fn->argcap != NULL && in->fn->argcap[i])
+            continue;                       /* assigned to where it is */
         b[0] = jb_tag(jb, in->env[e]);
         b[1] = jb_num(jb, i);
         jb_call(jb, J_CALL_S, JH_LEAVE_ARG, R_NONE, 0, 2, b);
