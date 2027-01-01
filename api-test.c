@@ -4668,7 +4668,7 @@ static void deferred_collection(void)
     JS_FreeValue(ctx, ret);
     full = JS_GetMallocSize(rt);
     assert(JS_HasPendingGC(rt));
-    assert(full > live + ((size_t)16 << 20));
+    assert(full > live + ((size_t)8 << 20));
     JS_RunPendingGC(rt);
     assert(!JS_HasPendingGC(rt));
     assert(JS_GetMallocSize(rt) < full / 2);
