@@ -7542,6 +7542,11 @@ static JSRuntime *js_new_runtime(const JSMallocFunctions *mf, void *opaque, cons
     if (js_hash_key.odd == 0)
         js_hash_init();
 #endif
+#if QJS_DRC
+    /* before the first value that can be freed */
+    if (rt->zct_cap == 0 && !js_drc_zct_grow(rt))
+        goto fail;
+#endif
     if (JS_InitAtoms(rt))
         goto fail;
 
@@ -7565,10 +7570,6 @@ static JSRuntime *js_new_runtime(const JSMallocFunctions *mf, void *opaque, cons
 #endif
     if (init_shape_hash(rt))
         goto fail;
-#if QJS_DRC
-    if (rt->zct_cap == 0 && !js_drc_zct_grow(rt))
-        goto fail;
-#endif
 
     rt->js_class_id_alloc = JS_CLASS_INIT_COUNT;
 
