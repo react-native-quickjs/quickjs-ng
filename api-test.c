@@ -4892,6 +4892,46 @@ static void large_blocks_counted(void)
     JS_FreeRuntime(rt);
 }
 
+#if defined(QJS_JIT) && QJS_JIT
+/* A program that is stopped while its compiled code has no room left for frames stays stopped: none of its handlers run. */
+static int stop_handler(JSContext *ctx, void *opaque)
+{
+    int *polls = opaque;
+
+    assert(*polls < 100000);    /* it goes on */
+    return ++*polls > 200;
+}
+static void jit_keeps_the_stop(void)
+{
+    static const char *const endless[] = {
+        "function around() { return again() } function again() { for (let i = 0; i < 10; i++) try { around() } catch (e) {} } for (;;) again()",
+        "let n = 0; function a(d) { for (let i = 0; i < 10; i++) try { if (d) a(d - 1); else n++ } catch (e) {} } for (;;) a(6)",
+    };
+    size_t i, size;
+
+    for (i = 0; i < sizeof(endless) / sizeof(endless[0]); i++) {
+        for (size = 64 << 10; size <= 1024 << 10; size *= 2) {
+            JSRuntime *rt = JS_NewRuntime();
+            JSContext *ctx;
+            JSValue v;
+            int polls = 0;
+
+            JS_SetNursery(rt, false);
+            JS_SetMaxStackSize(rt, size);
+            JS_SetInterruptHandler(rt, stop_handler, &polls);
+            ctx = JS_NewContext(rt);
+            v = JS_Eval(ctx, endless[i], strlen(endless[i]), "<input>", JS_EVAL_TYPE_GLOBAL);
+            assert(JS_IsException(v));
+            v = JS_GetException(ctx);
+            assert(JS_IsUncatchableError(v));
+            JS_FreeValue(ctx, v);
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+}
+#endif
+
 int main(void)
 {
     native_fields();
@@ -4984,5 +5024,8 @@ int main(void)
     collection_bound();
     deferred_collection();
     leave_runtime();
+#if defined(QJS_JIT) && QJS_JIT
+    jit_keeps_the_stop();
+#endif
     return 0;
 }

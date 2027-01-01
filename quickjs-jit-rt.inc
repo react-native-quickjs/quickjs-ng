@@ -2455,6 +2455,13 @@ static inline int jit_code_reads_args(JSJitCode *co)
     return co->args == 1;
 }
 
+/* There is no room for the frames. An error that no script may catch is kept when one is on its way, or a script that was stopped goes on. */
+static void jit_state_no_room(JSContext *ctx)
+{
+    if (!JS_IsUncatchableError(ctx->rt->current_exception))
+        JS_ThrowStackOverflow(ctx);
+}
+
 /*
  * Finish the functions of levels lv[0 .. n-1] in the interpreter; the result of the outermost, lv[n-1], is owned. `args` has room for the
  * arguments of all of them; arg0: where those of the outermost are already, or NULL.
@@ -2559,7 +2566,7 @@ static JSValue jit_run_levels(JSContext *ctx, JitState *x, int n, JSValue *args,
 oom:
     jit_unhold(rt, x);
     rt->regvm_cur = prev;
-    JS_ThrowStackOverflow(ctx);
+    jit_state_no_room(ctx);
     return JS_EXCEPTION;
 }
 
@@ -2596,7 +2603,7 @@ static JSValue jit_run_record(JSContext *ctx, JitState *x, int n, JSValue *args,
     if ((b->regvm_pic == NULL && b->regvm_pic_count != 0 && regvm_pic_ensure(rt, b) == NULL) ||
         (regvm_light_seal(rt, prev), regvm_record_alloc(rt, b, slots, &lay) != 0)) {
         jit_unhold(rt, x);
-        JS_ThrowStackOverflow(ctx);
+        jit_state_no_room(ctx);
         return JS_EXCEPTION;
     }
     regvm_record_fill(rt, &lay, JIT_OBJVAL(fn), fn, b, NULL, 0, NULL, thisv, av, na, slots);
