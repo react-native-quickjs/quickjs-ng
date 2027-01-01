@@ -5361,6 +5361,31 @@ static void js_heap_note(const void *p, size_t size)
 }
 
 #if JS_ARENA_REGIONS
+/* JS_REGION_SIZE bytes at a multiple of that. From the system: malloc would map twice as much, and once such a block was freed it would cut the next ones from
+   its own heap, whose end it keeps. */
+static void *js_region_map(void)
+{
+    const size_t n = JS_REGION_SIZE;
+    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), *q;
+
+    if (p == MAP_FAILED)
+        return NULL;
+    if (((uintptr_t)p & (n - 1)) == 0)
+        return p;
+    munmap(p, n);
+    p = mmap(NULL, 2 * n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED)
+        return NULL;
+    q = (uint8_t *)(((uintptr_t)p + n - 1) & ~(uintptr_t)(n - 1));
+    if (q != p)
+        munmap(p, (size_t)(q - p));
+    munmap(q + n, (size_t)(p + n - q));
+    return q;
+}
+static void js_region_unmap(void *p)
+{
+    munmap(p, JS_REGION_SIZE);
+}
 static void *js_region_take(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
@@ -5368,7 +5393,7 @@ static void *js_region_take(JSRuntime *rt)
     void *p;
 
     if (list_empty(&s->region_list)) {
-        if (posix_memalign(&p, JS_REGION_SIZE, JS_REGION_SIZE))
+        if ((p = js_region_map()) == NULL)
             return NULL;
         madvise(p, JS_REGION_SIZE, MADV_HUGEPAGE);
         rg = p;
@@ -5397,7 +5422,7 @@ static void js_region_give(JSRuntime *rt, void *p)
         list_add_tail(&rg->link, &rt->arena_state.region_list);
     if (rg->n_used == 0) {
         list_del(&rg->link);
-        free(rg);
+        js_region_unmap(rg);
         return;
     }
     *(void **)p = rg->free;
@@ -5624,7 +5649,7 @@ static JSMallocBlockHeader *big_malloc(JSRuntime *rt, size_t size)
         JSBigRegion *rg;
         void *p;
 
-        if (posix_memalign(&p, JS_REGION_SIZE, JS_REGION_SIZE))
+        if ((p = js_region_map()) == NULL)
             return NULL;
         madvise(p, JS_REGION_SIZE, MADV_HUGEPAGE);
         js_heap_note(p, JS_REGION_SIZE);
@@ -5669,7 +5694,7 @@ static void big_free(JSRuntime *rt, JSMallocBlockHeader *h)
         if (s->big_spares >= JS_BIG_SPARES && s->big_spares >= min_uint32(s->big_n / 4, JS_BIG_SPARES_MAX)) {
             list_del(&rg->link);
             s->big_n--;
-            free(rg);
+            js_region_unmap(rg);
             return;
         }
         s->big_spares++;
@@ -6003,7 +6028,7 @@ static void js_arena_rest(JSRuntime *rt)
                 continue;
             big_take(s, (JSBigBlock *)rg->blocks);
             list_del(&rg->link);
-            free(rg);
+            js_region_unmap(rg);
             s->big_n--;
         }
         s->big_spares = 0;
@@ -6171,7 +6196,7 @@ static void js_arena_free_all(JSRuntime *rt)
     int i;
 #if JS_ARENA_REGIONS
     list_for_each_safe(el, el1, &s->big_list)
-        free(list_entry(el, JSBigRegion, link));
+        js_region_unmap(list_entry(el, JSBigRegion, link));
     init_list_head(&s->big_list);
     s->big_n = s->big_spares = 0;
     s->big_map[0] = s->big_map[1] = 0;
