@@ -2916,7 +2916,7 @@ static JWTable *jw_table_new(JSContext *ctx, JWVal type, uint32_t min, uint32_t 
 
 /* ---- what compiled code calls; what fails goes back to the call from C ---- */
 
-static uint32_t JJ_CC jwh_MEM_GROW(JWInstance *in, uint32_t pages, uint32_t mem) { return (uint32_t)jw_memory_grow(in->own->ctx, in->own->memu[mem].m, pages); }
+static uint32_t JJ_CC jwh_MEM_GROW(JWInstance *in, uint32_t pages, uint32_t mem) { return (uint32_t)jw_memory_grow_or_collect(in->own->ctx, in->own->memu[mem].m, pages); }
 
 static void JJ_CC jwh_MEM_FILL(JWInstance *in, uint32_t d, uint32_t v, uint32_t n, uint32_t mem)
 {
