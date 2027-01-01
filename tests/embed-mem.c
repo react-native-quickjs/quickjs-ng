@@ -137,10 +137,11 @@ static void *own_calloc(void *opaque, size_t count, size_t size)
 static void own_free(void *opaque, void *ptr)
 {
     OwnMem *mem = opaque;
-    OwnHead *h = (OwnHead *)ptr - 1;
+    OwnHead *h;
 
     if (ptr == NULL)
         return;
+    h = (OwnHead *)ptr - 1;
     CHECK(h->mem == mem);
     mem->blocks--;
     mem->bytes -= h->size;
