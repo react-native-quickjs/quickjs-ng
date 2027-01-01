@@ -2994,6 +2994,23 @@ static void constructor_leaves_nothing(void)
     JS_FreeRuntime(rt);
 }
 
+/* the first program of a runtime needs a stack and room to be compiled, but little of either */
+static void small_start(void)
+{
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSMemoryUsage before, after;
+
+    JS_SetNursery(rt, false);
+    ctx = JS_NewContext(rt);
+    JS_ComputeMemoryUsage(rt, &before);
+    JS_FreeValue(ctx, eval(ctx, "globalThis.n = 1 + 1"));
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.malloc_size - before.malloc_size < 40000);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* a source that is given away comes back once: when the last of its functions is gone, or at once if there is none or it is no program */
 static void owned_source(void)
 {
@@ -5413,6 +5430,7 @@ int main(void)
     owned_source();
     owned_file_names();
     bytecode_without_debug();
+    small_start();
     compile_leaves_nothing();
     constructor_leaves_nothing();
     lazy_functions_oom();
