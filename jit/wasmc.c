@@ -15,6 +15,12 @@
 #include <string.h>
 #include "../quickjs-wasm.h"
 #include "../quickjs-jit-ir.h"
+#include "quickjs.h"
+
+/* The tool has no runtime, so there is no host to ask for memory. */
+JSJitHost *jw_memory_host(void) { return NULL; }
+void *js_malloc_rt(JSRuntime *rt, size_t size) { (void)rt; (void)size; return NULL; }
+void js_free_rt(JSRuntime *rt, void *ptr) { (void)rt; (void)ptr; }
 
 /* the engine has this table in the part that reads bytecode */
 const JJOpInfo jj_ops[J_NOPS] = {

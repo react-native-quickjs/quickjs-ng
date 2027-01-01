@@ -26,7 +26,7 @@
 #include "quickjs-jit-rx.h"
 #if QJS_JIT_AHEAD
 /* there is no memory for code: what would be written into it is not used */
-#define js_jit_mem_new(limit, at) NULL
+#define js_jit_mem_new(limit, at, host) NULL
 #define js_jit_mem_free_all(m) ((void)0)
 #define js_jit_mem_alloc(m, size, region) NULL
 #define js_jit_mem_free(m, p, size) ((void)0)
@@ -4020,7 +4020,7 @@ static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
     js_free_rt(rt, jf->accs);
     js_free_rt(rt, jf->fb);
     js_free_rt(rt, jf->fb2);
-    free(jf->cnt);
+    js_free_rt(rt, jf->cnt);
     for (k = 0; k < jf->nloop; k++)
         js_free_rt(rt, jf->ltypes[k]);
     js_free_rt(rt, jf);

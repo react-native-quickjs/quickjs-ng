@@ -18,7 +18,7 @@ const char jw_vsig[] =
     "buuuuttttttttbbbbbbt";                           /* 256: relaxed */
 _Static_assert(sizeof(jw_vsig) == JV_LAST + 2, "one for each operation");
 
-#if !QJS_JIT_AHEAD
+#if !QJS_WASM_INTERPRET
 static uint32_t vec_other(W *w, int op, uint32_t a, uint32_t b);
 
 static int vec_rep(int op)

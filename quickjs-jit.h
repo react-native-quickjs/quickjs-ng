@@ -45,6 +45,25 @@
 #error "QJS_WASM needs the register VM (QJS_REGVM) with one-word values (QJS_NAN_BOXING64)"
 #endif
 
+/* Modules are only interpreted although there is a JIT, which then compiles JavaScript alone. What is kept of a module comes from the runtime's
+   allocator as in a build without the compiler. */
+#ifndef QJS_WASM_INTERPRET
+#define QJS_WASM_INTERPRET QJS_JIT_AHEAD
+#endif
+
+#if QJS_JIT || QJS_WASM
+#include <stddef.h>
+/* Where memory comes from when the program gives it, see JSJITMemoryFunctions. */
+typedef struct JSJitHost {
+    void *opaque;
+    void *(*reserve)(void *opaque, void *hint, size_t size, int code);
+    void (*release)(void *opaque, void *base, size_t size, int code);
+    void (*used)(void *opaque, size_t bytes);
+    struct JSRuntime *rt;
+    size_t in_use;
+} JSJitHost;
+#endif
+
 /* The processor code is made for. It is the one this runs on, except in a tool that compiles for another one. */
 #if defined(QJS_JIT_TARGET_ARM64) && QJS_JIT_TARGET_ARM64
 #define JJ_X64 0

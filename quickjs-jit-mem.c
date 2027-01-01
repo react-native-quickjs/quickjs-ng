@@ -27,7 +27,18 @@
 #else
 #define MEM_SWITCHED 0
 #endif
+#include "quickjs.h"
 #include "quickjs-jit-ir.h"
+
+static void host_uses(JSJitHost *h, size_t *counted, size_t now)
+{
+    if (h == NULL || now == *counted)
+        return;
+    h->in_use += now - *counted;
+    *counted = now;
+    if (h->used != NULL)
+        h->used(h->opaque, h->in_use);
+}
 
 #if QJS_JIT
 #define MEM_RESERVE   ((size_t)64 << 20)
@@ -40,6 +51,8 @@
 typedef struct MemFree { struct MemFree *next; uint32_t off, size; } MemFree;
 
 struct JSJitMem {
+    JSJitHost *host;
+    size_t counted;
     uint8_t *base;
     size_t reserve, page;
     size_t top;                    /* end of the regions handed out */
@@ -57,10 +70,31 @@ struct JSJitMem {
     uint8_t veneer_reg[MEM_VENEERS];
 };
 
-static void *mem_map(void *hint, size_t size)
+/* What is noted beside the code. */
+static void *mem_note(JSJitHost *h, size_t size) { return h != NULL ? js_malloc_rt(h->rt, size) : malloc(size); }
+static void mem_note_free(JSJitHost *h, void *p)
+{
+    if (h != NULL)
+        js_free_rt(h->rt, p);
+    else
+        free(p);
+}
+
+static void mem_unmap(JSJitHost *h, void *p, size_t size)
+{
+    if (h != NULL)
+        h->release(h->opaque, p, size, 1);
+    else
+        munmap(p, size);
+}
+
+static void *mem_map(JSJitHost *h, void *hint, size_t size)
 {
     int prot = PROT_NONE, flags = MAP_PRIVATE | MAP_ANONYMOUS;
     void *p;
+
+    if (h != NULL)
+        return h->reserve(h->opaque, hint, size, 1);
 #if MEM_SWITCHED
     prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     flags |= MAP_JIT;
@@ -82,14 +116,16 @@ static int mem_reaches(const uint8_t *base, size_t size, const void *addr)
     return d0 < max && d0 > -max && d1 < max && d1 > -max;
 }
 
-JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
+JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr, JSJitHost *host)
 {
-    JSJitMem *m = calloc(1, sizeof(*m));
+    JSJitMem *m = mem_note(host, sizeof(*m));
     int64_t step = (int64_t)16 << 20;
     int k;
 
     if (m == NULL)
         return NULL;
+    memset(m, 0, sizeof(*m));
+    m->host = host;
     m->page = (size_t)sysconf(_SC_PAGESIZE);
 #if QJS_JIT_DEBUG
     if (js_env("QJS_JIT_FAR") != NULL)      /* as in a process with no room near the engine: every helper is called through the table */
@@ -100,19 +136,19 @@ JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
     for (k = 1; k <= 24 && m->base == NULL; k++) {
         int64_t d = (k & 1 ? 1 : -1) * (int64_t)((k + 1) / 2) * step + (k & 1 ? 0 : -(int64_t)MEM_RESERVE);
         void *hint = (void *)(((intptr_t)near_addr + d) & ~(intptr_t)(MEM_REGION - 1));
-        uint8_t *p = mem_map(hint, m->reserve);
+        uint8_t *p = mem_map(host, hint, m->reserve);
 
         if (p == NULL)
             break;
         if (mem_reaches(p, m->reserve, near_addr) || k == 24)
             m->base = p;
         else
-            munmap(p, m->reserve);
+            mem_unmap(host, p, m->reserve);
     }
     if (m->base == NULL)
-        m->base = mem_map(NULL, m->reserve);
+        m->base = mem_map(host, NULL, m->reserve);
     if (m->base == NULL) {
-        free(m);
+        mem_note_free(host, m);
         return NULL;
     }
     m->limit = limit;
@@ -120,11 +156,12 @@ JSJitMem *js_jit_mem_new(size_t limit, const void *near_addr)
     m->top = (MEM_VENEERS * VENEER_SIZE + MEM_REGION - 1) & ~(MEM_REGION - 1);
 #if !MEM_SWITCHED
     if (mprotect(m->base, m->top, PROT_READ | PROT_WRITE) != 0 || mprotect(m->base, m->top, PROT_READ | PROT_EXEC) != 0) {
-        munmap(m->base, m->reserve);
-        free(m);
+        mem_unmap(host, m->base, m->reserve);
+        mem_note_free(host, m);
         return NULL;
     }
 #endif
+    host_uses(host, &m->counted, m->top);
     return m;
 }
 
@@ -139,14 +176,15 @@ void js_jit_mem_free_all(JSJitMem *m)
         for (b = 0; b < MEM_BINS; b++)
             for (f = m->bin[r][b]; f != NULL; f = next) {
                 next = f->next;
-                free(f);
+                mem_note_free(m->host, f);
             }
     for (f = m->spare; f != NULL; f = next) {
         next = f->next;
-        free(f);
+        mem_note_free(m->host, f);
     }
-    munmap(m->base, m->reserve);
-    free(m);
+    mem_unmap(m->host, m->base, m->reserve);
+    host_uses(m->host, &m->counted, 0);
+    mem_note_free(m->host, m);
 }
 
 void js_jit_mem_span(const JSJitMem *m, uintptr_t *lo, uintptr_t *hi)
@@ -173,7 +211,7 @@ static void mem_put(JSJitMem *m, int r, size_t off, size_t size)
         return;
     if (f != NULL)
         m->spare = f->next;
-    else if ((f = malloc(sizeof(*f))) == NULL)
+    else if ((f = mem_note(m->host, sizeof(*f))) == NULL)
         return;                     /* the block is lost until the runtime ends */
     f->off = (uint32_t)off;
     f->size = (uint32_t)size;
@@ -197,7 +235,7 @@ static int mem_merge(JSJitMem *m, int r)
     for (b = 0; b < MEM_BINS; b++)
         for (f = m->bin[r][b]; f != NULL; f = f->next)
             n++;
-    if (n < 2 || (v = malloc(n * sizeof(*v))) == NULL)
+    if (n < 2 || (v = mem_note(m->host, n * sizeof(*v))) == NULL)
         return 0;
     for (b = 0, i = 0; b < MEM_BINS; b++) {
         for (f = m->bin[r][b]; f != NULL; f = f->next)
@@ -217,7 +255,7 @@ static int mem_merge(JSJitMem *m, int r)
         f->next = m->bin[r][b];
         m->bin[r][b] = f;
     }
-    free(v);
+    mem_note_free(m->host, v);
     return joined;
 }
 
@@ -266,6 +304,7 @@ void *js_jit_mem_alloc(JSJitMem *m, size_t size, int r)
         m->reg[r].end = m->top + need;
         memset(&m->kind[m->top / MEM_REGION], r, need / MEM_REGION);
         m->top += need;
+        host_uses(m->host, &m->counted, m->top);
     }
     {
         size_t off = m->reg[r].cur;
@@ -421,15 +460,23 @@ int js_jit_link_helper(JSJitMem *m, uint8_t *at, const void *target, int tail) {
 
 /* ---- the optimizer's memory, which the reader of WebAssembly uses too ---- */
 
-int jj_arena_init(JJArena *a) { return jj_arena_init_cap(a, JJ_ARENA_CAP); }
+int jj_arena_init(JJArena *a, JSJitHost *host) { return jj_arena_init_cap(a, JJ_ARENA_CAP, host); }
 
-int jj_arena_init_cap(JJArena *a, size_t cap)
+int jj_arena_init_cap(JJArena *a, size_t cap, JSJitHost *host)
 {
-    void *p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p;
 
     memset(a, 0, sizeof(*a));
-    if (p == MAP_FAILED)
-        return -1;
+    if (host != NULL) {
+        p = host->reserve(host->opaque, NULL, cap, 0);
+        if (p == NULL)
+            return -1;
+    } else {
+        p = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED)
+            return -1;
+    }
+    a->host = host;
     a->base = p;
     a->cap = a->top = a->low = cap;
     return 0;
@@ -437,9 +484,19 @@ int jj_arena_init_cap(JJArena *a, size_t cap)
 
 void jj_arena_free(JJArena *a)
 {
-    if (a->base != NULL)
+    if (a->base != NULL && a->host != NULL) {
+        host_uses(a->host, &a->counted, 0);
+        a->host->release(a->host->opaque, a->base, a->cap, 0);
+    } else if (a->base != NULL) {
         munmap(a->base, a->cap);
+    }
     a->base = NULL;
+}
+
+void jj_arena_count(JJArena *a)
+{
+    if (a->base != NULL)
+        host_uses(a->host, &a->counted, (a->used > a->dirty ? a->used : a->dirty) + (a->cap - a->low));
 }
 
 /* Ready for the next compile. The pages stay, so a compile neither maps memory nor takes a page fault for it. What was used is cleared where it is

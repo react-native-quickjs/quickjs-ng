@@ -1115,6 +1115,7 @@ struct JSRuntime {
 #if QJS_JIT
     struct JSJit *jit;              /* NULL when there is none */
     int jit_none;                   /* and why, JS_JIT_NO_... */
+    JSJitHost jit_host;             /* with `reserve` when the program gives the JIT's memory */
     JSObject *re_same;              /* the RegExp.prototype last found to be as the engine made it; watched, and forgotten when it changes */
     JSObject *arr_same[3];          /* Array.prototype, Array and Object.prototype, while `slice` and `concat` of a plain array make plain arrays */
     struct JSJitAct *jit_act;       /* the innermost entry from C into optimized code */
@@ -1708,6 +1709,7 @@ static void js_jit_free(JSRuntime *rt);
 struct JSJitCo;
 static void js_jit_co_free(JSRuntime *rt, struct JSJitCo *r);
 static void js_jit_none(JSRuntime *rt);
+static inline JSJitHost *js_jit_host(JSRuntime *rt) { return rt->jit_host.reserve != NULL ? &rt->jit_host : NULL; }
 static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
 static void js_jit_here(JSRuntime *rt);
@@ -6518,7 +6520,7 @@ static int js_nb64_addresses_fit(const JSMallocFunctions *mf, void *opaque)
 }
 #endif
 
-JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+static JSRuntime *js_new_runtime(const JSMallocFunctions *mf, void *opaque, const struct JSJITMemoryFunctions *jit)
 {
     JSRuntime *rt;
     JSMallocState ms;
@@ -6672,13 +6674,29 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     fn_sample_start(rt);
 #endif
 #if QJS_JIT
+    if (jit != NULL)
+        rt->jit_host = (JSJitHost){ jit->opaque, jit->reserve, jit->release, jit->used, rt, 0 };
     js_jit_new(rt);
+#else
+    (void)jit;
 #endif
     return rt;
  fail:
     JS_FreeRuntime(rt);
     return NULL;
 }
+
+JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
+{
+    return js_new_runtime(mf, opaque, NULL);
+}
+
+#if QJS_JIT
+JSRuntime *JS_NewRuntime3(const JSMallocFunctions *mf, void *opaque, const JSJITMemoryFunctions *jit)
+{
+    return js_new_runtime(mf, opaque, jit);
+}
+#endif
 
 void *JS_GetRuntimeOpaque(JSRuntime *rt)
 {

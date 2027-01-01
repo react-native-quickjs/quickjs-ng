@@ -56,7 +56,7 @@ static int fresh(JWComp *c, uint32_t len)
     }
     jj_arena_free(&c->a);
     c->cap = 0;
-    if (jj_arena_init_cap(&c->a, need) != 0) {
+    if (jj_arena_init_cap(&c->a, need, jw_memory_host()) != 0) {
         memset(&c->a, 0, sizeof(c->a));
         return 0;
     }
@@ -79,7 +79,7 @@ int jw_validate(JWComp *c, uint32_t i, char *err, size_t nerr)
     return 0;
 }
 
-#if !QJS_JIT_AHEAD
+#if !QJS_WASM_INTERPRET
 /* The build gives a checksum of the sources (jit/jit.cmake). Without one, the time this file was compiled has to do. */
 #ifndef QJS_WASM_BUILD_ID
 #define QJS_WASM_BUILD_ID __DATE__ " " __TIME__
@@ -285,5 +285,5 @@ fail:
     jw_free(buf);
     return NULL;
 }
-#endif /* !QJS_JIT_AHEAD */
+#endif /* !QJS_WASM_INTERPRET */
 #endif /* QJS_WASM */

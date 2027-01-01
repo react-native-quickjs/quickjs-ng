@@ -28,7 +28,7 @@
 #include "quickjs-wasm.h"
 #include "quickjs-jit-ir.h"
 
-#define JW_COMPILER         (!QJS_JIT_AHEAD)
+#define JW_COMPILER         (!QJS_WASM_INTERPRET)
 #ifndef JW_TEST_ENV
 #define JW_TEST_ENV         QJS_JIT_DEBUG   /* the environment says how functions run and where code is kept */
 #endif
@@ -115,6 +115,7 @@ typedef struct JWStore {
     uint32_t nmems, gc_mems;        /* memories there are, and at how many the collector looks for ones nobody uses */
     JSJitMem *code;
     uint8_t code_failed;
+    JSJitHost *host;                /* whose memory the code lies in; NULL: the system's */
     int cache_dir;                  /* the folder for code, or -1 */
     JSWasmCache cache;
 } JWStore;
@@ -122,12 +123,17 @@ typedef struct JWStore {
 
 /* ---- blocks, see quickjs-wasm.h ---- */
 
-#if QJS_JIT_AHEAD
+#if !QJS_JIT
+#define js_jit_host(rt) ((JSJitHost *)NULL)    /* only a program with the JIT can give this memory */
+#endif
+
+#if QJS_WASM_INTERPRET
 typedef union JWBlock { JSRuntime *rt; uint8_t room[16]; } JWBlock;
 static _Thread_local JSRuntime *jw_memory_rt;   /* NULL: the C library's */
 
 static inline void jw_memory_of(JSRuntime *rt) { jw_memory_rt = rt; }
 static inline void jw_memory_as(const void *block) { jw_memory_rt = ((const JWBlock *)block)[-1].rt; }
+JSJitHost *jw_memory_host(void) { return jw_memory_rt != NULL ? js_jit_host(jw_memory_rt) : NULL; }
 
 static void *jw_block(JWBlock *b, JSRuntime *rt)
 {
@@ -186,6 +192,7 @@ void jw_free(void *ptr)
 #else
 static inline void jw_memory_of(JSRuntime *rt) { (void)rt; }
 static inline void jw_memory_as(const void *block) { (void)block; }
+JSJitHost *jw_memory_host(void) { return NULL; }
 #endif
 
 #if QJS_EMBED
@@ -1772,7 +1779,7 @@ static const JWSaved *jw_saved(const JWModule *m)
 static JSJitMem *jw_code_memory(JWStore *st)
 {
     if (st->code == NULL && !st->code_failed) {
-        st->code = js_jit_mem_new(JW_MEM_CODE, (const void *)(uintptr_t)jw_trap_at);
+        st->code = js_jit_mem_new(JW_MEM_CODE, (const void *)(uintptr_t)jw_trap_at, st->host);
         st->code_failed = st->code == NULL;
 #if QJS_WASM_GUARD
         if (st->code != NULL) {
@@ -5853,6 +5860,7 @@ static int jw_store_new(JSRuntime *rt)
     }
     st->limkeep = JW_KEEP_MIN;
     st->gc_mems = 32;
+    st->host = js_jit_host(rt);
     st->cache_dir = -1;
 #if QJS_EMBED
     st->cls[JO_MEMORY] = JS_CLASS_WASM_MEMORY;

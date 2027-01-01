@@ -753,7 +753,7 @@ static int im_place(JSJitImage *M, JSContext *ctx, JSFunctionBytecode *b, uint32
     }
     r.p = M->raw;
     r.end = M->raw + e->raw_len;
-    if (job->in.arena.base == NULL && jj_arena_init(&job->in.arena) != 0)
+    if (job->in.arena.base == NULL && jj_arena_init(&job->in.arena, js_jit_host(rt)) != 0)
         return 0;
     if ((co = js_mallocz_rt(rt, sizeof(*co))) == NULL)
         return 0;

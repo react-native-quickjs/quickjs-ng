@@ -548,7 +548,7 @@ static void js_wasm_module_gone(JWModule *m)
     __atomic_store_n(&s->rt, NULL, __ATOMIC_RELEASE);
     s->m = NULL;
     m->shared = NULL;
-#if !QJS_JIT_AHEAD
+#if !QJS_WASM_INTERPRET
     m->bytes = NULL; /* they are those of `s` */
     m->consts = NULL;
 #endif
@@ -572,7 +572,7 @@ QJSWasmModule *JS_GetWasmModule(JSContext *ctx, JSValueConst obj)
         s->refs = 1;
         s->m = m;
         s->rt = ctx->rt;
-#if QJS_JIT_AHEAD
+#if QJS_WASM_INTERPRET
         /* those of the module end with the runtime */
         s->bytes = malloc(m->len != 0 ? m->len : 1);
         s->consts = m->consts != NULL ? malloc(m->nconsts + 1) : NULL;

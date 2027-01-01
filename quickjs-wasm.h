@@ -38,12 +38,12 @@
 #define JW_GUARD_FRONT  65536                           /* and in front of it: an address with a negative number added */
 
 /*
- * Blocks for what is kept of a module, for the check of it and for the interpreter. An engine without the compiler does all of this on the thread of
+ * Blocks for what is kept of a module, for the check of it and for the interpreter. An engine that only interprets modules does all of this on the thread of
  * the runtime, so there they come from the runtime's allocator, are counted by it and end with the runtime: jw_memory_of says for which runtime the
  * next ones are, jw_memory_as that they are for the one that `block` is of. The compiler works on threads of its own, and its tool has no runtime:
  * they use the C library.
  */
-#if QJS_JIT_AHEAD
+#if QJS_WASM_INTERPRET
 void *jw_malloc(size_t size);
 void *jw_calloc(size_t count, size_t size);
 void *jw_realloc(void *ptr, size_t size);
@@ -54,6 +54,8 @@ void jw_free(void *ptr);
 #define jw_realloc  realloc
 #define jw_free     free
 #endif
+
+JSJitHost *jw_memory_host(void);  /* of the runtime that jw_memory_of named, or NULL */
 
 /* ---- limits: those of the JavaScript interface's specification, but for the memory ---- */
 #define JW_MAX_MODULE       (1u << 30)

@@ -1742,7 +1742,7 @@ static int im_build_file(JSRuntime *rt)
         js_jit_selfs_init(J, K->ctx);
     K->done = 1;
     K->job = calloc(1, sizeof(*K->job));
-    if (K->job == NULL || jj_arena_init_cap(&K->job->in.arena, IM_ARENA) != 0)
+    if (K->job == NULL || jj_arena_init_cap(&K->job->in.arena, IM_ARENA, js_jit_host(J->rt)) != 0)
         return -1;
     J->mode = JS_JIT_FULL;
     if (js_env("QJS_JIT_INL") != NULL)

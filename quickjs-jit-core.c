@@ -80,7 +80,7 @@ QCModule *qc_module_new(void)
 {
     QCModule *m = calloc(1, sizeof(*m));
 
-    if (m != NULL && jj_arena_init(&m->arena) < 0) {
+    if (m != NULL && jj_arena_init(&m->arena, NULL) < 0) {
         free(m);
         return NULL;
     }

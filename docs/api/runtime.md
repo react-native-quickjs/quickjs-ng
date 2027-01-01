@@ -74,6 +74,42 @@ The allocator given to [`JS_NewRuntime2()`](#JS_NewRuntime2).
 | `js_realloc` | Resizes a block and returns its new address. |
 | `js_malloc_usable_size` | Returns the real size of a block, or `0` when the allocator cannot tell. May be `NULL`. |
 
+### JS_NewRuntime3 <Badge type="warning" text="QJS_JIT" /> {#JS_NewRuntime3}
+
+```c
+JSRuntime *JS_NewRuntime3(const JSMallocFunctions *mf, void *opaque, const JSJITMemoryFunctions *jit);
+```
+
+Creates a runtime as [`JS_NewRuntime2()`](#JS_NewRuntime2) does, whose JIT takes its memory from your functions too. Use it to count that memory, or to decide which runtimes may make code.
+
+| Parameter | Description |
+|---|---|
+| `mf` | The allocator. |
+| `opaque` | Passed to the allocator. |
+| `jit` | Where the JIT's memory comes from. `NULL` takes it from the system. |
+
+**Returns** The new runtime, or `NULL`, as `JS_NewRuntime2()`.
+
+### JSJITMemoryFunctions <Badge type="warning" text="QJS_JIT" /> {#JSJITMemoryFunctions}
+
+```c
+typedef struct JSJITMemoryFunctions {
+    void *opaque;
+    void *(*reserve)(void *opaque, void *hint, size_t size, int code);
+    void (*release)(void *opaque, void *base, size_t size, int code);
+    void (*used)(void *opaque, size_t bytes);
+} JSJITMemoryFunctions;
+```
+
+They are called on the runtime's thread while anything may run, so they must not call the engine.
+
+| Field | Description |
+|---|---|
+| `opaque` | Passed to the functions. |
+| `reserve` | Returns the address of `size` bytes, near `hint` if it can, or `NULL`. With `code` it is memory that can be made executable: mapped with `MAP_JIT` on macOS, and elsewhere memory that `mprotect()` may change. Other memory can be read and written, and is zero. After a `NULL` for code the runtime interprets. Without this function nothing is set up for the JIT. |
+| `release` | Takes all of it back. |
+| `used` | Hears how many of the reserved bytes are in use, whenever that changes. What a compile uses counts once it has ended. May be `NULL`. |
+
 ### JS_FreeRuntime {#JS_FreeRuntime}
 
 ```c
