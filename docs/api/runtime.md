@@ -45,7 +45,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque);
 
 Creates a runtime that takes its memory from your own allocator.
 
-All of its memory comes from there, that of buffers and the tables of the garbage collector too. The memory of what other threads ask for (`JS_RequestInterrupt()`), of the debugger and of WebAssembly does not, nor does the nursery (`JS_SetNursery()`). When the allocator returns `NULL` for a table of the collector, the collection does without it.
+All of its memory comes from there, that of buffers and the tables of the garbage collector too. The memory of what other threads ask for (`JS_RequestInterrupt()`), of the debugger and of WebAssembly does not, nor does the nursery (`JS_SetNursery()`), nor, on 64-bit Linux and Android, what describes the properties of objects, which has to lie at low addresses. When the allocator returns `NULL` for a table of the collector, the collection does without it.
 
 | Parameter | Description |
 |---|---|
