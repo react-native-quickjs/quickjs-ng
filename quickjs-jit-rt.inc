@@ -3644,8 +3644,10 @@ static int jit_holds_lone(const JSJitCode *co)
 
     for (i = 0; i < co->refs.nv; i++) {
         const JSObject *p = JS_VALUE_GET_TAG(co->refs.v[i]) == JS_TAG_OBJECT ? JS_VALUE_GET_OBJ(co->refs.v[i]) : NULL;
+        const JSFunctionBytecode *b = p != NULL && JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION ? p->u.func.function_bytecode : NULL;
 
-        if (p != NULL && JS_CLASS(p) == JS_CLASS_BYTECODE_FUNCTION && p->u.func.function_bytecode->jit_lone && p->u.func.function_bytecode->jit_clos > 1)
+        /* saved code has a function object without code in the place of one that is not there */
+        if (b != NULL && b->jit_lone && b->jit_clos > 1)
             return 1;
     }
     return 0;
