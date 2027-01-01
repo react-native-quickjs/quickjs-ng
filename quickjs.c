@@ -353,9 +353,9 @@ const char* JS_GetVersion(void) {
    other value. Each VM build has its own value, since the two builds write
    different function bodies; bump the value of the build whose format changes. */
 #if QJS_REGVM
-#define BC_VERSION (0x80 + 28) /* register bytecode */
+#define BC_VERSION (0x80 + 29) /* register bytecode */
 #else
-#define BC_VERSION 33 /* stack bytecode */
+#define BC_VERSION 34 /* stack bytecode */
 #endif
 
 static inline JSValueConst *vc(JSValue *vals)
@@ -110401,8 +110401,10 @@ static void bc_put_skim_pos(BCWriterState *s, const JSLateBody *l)
             bc_put_sleb128(s, r->line_start);
             bc_put_u8(s, r->got_lf | r->home << 1);
         }
-        for (i = 0; i < at.inner->name_count; i++)
-            bc_put_atom(s, names[i]);
+        for (i = 0; i < at.inner->name_count; i++) {
+            bc_put_atom(s, names[i] & ~JS_SKIM_ASSIGNED);   /* the mark would make it an index */
+            bc_put_u8(s, (names[i] & JS_SKIM_ASSIGNED) != 0);
+        }
     }
 }
 
@@ -112847,6 +112849,14 @@ static __exception int bc_get_skim_inner(BCReaderState *s, JSSkimInner **pin)
     for (i = 0; i < name_count; i++) {
         if (bc_get_atom(s, &names[i]))
             return -1;
+        if (__JS_AtomIsTaggedInt(names[i])) {
+            names[i] = JS_ATOM_NULL;
+            goto invalid;
+        }
+        if (bc_get_u8(s, &v8))
+            return -1;
+        if (v8)
+            names[i] |= JS_SKIM_ASSIGNED;
     }
     return 0;
  invalid:
