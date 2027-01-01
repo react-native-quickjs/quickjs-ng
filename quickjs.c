@@ -70188,8 +70188,12 @@ static int add_var_at(JSContext *ctx, JSFunctionDef *fd, JSAtom name, int scope_
     vd->func_pool_idx = -1;
     if (name == JS_ATOM__with_)
         fd->has_with_var = true;
-    if (update_var_htab(ctx, fd))
+    if (update_var_htab(ctx, fd)) {
+        /* the table is for one less, and a function whose code is made later is tried again with both */
+        JS_FreeAtom(ctx, name);
+        fd->var_count--;
         goto fail;
+    }
     return fd->var_count - 1;
  fail:
     dbuf_set_error(&fd->byte_code);
