@@ -2939,6 +2939,31 @@ static void compile_leaves_nothing(void)
     JS_FreeRuntime(rt);
 }
 
+/* the parser skims the body of a constructor, but not the code in front of it that sets the fields */
+static void constructor_leaves_nothing(void)
+{
+    static const char source[] = "{ class A { constructor() { this.x = 1; } } class B extends A { constructor() { super(); } } new B().x; }";
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage m;
+    int64_t before = 0;
+    int i;
+
+    for (i = 0; i < 40; i++) {
+        JSValue v = JS_Eval(ctx, source, strlen(source), "a", JS_EVAL_TYPE_GLOBAL);
+
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &m);
+        if (i == 19)
+            before = m.malloc_count;
+    }
+    assert(m.malloc_count == before);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* a source that is given away comes back once: when the last of its functions is gone, or at once if there is none or it is no program */
 static void owned_source(void)
 {
@@ -5301,6 +5326,7 @@ int main(void)
     owned_file_names();
     bytecode_without_debug();
     compile_leaves_nothing();
+    constructor_leaves_nothing();
     lazy_functions_oom();
     function_constants_oom();
     eval_one_block_oom();
