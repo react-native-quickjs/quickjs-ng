@@ -135,7 +135,8 @@ static int take_error(JSContext *ctx, char *err, size_t size)
     else
         JS_FreeValue(ctx, JS_GetException(ctx));
     JS_FreeValue(ctx, e);
-    return lost && strstr(err, "out of memory") != NULL ? 1 : 2;
+    /* a large request that fails where a little is left is an error the script can catch */
+    return strstr(err, "out of memory") != NULL && (lost || strncmp(err, "RangeError", 10) == 0) ? 1 : 2;
 }
 
 static int run(JSContext *ctx, const char *src, size_t len, int module, char *err, size_t size)
