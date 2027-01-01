@@ -3141,6 +3141,10 @@ static __attribute__((noinline)) void js_jit_install(JSJit *J)
 
         js_jit_finish(J->rt, l);
         jj_arena_count(&l->in.arena);
+        if (l->in.arena.host != NULL && l->in.arena.host->in_use > J->mem_limit) {
+            jj_arena_free(&l->in.arena);        /* a host counts it with the code */
+            l->arena = 0;
+        }
         J->jobs_out--;
         l->next = J->free;
         J->free = l;
