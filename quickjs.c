@@ -20564,12 +20564,14 @@ static void y_collect(JSRuntime *rt)
 static no_inline void gc_free_lost(JSRuntime *rt)
 {
     JSGCObjectHeader *p;
-    uint32_t i, n = 0;
+    GCVec *noted[2] = { &rt->gcp.dying, &rt->zero };        /* these are freed from there */
+    uint32_t i, k, n[2] = { 0, 0 };
 
     rt->zero_lost = false;
     rt->gc_phase = JS_GC_PHASE_DECREF;
-    for (; n < rt->gcp.dying.n; n++)
-        JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[n], 0);
+    for (k = 0; k < 2; k++)
+        for (; n[k] < noted[k]->n; n[k]++)
+            JS_SET_GC_IN_ZCT((JSGCObjectHeader *)noted[k]->v[n[k]], 0);
     GC_EACH(rt, p) {
         if (!JS_GC_IN_ZCT(p) || JS_GC_ENROLLED(p))
             continue;
@@ -20577,11 +20579,13 @@ static no_inline void gc_free_lost(JSRuntime *rt)
             free_gc_object(rt, p);
         else
             JS_SET_GC_IN_ZCT(p, 0);
-        for (; n < rt->gcp.dying.n; n++)        /* what died with it */
-            JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[n], 0);
+        for (k = 0; k < 2; k++)                 /* what died with it */
+            for (; n[k] < noted[k]->n; n[k]++)
+                JS_SET_GC_IN_ZCT((JSGCObjectHeader *)noted[k]->v[n[k]], 0);
     }
-    for (i = 0; i < n; i++)
-        JS_SET_GC_IN_ZCT((JSGCObjectHeader *)rt->gcp.dying.v[i], 1);
+    for (k = 0; k < 2; k++)
+        for (i = 0; i < n[k]; i++)
+            JS_SET_GC_IN_ZCT((JSGCObjectHeader *)noted[k]->v[i], 1);
     rt->gc_phase = JS_GC_PHASE_NONE;
     if (rt->zero.n != 0)
         free_zero_refcount(rt);
