@@ -105757,11 +105757,12 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         b->arg_count = fd->arg_count;
         b->defined_arg_count = fd->defined_arg_count;
         b->var_ref_count = fd->var_ref_count;
-        js_free(ctx, fd->args);
-        js_free(ctx, fd->vars);
-        js_free(ctx, fd->vars_htab);
-        js_free(ctx, fd->scope_index);
     }
+    /* they may be there although none is counted (js_drop_params_code) */
+    js_free(ctx, fd->args);
+    js_free(ctx, fd->vars);
+    js_free(ctx, fd->vars_htab);
+    js_free(ctx, fd->scope_index);
     b->cpool_count = fd->cpool_count;
     if (b->cpool_count) {
         b->cpool = (void *)((uint8_t*)b + cpool_offset);
