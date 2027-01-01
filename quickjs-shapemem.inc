@@ -6,11 +6,7 @@
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-#if QJS_ONE_HEAD
-#define SM_SIZE  ((size_t)1 << 29)
-#else
 #define SM_SIZE  ((size_t)1 << 30)
-#endif
 #define SM_SMALL 2048
 #define SM_LISTS (SM_SMALL / 32 + 32)
 
@@ -31,7 +27,7 @@ static void js_shape_mem_init(void)
 
         if (p == MAP_FAILED)
             continue;
-        if ((uintptr_t)p + SM_SIZE <= (uintptr_t)1 << (QJS_ONE_HEAD ? 30 : 32)) {
+        if ((uintptr_t)p + SM_SIZE <= (uintptr_t)1 << 32) {
             js_shape_mem.base = js_shape_mem.next = p;
             js_shape_mem.end = js_shape_mem.base + SM_SIZE;
             return;

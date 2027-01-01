@@ -96,17 +96,5 @@ static no_inline void *gc_block_gone(JSRuntime *rt, void *p)
 }
 
 /* Memory for an object */
-#if QJS_ONE_HEAD
-static void *js_obj_malloc_rt(JSRuntime *rt, size_t size) { return om_malloc(rt, size); }
-static void *js_obj_malloc(JSContext *ctx, size_t size)
-{
-    void *p = om_malloc(ctx->rt, size);
-
-    if (unlikely(p == NULL))
-        JS_ThrowOutOfMemory(ctx);
-    return p;
-}
-#else
 #define js_obj_malloc_rt js_gc_malloc_rt
 #define js_obj_malloc js_gc_malloc
-#endif

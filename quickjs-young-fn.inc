@@ -128,7 +128,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     Y_NEW_HEAD(cell, head + si);
     JS_HEAD_CLEAR(p);
     JS_SET_EXTENSIBLE(p, true);
-    JS_SET_CTOR_NEW(p, c->has_prototype);
+    JS_SET_CTOR(p, c->has_prototype);
     JS_SET_ROOM(p, sh->room);
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
     JS_SET_REFS_INSIDE(p, c->closure_var_count != 0);

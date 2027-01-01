@@ -774,7 +774,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
                 return r;
             p = JS_VALUE_GET_OBJ(r);
         }
-        JS_SET_CTOR_NEW(p, c->has_prototype);
+        JS_SET_CTOR(p, c->has_prototype);
         to = js_object_record(p);
         for (i = 0; i < (int)nref; i++) {
             const JSClosureVar *v = &c->closure_var[i];

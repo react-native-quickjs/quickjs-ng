@@ -571,23 +571,24 @@ typedef struct JSMallocState {
 #ifndef QJS_FAIL_ALLOC
 #define QJS_FAIL_ALLOC 0
 #endif
-/* An object names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc). */
+/* GCC defines this itself, and so does Clang from version 23 on. */
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
+#define __SANITIZE_ADDRESS__ 1
+#endif
+#endif
+/* An object takes 16 bytes and its properties, the header of its block included, where the two below are on:
+   it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
+   of its shape, and the room for properties follows from the size of its block. There is no place then for the kind of a packed array, hosts of QJS_EMBED know
+   the other layout, and with AddressSanitizer a block does not know its size. */
 #ifndef QJS_SHAPE32
 #define QJS_SHAPE32 0
 #endif
-/* The flags of an object take 32 bits: its class is that of its shape, and the room for properties follows from the size of its block. */
 #ifndef QJS_SMALL_HEAD
-#define QJS_SMALL_HEAD 0
-#endif
-/* The header of an object's block and the flags are one: see quickjs-objmem.inc. */
-#ifndef QJS_ONE_HEAD
-#define QJS_ONE_HEAD 0
-#endif
-#if QJS_ONE_HEAD && !QJS_SMALL_HEAD
-#error "QJS_ONE_HEAD needs QJS_SMALL_HEAD"
+#define QJS_SMALL_HEAD QJS_SHAPE32
 #endif
 #if QJS_SMALL_HEAD && (!QJS_SHAPE32 || QJS_PACKED_ARRAYS || QJS_EMBED)
-#error "QJS_SMALL_HEAD needs QJS_SHAPE32, and has no place for the kind of a packed array; hosts of QJS_EMBED know the other layout"
+#error "QJS_SMALL_HEAD needs QJS_SHAPE32, and goes with neither QJS_PACKED_ARRAYS nor QJS_EMBED"
 #endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
@@ -597,12 +598,6 @@ typedef struct JSMallocState {
 /* Upper bound on empty arenas kept for reuse, runtime-wide, so small
    allocations can reuse a block instead of asking the system allocator. */
 
-/* GCC defines this itself, and so does Clang from version 23 on. */
-#if defined(__has_feature)
-#if __has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__)
-#define __SANITIZE_ADDRESS__ 1
-#endif
-#endif
 /* QJS_ASAN_ARENAS: a build with AddressSanitizer that keeps the arenas, to test the walk over them. */
 #if (defined(__SANITIZE_ADDRESS__) && !defined(QJS_ASAN_ARENAS)) || defined(FORCE_GC_AT_MALLOC)
 /* Route every allocation through the backing malloc so each block is seen
@@ -671,63 +666,18 @@ typedef struct JSMallocBlockHeader {
     } u;
     uint8_t  block_size_idx;
     /* What every object of the collector has: it is nothing but this and its own fields. */
-#if QJS_ONE_HEAD
-    uint8_t  gc_obj_type : 3;
-#else
     uint8_t  gc_obj_type : 4; /* JSGCObjectTypeEnum for GC objects */
-#endif
     uint8_t  enrolled : 1;    /* in the table of a collection in pieces, which has its count (quickjs-gcpiece.inc) */
     uint8_t  in_zct : 1;      /* waits to be freed: named in one of the tables of what had a count of zero */
     uint8_t  mark : 1;        /* used by the cycle collector */
     uint8_t  gc_notrace : 1;  /* the collector does not look at it: it is in no cycle */
-#if QJS_ONE_HEAD
-    uint8_t  is_object : 1;   /* 0: see JSObjHead */
-#endif
     int      ref_count;
     _Alignas(JS_ARENA_ALIGN) uint8_t user_data[];
 } JSMallocBlockHeader;
 
 /* The header of a block that was in no use before */
-#if QJS_ONE_HEAD
-#define JS_BLOCK_NO_OBJECT(b) ((b)->is_object = 0)
-#else
 #define JS_BLOCK_NO_OBJECT(b) ((void)0)
-#endif
 
-#if QJS_ONE_HEAD
-/* What an object has in place of a JSMallocBlockHeader: the address of its shape, a multiple of 32 below 1 GB, with flags in the bits that leaves. The highest
-   one is JSMallocBlockHeader.is_object of any other block. */
-typedef struct JSObjHead {
-    union {
-        uint32_t word;
-        struct { uint32_t is_exotic : 1, fast_array : 1, holey : 1, is_prototype : 1, gv_watched : 1, shape_bits : 25, in_zct : 1, is_object : 1; };
-    };
-    int ref_count;
-} JSObjHead;
-/* The rest, in a table at the start of the page or beside the chunk. All are 0 in a new ordinary object. A young cell that stayed has gc_old. */
-typedef struct JSObjSide {
-    uint16_t mark : 1, enrolled : 1, gc_notrace : 1, free_mark : 1, gc_old : 1, gc_young : 1, gc_live : 1, gc_pure : 1, gc_cut : 1, has_weak_ref : 1, is_kept : 1,
-        inextensible : 1, is_constructor : 1, is_HTMLDDA : 1, is_uncatchable_error : 1;
-} JSObjSide;
-#define JS_HEAD_OBJECT 0x80000000u
-#define JS_HEAD_SHAPE  0x3fffffe0u
-typedef struct JSObjPage JSObjPage;
-#define OM_SPARES 16
-typedef struct JSObjMem {
-    void *cache[JS_ARENA_BLOCK_SIZE_COUNT];     /* free blocks that count as used in their pages, by size; the next one is where the object was */
-    uint32_t cache_n[JS_ARENA_BLOCK_SIZE_COUNT];
-    struct list_head partial[JS_ARENA_BLOCK_SIZE_COUNT];        /* pages with a free block, by size */
-    struct list_head regions;   /* OMRegion with a free page */
-    uint32_t n_regions;
-} JSObjMem;
-static inline JSObjSide *js_side(const void *p);
-static inline uint32_t js_obj_room(const void *p);
-static void *om_malloc(JSRuntime *rt, size_t size);
-static void *om_malloc_idx(JSRuntime *rt, unsigned int idx);
-static void om_cache_flush(JSRuntime *rt);
-static void js_obj_free(JSRuntime *rt, void *p);
-static size_t om_usable(const void *p);
-#endif
 
 /* Arenas past the first JS_REGION_AFTER of a runtime are cut from 2 MB regions the kernel is asked to back with one huge page, so that a
    large heap is reached through few address translations. A small heap stays in blocks of the backing allocator. Only with the default
@@ -773,7 +723,7 @@ typedef struct JSGCBlock {
     JSMallocBlockHeader head;
 } JSGCBlock;
 /* What is at a place, in the low bits of its entry (quickjs-gcbox.inc). */
-enum { GCB_HOLE, GCB_ARENA, GCB_OBJS = GCB_ARENA | 2 /* an arena that has had an object of the collector */, GCB_CHUNK, GCB_BLOCK, GCB_OBJ_PAGE /* quickjs-objmem.inc */ };
+enum { GCB_HOLE, GCB_ARENA, GCB_OBJS = GCB_ARENA | 2 /* an arena that has had an object of the collector */, GCB_CHUNK, GCB_BLOCK };
 #define GCB_KIND(e) ((unsigned int)((e) & 7))
 #define GCB_PTR(e)  ((void *)((e) & ~(uintptr_t)7))
 #define GCB_MAX     ((uint32_t)1 << 23)
@@ -891,9 +841,6 @@ struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
     JSArenaState arena_state;
-#if QJS_ONE_HEAD
-    JSObjMem obj_mem;
-#endif
     const char *rt_info;
 
     int atom_hash_size; /* power of two */
@@ -1854,7 +1801,7 @@ typedef enum {
     JS_GC_OBJ_TYPE_ASYNC_FUNCTION,
     JS_GC_OBJ_TYPE_JS_CONTEXT,
     JS_GC_OBJ_TYPE_WASM,        /* a struct or an array of WebAssembly (quickjs-wasm-obj.inc); as a value it has the tag of an object */
-    JS_GC_OBJ_NONE = QJS_ONE_HEAD ? 7 : 15,        /* a block that is no object: written when a block is new to the allocator and when it is freed */
+    JS_GC_OBJ_NONE = 15,        /* a block that is no object: written when a block is new to the allocator and when it is freed */
 } JSGCObjectTypeEnum;
 
 /* header for GC objects. GC objects are C data structures with a
@@ -1906,36 +1853,6 @@ static inline JSMallocBlockHeader *js_rc(const void *p) {
     return (JSMallocBlockHeader *)((uint8_t *)(uintptr_t)p - offsetof(JSMallocBlockHeader, user_data));
 }
 #define JS_REF_COUNT(p) (js_rc(p)->ref_count)
-#if QJS_ONE_HEAD
-static inline JSObjHead *js_head(const void *p) { return (JSObjHead *)((uint8_t *)(uintptr_t)p - sizeof(JSObjHead)); }
-/* Whether the block at `p` has the head of an object */
-static inline bool js_is_obj(const void *p) { return (int32_t)js_head(p)->word < 0; }
-#define JS_GC_TYPE(p) (js_is_obj(p) ? (js_head(p)->word & JS_HEAD_SHAPE ? JS_GC_OBJ_TYPE_JS_OBJECT : JS_GC_OBJ_NONE) : js_rc(p)->gc_obj_type)
-static inline void js_set_gc_type(void *p, unsigned int type)
-{
-    if (!js_is_obj(p))
-        js_rc(p)->gc_obj_type = type;
-    else if (type != JS_GC_OBJ_TYPE_JS_OBJECT)
-        js_head(p)->word = JS_HEAD_OBJECT;
-}
-#define JS_SET_GC_TYPE(p, v) js_set_gc_type((p), (v))
-#define JS_BLOCK_BIT(name, field) \
-    static inline bool js_get_##name(const void *p) { return js_is_obj(p) ? js_side(p)->field : js_rc(p)->field; } \
-    static inline bool js_set_##name(void *p, bool v) { if (js_is_obj(p)) js_side(p)->field = v; else js_rc(p)->field = v; return v; }
-JS_BLOCK_BIT(mark, mark)
-JS_BLOCK_BIT(notrace, gc_notrace)
-JS_BLOCK_BIT(enrolled, enrolled)
-static inline bool js_get_in_zct(const void *p);
-static inline bool js_set_in_zct(void *p, bool v);
-#define JS_GC_MARK(p) js_get_mark(p)
-#define JS_GC_IN_ZCT(p) js_get_in_zct(p)
-#define JS_GC_ENROLLED(p) js_get_enrolled(p)
-#define JS_GC_NOTRACE(p) js_get_notrace(p)
-#define JS_SET_GC_MARK(p, v) js_set_mark((void *)(p), (v))
-#define JS_SET_GC_IN_ZCT(p, v) js_set_in_zct((void *)(p), (v))
-#define JS_SET_GC_ENROLLED(p, v) js_set_enrolled((void *)(p), (v))
-#define JS_SET_GC_NOTRACE(p, v) js_set_notrace((void *)(p), (v))
-#else
 #define JS_GC_TYPE(p) (js_rc(p)->gc_obj_type)
 #define JS_SET_GC_TYPE(p, v) (js_rc(p)->gc_obj_type = (v))
 #define JS_GC_MARK(p) (js_rc(p)->mark)
@@ -1946,7 +1863,6 @@ static inline bool js_set_in_zct(void *p, bool v);
 #define JS_SET_GC_ENROLLED(p, v) (js_rc(p)->enrolled = (v))
 #define JS_GC_NOTRACE(p) (js_rc(p)->gc_notrace)
 #define JS_SET_GC_NOTRACE(p, v) (js_rc(p)->gc_notrace = (v))
-#endif
 
 /* Under deferred RC a value may be mutated in place only if this is its only
    counted reference and it is not parked on the zero-count table: a value
@@ -3500,7 +3416,6 @@ struct JSShape {
     uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
-    uint8_t is_dda; /* the one object that has it is_HTMLDDA */
     uint32_t hash; /* current hash value */
     uint32_t prop_hash_mask;
     int prop_size; /* allocated properties */
@@ -3525,7 +3440,6 @@ typedef struct JSArrayIteratorData {
 } JSArrayIteratorData;
 
 struct JSObject {
-#if !QJS_ONE_HEAD       /* JSObjHead and JSObjSide have it */
     /* The first 8 bytes are written as one word where an object is made. In a cell of the nursery the last two of them are its epoch. */
     uint8_t is_prototype : 1; /* object may be used as prototype */
     uint8_t extensible : 1;
@@ -3572,7 +3486,6 @@ struct JSObject {
     uint32_t shape_; /* the address of the prototype and property names + flag */
 #else
     JSShape *shape_; /* prototype and property names + flag */
-#endif
 #endif
     union {
         void *opaque;
@@ -3667,10 +3580,7 @@ struct JSObject {
     /* byte sizes: 40/48/72 */
 };
 /* What an object has, wherever its layout keeps it. */
-#if QJS_ONE_HEAD
-#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(js_head(p)->word & JS_HEAD_SHAPE))
-#define JS_SET_SHAPE(p, v) (js_head(p)->word = (js_head(p)->word & ~JS_HEAD_SHAPE) | (uint32_t)(uintptr_t)(v))
-#elif QJS_SHAPE32
+#if QJS_SHAPE32
 #define JS_SHAPE(p) ((JSShape *)(uintptr_t)(p)->shape_)
 #define JS_SET_SHAPE(p, v) ((p)->shape_ = (uint32_t)(uintptr_t)(v))
 #else
@@ -3681,45 +3591,17 @@ struct JSObject {
 #define JS_SHAPE_OUTGROWN(sh) ((sh)->props_at & 1)
 #define JS_OUTGROWN(p) JS_SHAPE_OUTGROWN(JS_SHAPE(p))
 /* Where the flags of an object are: those that are tested often, and the others. */
-#if QJS_ONE_HEAD
-static inline JSObjHead *jo_w(const JSObject *p) { return js_head(p); }
-static inline JSObjSide *jo_t(const JSObject *p) { return js_side(p); }
-#define JO_W(p) jo_w(p)
-#define JO_T(p) jo_t(p)
-#define JS_EXTENSIBLE(p) (!JO_T(p)->inextensible)
-#define JS_SET_EXTENSIBLE(p, v) (JO_T(p)->inextensible = !(v))
-/* Compiled code makes functions and arrays without a look at the table: what it holds is zero for these. */
-#define JS_IS_CTOR(p) js_get_ctor(p)
-#define JS_SET_CTOR(p, v) js_set_ctor((p), (v))
-#define JS_SET_CTOR_NEW(p, v) ((void)0)        /* before a new function has its bytecode: the bit is zero, which is right */
-#define JS_VALUES_INSIDE(p) js_in_block((p), JS_ARR_RAW(p))
-#define JS_REFS_INSIDE(p) js_in_block((p), (p)->u.func.var_refs)
-#define JS_SET_VALUES_INSIDE(p, v) ((void)0)
-#define JS_SET_REFS_INSIDE(p, v) ((void)0)
-#else
 #define JO_W(p) (p)
 #define JO_T(p) (p)
 #define JS_EXTENSIBLE(p) (JO_T(p)->extensible)
 #define JS_SET_EXTENSIBLE(p, v) (JO_T(p)->extensible = (v))
 #define JS_IS_CTOR(p) (JO_T(p)->is_constructor)
 #define JS_SET_CTOR(p, v) (JO_T(p)->is_constructor = (v))
-#define JS_SET_CTOR_NEW(p, v) JS_SET_CTOR(p, v)
 #define JS_VALUES_INSIDE(p) (JO_T(p)->values_inline)
 #define JS_REFS_INSIDE(p) (JO_T(p)->values_inline)
 #define JS_SET_VALUES_INSIDE(p, v) (JO_T(p)->values_inline = (v))
 #define JS_SET_REFS_INSIDE(p, v) (JO_T(p)->values_inline = (v))
-#endif
-#if QJS_ONE_HEAD
-#define JS_ROOM(p) (JS_SHAPE(p)->class_id == JS_CLASS_OBJECT ? js_obj_room(p) : (uint32_t)JS_SHAPE(p)->room)
-#define JS_SET_ROOM(p, v) ((void)(v))
-#define JS_HEAD_CLEAR(p) (js_head(p)->word = JS_HEAD_OBJECT)
-#define JS_SET_ARR_KIND(p, k) ((void)0)
-#define JS_ARR_KIND_OF(p) 0
-static inline void js_gc_bits_clear(void *p);
-#define JS_GC_BITS_CLEAR(p) js_gc_bits_clear(p)
-#define JS_IS_GONE(p) (JO_T((p))->free_mark)
-#define JS_SET_GONE(p) JS_SET_SHAPE(p, js_shape_mem.base)
-#elif QJS_SMALL_HEAD
+#if QJS_SMALL_HEAD
 static uint8_t js_room_of_bsi[JS_ARENA_BLOCK_SIZE_COUNT];       /* of an ordinary object in a block of this size class */
 #define JS_ROOM(p) (JS_SHAPE(p)->class_id == JS_CLASS_OBJECT ? (uint32_t)js_room_of_bsi[js_rc(p)->block_size_idx] : (uint32_t)JS_SHAPE(p)->room)
 #define JS_SET_ROOM(p, v) ((void)(v))
@@ -3768,10 +3650,7 @@ static inline JSProperty *js_props(const JSObject *p)
                          *(JSProperty **)(void *)((uint8_t *)(p) + ((off) & 0xfffe)) + ((off) >> 16))
 #define JS_SLOT_OFF(sh, slot) (JS_SHAPE_OUTGROWN(sh) ? (uint32_t)(slot) << 16 | (sh)->props_at : (sh)->props_at + (uint32_t)(slot) * (uint32_t)sizeof(JSProperty))
 #define JS_SLOT_NO(sh, off) ((off) & 1 ? (off) >> 16 : ((off) - (sh)->props_at) / (uint32_t)sizeof(JSProperty))
-#if QJS_ONE_HEAD
-#define JS_CLASS(p) (JS_SHAPE(p)->class_id)
-#define JS_SET_CLASS(p, v) ((void)0)
-#elif QJS_SMALL_HEAD
+#if QJS_SMALL_HEAD
 #define JS_CLASS(p) (JS_SHAPE(p)->class_id)
 #define JS_SET_CLASS(p, v) ((p)->is_array = (v) == JS_CLASS_ARRAY)      /* the shape says it */
 #else
@@ -4895,12 +4774,7 @@ void qjs_y_note_slow(void *p);
 #define Y_YOUNG(p) ((int)JS_REF_COUNT(p) < 0) /* an unpromoted nursery cell */
 #endif
 #define Y_RCB 0x80000000u /* a young cell's count carries this bias until it is promoted: the sign bit marks it */
-#if QJS_ONE_HEAD
-#define Y_RCN(rc) ((int)((uint32_t)(rc) & (Y_RC_NOTED - 1)))
-#define Y_RC_NOTED 0x20000000u      /* of a young object that is on the list of roots: with it a count is above rc_noted */
-#else
 #define Y_RCN(rc) ((int)((uint32_t)(rc) - Y_RCB))
-#endif
 /* A linked unit without young-cell forms: the heap and compiled code never see a nursery cell. A counted reference promotes the cell, and the places a
    register-held cell reaches compiled code (a call into a compiled body, the return of a call) promote it. */
 static int y_formless;
@@ -5380,12 +5254,7 @@ static void js_arena_init(JSRuntime *rt)
     JSArenaState *s = &rt->arena_state;
     int i;
 
-#if QJS_ONE_HEAD
-    for (unsigned int k = 0; k < countof(rt->obj_mem.partial); k++)
-        init_list_head(&rt->obj_mem.partial[k]);
-    init_list_head(&rt->obj_mem.regions);
-#endif
-#if QJS_SMALL_HEAD && !QJS_ONE_HEAD
+#if QJS_SMALL_HEAD
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         int n = ((int)arena_block_sizes[i] - (int)sizeof(JSMallocBlockHeader) - (int)offsetof(JSObject, u)) / (int)sizeof(JSProperty);
 
@@ -6084,9 +5953,6 @@ static void js_blk_cache_flush(JSRuntime *rt)
         }
         s->cache_n[i] = 0;
     }
-#if QJS_ONE_HEAD
-    om_cache_flush(rt);
-#endif
 }
 
 /* After a collection: the cached blocks go back to their arenas when they are more than the allocations up to the next collection are
@@ -6104,69 +5970,6 @@ static void js_arena_trim(JSRuntime *rt)
 }
 
 /* The program waits for the user: nothing is kept for allocations to come, neither blocks nor empty arenas nor the empty region of the large blocks. */
-#if QJS_ONE_HEAD
-/* The pages of small objects are cut from 2 MB of addresses, whose first page is this. One by one the system would need two pages for each that begins at a multiple
-   of its size. What was never used takes no memory. */
-typedef struct OMRegion {
-    struct list_head link;      /* in rt->obj_mem.regions while a page is free */
-    void *free;                 /* those given back, each with the address of the next */
-    uint32_t n_fresh, n_used;
-} OMRegion;
-#define OM_REGION_PAGES ((uint32_t)(((size_t)2 << 20) / 4096))
-static void *om_mem_page(JSRuntime *rt)
-{
-    OMRegion *g;
-    void *p;
-
-    if (list_empty(&rt->obj_mem.regions)) {
-        if (posix_memalign(&p, (size_t)2 << 20, (size_t)2 << 20))
-            return NULL;
-#if JS_ARENA_REGIONS
-        if (rt->obj_mem.n_regions != 0)
-            madvise(p, (size_t)2 << 20, MADV_HUGEPAGE);     /* a small program takes no more than it uses */
-#endif
-        rt->obj_mem.n_regions++;
-        g = p;
-        g->free = NULL;
-        g->n_fresh = 1;
-        g->n_used = 0;
-        list_add(&g->link, &rt->obj_mem.regions);
-    } else {
-        g = list_entry(rt->obj_mem.regions.next, OMRegion, link);
-    }
-    if (g->free != NULL) {
-        p = g->free;
-        g->free = *(void **)p;
-    } else {
-        p = (uint8_t *)g + (size_t)g->n_fresh++ * 4096;
-    }
-    if (++g->n_used == OM_REGION_PAGES - 1)
-        list_del(&g->link);
-    return p;
-}
-static void om_mem_give(JSRuntime *rt, void *p)
-{
-    OMRegion *g = (OMRegion *)((uintptr_t)p & ~(uintptr_t)(((size_t)2 << 20) - 1));
-
-    if (g->n_used-- == OM_REGION_PAGES - 1)
-        list_add_tail(&g->link, &rt->obj_mem.regions);
-    if (g->n_used == 0) {
-        list_del(&g->link);
-        free(g);
-        rt->obj_mem.n_regions--;
-        return;
-    }
-    *(void **)p = g->free;
-    g->free = p;
-}
-static void *om_mem_large(size_t size)
-{
-    void *p;
-
-    return posix_memalign(&p, 4096, size) ? NULL : p;
-}
-static void om_mem_free(void *g) { free(g); }
-#endif
 static void js_arena_rest(JSRuntime *rt)
 {
     JSArenaState *s = &rt->arena_state;
@@ -6211,10 +6014,6 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
 {
     const JSMallocBlockHeader *b;
 
-#if QJS_ONE_HEAD
-    if (ptr != NULL && js_is_obj(ptr))
-        return om_usable(ptr);
-#endif
 
     if (!ptr)
         return 0;
@@ -6518,12 +6317,6 @@ void js_free_rt(JSRuntime *rt, void *ptr)
 
     s = &rt->malloc_state;
     /* A nursery cell is not an arena block, also in a build that allocates every block individually (ASan) */
-#if QJS_ONE_HEAD
-    if (js_is_obj(ptr)) {
-        js_obj_free(rt, ptr);
-        return;
-    }
-#endif
     if (unlikely(Y_IS_CELL(container_of(ptr, JSMallocBlockHeader, user_data)->u.block_idx))) {
         y_chunk_free_cell(rt, ptr);
         return;
@@ -7850,7 +7643,7 @@ typedef struct YChunk { uint8_t *bump; uint32_t pad0; uint8_t ymode; uint8_t rec
 #define Y_REGION_SZ (1ull << 30)
 /* The cells of a chunk that hold an old object, one bit each, in the mapping behind the last chunk: a chunk that is used again finds its free cells without reading any.
    A bit is set when a cell is made old and cleared when that object is freed; a chunk in the pool has none. */
-#define Y_CELL_MIN (QJS_ONE_HEAD ? 24 : 32)           /* the smallest cell */
+#define Y_CELL_MIN 32           /* the smallest cell */
 #define Y_OCC_WORDS ((65536 / Y_CELL_MIN + 63) / 64)
 typedef uint64_t YOcc[Y_OCC_WORDS];
 #define Y_OCC_SZ (Y_REGION_SZ / 65536 * sizeof(YOcc))
@@ -7861,24 +7654,7 @@ typedef struct YSide {
     uint32_t slot, base;        /* as in JSArena */
     uint32_t n, stride;         /* how many cells it has, and their size */
 } YSide;
-#define Y_SIDE_SZ (Y_REGION_SZ / 65536 * sizeof(YSide) + Y_BITS_SZ)
-#if QJS_ONE_HEAD
-/* With QJS_SIDE_SHIFT the place of an object's JSObjSide is told by its address alone, one for each 16 bytes, which takes a little more memory. */
-#ifndef QJS_SIDE_SHIFT
-#define QJS_SIDE_SHIFT 0
-#endif
-/* The JSObjSide of the cells, behind those */
-#define Y_BITS_STEP 8192
-#define Y_BITS_SZ (Y_REGION_SZ / 65536 * Y_BITS_STEP + Y_TAGS_SZ)
-/* And behind those the number of the site that made a plain object, while it is young: it may have got another shape since. The place follows from the address
-   of the object, by a constant that compiled code knows. */
-#define Y_TAGS_SZ (Y_REGION_SZ / 8)
-#define Y_TAGS_AT ((uint64_t)Y_BASE + Y_REGION_SZ + Y_OCC_SZ + Y_REGION_SZ / 65536 * (sizeof(YSide) + Y_BITS_STEP) - (uint64_t)Y_BASE / 8)
-#define Y_TAG_OF(p) (*(uint16_t *)(uintptr_t)(Y_TAGS_AT + ((uint64_t)(uintptr_t)(p) >> 3)))
-#define Y_BITS_OF(c) ((JSObjSide *)(uintptr_t)(Y_BASE + Y_REGION_SZ + Y_OCC_SZ + Y_REGION_SZ / 65536 * sizeof(YSide) + ((uintptr_t)(c) - (uintptr_t)Y_BASE) / 65536 * Y_BITS_STEP))
-#else
-#define Y_BITS_SZ 0
-#endif
+#define Y_SIDE_SZ (Y_REGION_SZ / 65536 * sizeof(YSide))
 typedef struct YCls { uint8_t *bump, *end; uint64_t hdrw; uint32_t stride, ready; uint8_t *run0; YChunk *cur; YChunk **rec; uint32_t rec_n, rec_cap; } YCls;
 _Static_assert(sizeof(void *) < 8 || sizeof(YCls) == 64, "YCls size matches the prelude");
 /* size classes: 0..4 plain objects of that many inline fields, 5..12 young arrays (4 + count), 16..19 plain objects of 5..8 fields (11 + room), as compiled class instances,
@@ -7978,20 +7754,11 @@ static bool y_table_room(void *table, uint32_t *cap, uint32_t need, uint32_t fir
 static void y_roots_compact(YNursery *yn);
 #define Y_KEPT 0x2000u          /* of a young cell, beside the number of its site: it lived through a collection */
 #define Y_SITE_MAX 0x1000u      /* so many sites */
-#if QJS_ONE_HEAD
-static inline uint32_t y_site_of(const void *p);
-#define Y_SITE_OF(p) y_site_of(p)
-#define Y_SITE_NONE(p) (js_is_obj(p) ? (void)(js_side(p)->gc_old = 0) : (void)(js_rc(p)->u.block_idx = Y_CHUNK_IDX))
-#define Y_SITE_SET(p, i) (JS_CLASS((const JSObject *)(p)) == JS_CLASS_OBJECT ? (void)(Y_TAG_OF(p) = (uint16_t)(i)) : (void)0)  /* y_site_of finds that of the others */
-#define Y_SITE_KEEP(p) (js_is_obj(p) ? (void)(js_side(p)->gc_old = 1) : (void)(js_rc(p)->u.block_idx |= Y_KEPT))
-#define Y_NEW_HEAD(c, h) (*(uint64_t *)(c) = ((h) >> 32 << 32) | JS_HEAD_OBJECT)
-#else
 #define Y_SITE_OF(p) (js_rc(p)->u.block_idx)
 #define Y_SITE_NONE(p) (Y_SITE_OF(p) = Y_CHUNK_IDX)
 #define Y_SITE_SET(p, i) (Y_SITE_OF(p) = Y_CHUNK_IDX | (i))
 #define Y_SITE_KEEP(p) (Y_SITE_OF(p) |= Y_KEPT)
 #define Y_NEW_HEAD(c, h) (*(uint64_t *)(c) = (h))
-#endif
 static_assert(countof(((YNursery *)0)->site) <= Y_SITE_MAX && Y_KEPT >= Y_SITE_MAX && (Y_KEPT | Y_CHUNK_IDX) < 0x8000, "the number of a site and what is beside it");
 enum { Y_KR_OBJ, Y_KR_SHAPE, Y_KR_REALM, Y_KR_STRING, Y_KR_ROPE, Y_KR_SYMBOL, Y_KR_BIGINT, Y_KR_CODE };
 #define Y_NUR_OF(p) (((YChunk *)((uintptr_t)(p) & ~(uintptr_t)65535))->nur)
@@ -8080,29 +7847,9 @@ static_assert(offsetof(JSVarRef, y_kind) == 1 && offsetof(JSVarRef, var_ref_idx)
 static_assert(sizeof(void *) < 8 || offsetof(JSObject, arr_kind) == 5, "young flag byte");
 static_assert(offsetof(JSVarRef, y_kind) == offsetof(JSObject, arr_kind) && offsetof(JSVarRef, var_ref_idx) == 6, "and of a variable");
 #endif
-static_assert(sizeof(void *) < 8 || (offsetof(JSObject, u) == (QJS_ONE_HEAD ? 0 : QJS_SMALL_HEAD ? 8 : 16) && sizeof(JSObject) == offsetof(JSObject, u) + 24 && sizeof(JSVarRef) == 16 + sizeof(JSValue)),
+static_assert(sizeof(void *) < 8 || (offsetof(JSObject, u) == (QJS_SMALL_HEAD ? 8 : 16) && sizeof(JSObject) == offsetof(JSObject, u) + 24 && sizeof(JSVarRef) == 16 + sizeof(JSValue)),
               "every program has very many of these: where a value is 8 bytes, an object with two fields takes 40 with its header, a variable 32");
-#if QJS_ONE_HEAD
-/* A young cell has the bias in its count. That of an old object can be below zero too while a search in pieces has it, but only a little. */
-static inline unsigned int y_kind_of(const void *p)
-{
-    if (!js_is_obj(p))
-        return ((const JSVarRef *)p)->y_kind;
-    return (uint32_t)js_head(p)->ref_count >> 30 == 2 ? 0x80 : js_head(p)->word & JS_HEAD_SHAPE ? 0x40 : 0xc0;
-}
-static inline void y_set_kind(void *p, unsigned int k)
-{
-    if (!js_is_obj(p)) {
-        ((JSVarRef *)p)->y_kind = k;
-    } else if (k == 0xc0) {
-        js_head(p)->word = JS_HEAD_OBJECT;
-        js_head(p)->ref_count = 0;
-    }
-}
-#define Y_KIND(p) y_kind_of(p)
-#define Y_SET_KIND(p, k) y_set_kind((p), (k))
-#define Y_DEAD 0xc0
-#elif QJS_SMALL_HEAD
+#if QJS_SMALL_HEAD
 #define Y_KIND(p) (((uint8_t *)(p))[1] & 0xc0)
 #define Y_SET_KIND(p, k) (((uint8_t *)(p))[1] = (((uint8_t *)(p))[1] & 0x3f) | (k))
 #define Y_DEAD 0xc0
@@ -8112,14 +7859,8 @@ static inline void y_set_kind(void *p, unsigned int k)
 #define Y_DEAD 0x20
 #endif
 #define Y_EPOCH_OF(p) (((uint16_t *)(void *)(p))[QJS_SMALL_HEAD ? 1 : 3])     /* YNursery.ep48 >> 48 when the cell was made, of one that is young */
-#if QJS_ONE_HEAD
-static inline bool y_is_now(YNursery *yn, const void *p);
-#define Y_IS_NOW(yn, p) y_is_now((yn), (p))
-#define Y_STAMP(p, yn) (js_is_obj(p) ? (void)0 : (void)(Y_EPOCH_OF(p) = (uint16_t)((yn)->ep48 >> 48)))
-#else
 #define Y_IS_NOW(yn, p) (Y_EPOCH_OF(p) == (uint16_t)((yn)->ep48 >> 48))
 #define Y_STAMP(p, yn) (Y_EPOCH_OF(p) = (uint16_t)((yn)->ep48 >> 48))
-#endif
 static inline int y_is(const void *p) { unsigned m; if (!Y_REG(p)) return 0; m = ((YChunk *)((uintptr_t)p & ~(uintptr_t)65535))->ymode; return m == 1 || (m == 2 && Y_KIND(p) == 0x80); }
 #define Y_IS(p) y_is(p)
 /* The table of roots is full and there is no memory for a larger one: each cell that is a root now stays once. A cell without a counted reference is
@@ -8184,40 +7925,6 @@ static inline uint32_t y_cell_index(const YChunk *c, const void *p)
 {
     return (uint32_t)(((uint64_t)((uintptr_t)p - 8 - 64 - (uintptr_t)c) * Y_SIDE_OF(c)->inv) >> 32);
 }
-#if QJS_ONE_HEAD
-#include "quickjs-objmem.inc"
-/* Whether the young cell was made or kept since the last collection: it is one that stayed, or lies in what was handed out. */
-static inline bool y_is_now(YNursery *yn, const void *p)
-{
-    const YChunk *c = Y_CHUNK_OF(p);
-    const YCls *k = &yn->cls[c->bsi];
-    const uint32_t i = y_cell_index(c, p);
-
-    if (!js_is_obj(p))
-        return Y_EPOCH_OF(p) == (uint16_t)(yn->ep48 >> 48);
-    return (Y_OCC_OF(c)[i / 64] >> (i % 64) & 1) || (!c->stayed && (const uint8_t *)p < (k->cur == c ? k->bump : c->rec == 2 ? c->scan : c->bump));
-}
-/* The number of the site that made the young cell, and whether it stayed */
-static inline uint32_t y_site_of(const void *p)
-{
-    uint32_t site;
-
-    if (!js_is_obj(p))
-        return js_rc(p)->u.block_idx;
-    if (JS_CLASS((const JSObject *)p) == JS_CLASS_OBJECT) {
-        site = Y_TAG_OF(p);
-    } else if (JS_CLASS((const JSObject *)p) == JS_CLASS_BYTECODE_FUNCTION) {
-        site = ((const JSObject *)p)->u.func.function_bytecode->y_site;
-    } else if (JS_CLASS((const JSObject *)p) != JS_CLASS_ARRAY) {
-        site = JS_SHAPE(p)->y_site;
-    } else {
-        const YChunk *c = Y_CHUNK_OF(p);
-
-        site = c->bsi >= Y_CLS_LONG && c->bsi < Y_CLS_LONG + Y_NLONG ? c->nur->long_site[c->bsi - Y_CLS_LONG] : 0;
-    }
-    return Y_CHUNK_IDX | (site & (Y_SITE_MAX - 1)) | (js_side(p)->gc_old ? Y_KEPT : 0);
-}
-#endif
 static inline void y_occ_set(YChunk *c, const void *p)
 {
     uint32_t i = y_cell_index(c, p);
@@ -8432,12 +8139,6 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
                 /* the cells are written soon, and nothing has read them */
                 for (t = 0; t < j - i && t < 8; t++)
                     __builtin_prefetch(p + (size_t)t * k->stride, 1);
-#if QJS_ONE_HEAD
-                if (QJS_SIDE_SHIFT)
-                    memset(Y_BITS_OF(c) + ((size_t)(p + 8 - (uint8_t *)c) >> 4), 0, (((size_t)(q + 8 - (uint8_t *)c) >> 4) - ((size_t)(p + 8 - (uint8_t *)c) >> 4)) * sizeof(JSObjSide));
-                else
-                    memset(Y_BITS_OF(c) + i, 0, (j - i) * sizeof(JSObjSide));
-#endif
                 k->bump = k->run0 = p; k->end = q; c->scan = q; yn->budget += (uint64_t)(q - p); yn->cnt[7]++;
                 goto claimed;
             }
@@ -8492,9 +8193,6 @@ int qjs_y_refill(JSContext *ctx, unsigned idx, unsigned bsi, unsigned long long 
     y_nurs_add(yn, c);
     k->cur = c;
     k->bump = k->run0 = (uint8_t *)c + 64; k->end = (uint8_t *)c + y_chunk_sz;
-#if QJS_ONE_HEAD
-    memset(Y_BITS_OF(c), 0, QJS_SIDE_SHIFT ? Y_BITS_STEP : Y_SIDE_OF(c)->n * sizeof(JSObjSide));
-#endif
     yn->budget += (uint64_t)(k->end - k->bump);
     rt->malloc_state.malloc_count++; rt->malloc_state.malloc_size += y_chunk_sz;
     rt->gcp.fresh += y_chunk_sz;
@@ -9650,9 +9348,6 @@ void JS_FreeRuntime(JSRuntime *rt)
 
 #if QJS_EMBED
     js_stores_free(rt);
-#endif
-#if QJS_ONE_HEAD
-    om_free_all(rt);
 #endif
     js_arena_free_all(rt);
     js_table_free(rt, rt->box);
@@ -16454,16 +16149,6 @@ static inline __attribute__((always_inline)) void *js_plain_block_cached(JSRunti
     unsigned int bsi_ = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
     void *p;
 
-#if QJS_ONE_HEAD
-    if (QJS_FAIL_ALLOC || bsi_ == 0xff || (p = rt->obj_mem.cache[bsi_]) == NULL ||
-        unlikely(ms_->malloc_size + arena_block_sizes[bsi_] > ms_->malloc_limit - 1))
-        return NULL;
-    ms_->malloc_count++;
-    ms_->malloc_size += arena_block_sizes[bsi_];
-    rt->obj_mem.cache[bsi_] = *(void **)p;
-    rt->obj_mem.cache_n[bsi_]--;
-    return p;
-#endif
     if (QJS_FAIL_ALLOC || bsi_ == 0xff || (p = rt->arena_state.cache[bsi_]) == NULL)
         return NULL;
     {
@@ -16497,11 +16182,6 @@ static inline __attribute__((always_inline)) void *js_plain_block_ready(JSRuntim
     size_t used = ms->malloc_size;
     unsigned int bsi = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
 
-#if QJS_ONE_HEAD
-    if (p == NULL && used + sizeof(JSObject) <= rt->malloc_gc_threshold)
-        p = bsi != 0xff ? om_malloc_idx(rt, bsi) : om_malloc(rt, cap * sizeof(JSProperty));
-    return p;
-#endif
     if (p != NULL || JS_ARENA_LARGE_BLOCKS_ONLY || QJS_FAIL_ALLOC || bsi == 0xff || used + sizeof(JSObject) > rt->malloc_gc_threshold ||
         used + offsetof(JSObject, u) + cap * sizeof(JSProperty) > ms->malloc_limit - 1 || (p = js_arena_pop(rt, bsi, arena_block_sizes[bsi])) == NULL)
         return p;
@@ -16519,9 +16199,7 @@ static inline __attribute__((always_inline)) void js_plain_init(JSObject *p, JSS
     JS_SET_ARR_KIND(p, JS_ARR_KIND_GENERIC);
     JS_SET_SHAPE(p, sh);
     static_assert(offsetof(JSMallocBlockHeader, block_size_idx) == 2, "the collector's bits are the byte after the size class");
-#if !QJS_ONE_HEAD
     ((uint8_t *)js_rc(p))[3] = JS_GC_OBJ_TYPE_JS_OBJECT;     /* no mark, and in no table */
-#endif
     JS_REF_COUNT(p) = 1;
 }
 
@@ -16573,9 +16251,6 @@ static inline __attribute__((always_inline)) JSValue js_new_plain_object_ex(JSCo
             JS_SET_ARR_KIND(p, 0x80);
             Y_STAMP(p, yn);
             JS_SET_SHAPE(p, sh);
-#if QJS_ONE_HEAD
-            Y_SITE_SET(p, si_);
-#endif
             JS_REF_COUNT(sh)--;
             return JS_MKPTR(JS_TAG_OBJECT, p);
         }
@@ -16590,10 +16265,6 @@ y_old:
         size_t used_ = ms_->malloc_size;
         unsigned int bsi_ = JS_RELAXED_LOAD(js_plain_obj_bsi[cap]);
         p = NULL;
-#if QJS_ONE_HEAD
-        if (used_ + sizeof(JSObject) <= rt->malloc_gc_threshold)
-            p = bsi_ != 0xff ? om_malloc_idx(rt, bsi_) : om_malloc(rt, sz_);
-#else
         /* A block from the cache is accounted like one from the arena (the release took it out of the accounting, so cached
            blocks do not count toward the collector trigger), but it skips the arena's own bookkeeping and the trigger test. */
         if (!QJS_FAIL_ALLOC && bsi_ != 0xff && (p = rt->arena_state.cache[bsi_]) != NULL && likely(used_ + sz_ <= ms_->malloc_limit - 1)) {
@@ -16617,7 +16288,6 @@ y_old:
                 js_drc_malloc_pressure(rt);
             }
         }
-#endif
     }
     if (unlikely(!p)) {
         js_trigger_gc(rt, sizeof(JSObject));
@@ -18293,9 +17963,6 @@ static void free_object(JSRuntime *rt, JSObject *p)
 static inline __attribute__((always_inline)) void js_free_block_flat(JSRuntime *rt, void *ptr)
 {
     JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
-#if QJS_ONE_HEAD
-    if (js_is_obj(ptr)) { js_obj_free(rt, ptr); return; }
-#endif
     if (unlikely(Y_IS_CELL(b->u.block_idx))) { y_chunk_free_cell(rt, ptr); return; }
     unsigned int block_idx = b->u.block_idx;
 
@@ -18344,9 +18011,6 @@ typedef struct JSFreeAcc {
 static inline __attribute__((always_inline)) void js_free_block_acc(JSRuntime *rt, void *ptr, JSFreeAcc *acc)
 {
     JSMallocBlockHeader *b = container_of(ptr, JSMallocBlockHeader, user_data);
-#if QJS_ONE_HEAD
-    if (js_is_obj(ptr)) { js_obj_free(rt, ptr); return; }
-#endif
     if (unlikely(Y_IS_CELL(b->u.block_idx))) { y_chunk_free_cell(rt, ptr); return; }
     unsigned int block_idx = b->u.block_idx;
 
@@ -21229,10 +20893,6 @@ static inline bool js_blk_in_arena(const void *p)
 {
     const JSMallocBlockHeader *b = container_of(p, JSMallocBlockHeader, user_data);
 
-#if QJS_ONE_HEAD
-    if (js_is_obj(p))
-        return Y_REG(p) || om_page_of(p)->block_size_idx != OM_LARGE_IDX;
-#endif
     return b->u.block_idx != JS_ARENA_FREE_NIL;
 }
 
@@ -25837,11 +25497,6 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
     if (unlikely(js_is_wasm_object(ctx->rt, p)))
         return false;               /* although it is not extensible: nothing is done to it */
 #endif
-#if QJS_ONE_HEAD && QJS_JIT
-    /* compiled code knows by its shape that an object can get a property (jit_add_shape) */
-    if (JS_SHAPE(p)->is_hashed && js_shape_prepare_update(ctx, p, NULL))
-        return -1;
-#endif
     JS_SET_EXTENSIBLE(p, false);
     return true;
 }
@@ -30254,8 +29909,6 @@ void JS_SetIsHTMLDDA(JSContext *ctx, JSValueConst obj)
         return;
     p = JS_VALUE_GET_OBJ(obj);
     JO_T(p)->is_HTMLDDA = true;
-    if (QJS_ONE_HEAD && js_shape_prepare_update(ctx, p, NULL) == 0)
-        JS_SHAPE(p)->is_dda = 1;        /* where compiled code looks */
 #if QJS_JIT
     if (ctx->rt->jit != NULL)
         js_jit_invalidate_kind(ctx->rt, JIT_USES_ALL);
@@ -38422,9 +38075,7 @@ static const uint16_t func_kind_to_class_id[] = {
 };
 
 
-#if !QJS_ONE_HEAD
 static_assert(offsetof(JSObject, shape_) == (QJS_SMALL_HEAD ? 4 : 8), "JS_HEAD_CLEAR clears what is in front of the shape");
-#endif
 /* The object JS_NewObjectFromShapeCapExtra makes for a class with a shape whose properties are inside the object, with only the work that every
    class needs: the properties and `u` are the caller's to fill in. NULL without memory, and nothing is thrown or released then. */
 static inline __attribute__((always_inline)) JSObject *js_new_object_of(JSContext *ctx, JSShape *sh, JSClassID class_id, uint32_t extra_values)
@@ -38537,7 +38188,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
                 JS_PROPS(p)[1] = props[1];
                 if (has_proto) {
                     JS_PROPS(p)[2] = props[2];
-                    JS_SET_CTOR_NEW(p, true);
+                    JS_SET_CTOR(p, true);
                 }
                 return js_closure2(ctx, JS_MKPTR(JS_TAG_OBJECT, p), b, cur_var_refs, sf, cap_args, cap_argc,
                                    nref == 0 ? NULL : (JSVarRef **)js_object_record(p));
@@ -38551,7 +38202,7 @@ static JSValue js_closure_impl(JSContext *ctx, JSValue bfunc,
         }
         p = JS_VALUE_GET_OBJ(func_obj);
         if (has_proto && !(b->func_kind & JS_FUNC_GENERATOR))
-            JS_SET_CTOR_NEW(p, true);
+            JS_SET_CTOR(p, true);
         return js_closure2(ctx, func_obj, b, cur_var_refs, sf, cap_args, cap_argc, nref == 0 ? NULL :
                            (JSVarRef **)js_object_record(p));
     }

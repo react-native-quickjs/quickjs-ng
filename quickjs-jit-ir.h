@@ -411,9 +411,6 @@ typedef struct JJLayout {
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
     int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
-    int32_t one_head;                           /* the shape's address is in one word with the flags, in front of the object, and the class is the shape's */
-    uint32_t shape_mask, arr_head;              /* the address in that word; the whole word of most arrays */
-    int32_t off_shape_dda, off_chunk_stride, off_page_block;    /* the size of the blocks in a chunk of the nursery, and in a page of old objects */
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
@@ -462,7 +459,6 @@ typedef struct JJLayout {
     /* the nursery, when this runtime has it: per class of plain objects where the next cell is, its size and the word in front of it */
     const void *y_cls;                          /* NULL: none */
     const void *y_site, *y_epoch;
-    uint64_t y_tags;                            /* with one_head: Y_TAGS_AT */
     uint32_t y_region;                          /* what bits 30 and up of an address in the nursery are */
     uint32_t y_cls_size, y_site_size, off_y_bump, off_y_end, off_y_pre, off_y_made, off_y_pad;
     const uint16_t *objsite;                    /* the records of the places that make an empty object, by the number of the place */
@@ -1200,11 +1196,7 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
        JSK_ARRAY, JSK_NEW, JSK_CELL, JSK_NATIVE, JSK_DIRECT, JSK_KINDS };
 #define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
 #define JJ_NO_ROOM      0x100           /* in the argument of J_CHECK_PLAIN: it must not have the room */
-#if QJS_ONE_HEAD
-#define JJ_FLAG_EXOTIC  1
-#else
 #define JJ_FLAG_EXOTIC  8               /* in the word at off_flags: an object that answers by itself, or an array */
-#endif
 #define JJ_LOOK_BITS    11              /* js_look has 1 << this entries */
 #define JJ_LOOK_NAME    2654435761u     /* js_look_slot: the factor of the name */
 #define JJ_LOOK_GETTER  1               /* the kind between a value, 0, and no such property, 2 */
