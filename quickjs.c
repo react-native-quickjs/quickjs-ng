@@ -106243,6 +106243,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     js_free(ctx, fd->tdz_names);
     js_free(ctx, fd->block_funcs);
     js_free(ctx, fd->lift_calls);
+#if JS_ENABLE_DEBUGGER
+    js_free(ctx, fd->cover);
+    js_free(ctx, fd->caught_calls);
+#endif
     js_free(ctx, fd);
 #if QJS_REGVM
     if (may_fail && js_lower_large_function(ctx, b)) {
