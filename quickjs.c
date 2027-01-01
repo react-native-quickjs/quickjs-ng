@@ -5839,7 +5839,28 @@ static void js_heap_note(const void *p, size_t size)
     }
 }
 
+/* The tool that looks for lost memory does not look into memory from mmap: it is told of the regions, and of the nursery's chunks that a runtime leaves. */
+#if defined(__linux__) && !defined(__ANDROID__) && defined(__has_feature) && defined(__has_include)
+#if __has_feature(address_sanitizer) && __has_include(<sanitizer/lsan_interface.h>)
+#include <sanitizer/lsan_interface.h>
+#define JS_LEFT_REGION(p, n) __lsan_register_root_region(p, n)
+#define JS_GONE_REGION(p, n) __lsan_unregister_root_region(p, n)
+#endif
+#endif
+#ifndef JS_GONE_REGION
+#define JS_GONE_REGION(p, n) ((void)0)
+#endif
+
 #if QJS_HEAD8 || JS_ARENA_REGIONS
+#if JS_ARENA_REGIONS
+static inline void *js_region_told(void *p)
+{
+#ifdef JS_LEFT_REGION
+    JS_LEFT_REGION(p, JS_REGION_SIZE);
+#endif
+    return p;
+}
+#endif
 /* JS_REGION_SIZE bytes at a multiple of that. From the system: malloc would map twice as much, and once such a block was freed it would cut the next ones from
    its own heap, whose end it keeps. */
 static void *js_region_map(void)
@@ -5851,7 +5872,7 @@ static void *js_region_map(void)
     if (p == MAP_FAILED)
         return NULL;
     if (((uintptr_t)p & (n - 1)) == 0)
-        return p;
+        return js_region_told(p);
     munmap(p, n);
     p = mmap(NULL, 2 * n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED)
@@ -5860,7 +5881,7 @@ static void *js_region_map(void)
     if (q != p)
         munmap(p, (size_t)(q - p));
     munmap(q + n, (size_t)(p + n - q));
-    return q;
+    return js_region_told(q);
 #else
     void *p;
 
@@ -5870,6 +5891,7 @@ static void *js_region_map(void)
 static void js_region_unmap(void *p)
 {
 #if JS_ARENA_REGIONS
+    JS_GONE_REGION(p, JS_REGION_SIZE);
     munmap(p, JS_REGION_SIZE);
 #else
     free(p);
@@ -9692,14 +9714,6 @@ void JS_DropPendingJobs(JSRuntime *rt)
     rt->job_lost = false;
     js_free_job_list(rt, e);
 }
-
-/* The tool that looks for lost memory does not look into memory from mmap, where the nursery is: it is told of the chunks that a runtime leaves. */
-#if defined(__linux__) && !defined(__ANDROID__) && defined(__has_feature) && defined(__has_include)
-#if __has_feature(address_sanitizer) && __has_include(<sanitizer/lsan_interface.h>)
-#include <sanitizer/lsan_interface.h>
-#define JS_LEFT_REGION(p, n) __lsan_register_root_region(p, n)
-#endif
-#endif
 
 void JS_LeaveRuntime(JSRuntime *rt)
 {
