@@ -579,6 +579,7 @@ static intptr_t LRE_BT_FUNC(REExecContext *s, uint8_t **capture,
                     cptr1_end = capture[2 * val + 1];
                     /* test the first not empty capture */
                     if (cptr1_start && cptr1_end) {
+                        s->interrupt_counter -= (cptr1_end - cptr1_start) >> 3;
                         if (opcode == REOP_back_reference ||
                             opcode == REOP_back_reference_i) {
                             cptr1 = cptr1_start;

@@ -96,6 +96,8 @@ typedef struct {
     void *opaque;
     DynBuf group_names;
     bool no_memory; /* re_parse_out_of_memory was called */
+    bool stopped; /* lre_check_timeout said so */
+    uint32_t worked;
     union {
         char error_msg[TMP_BUF_SIZE];
         char tmp_buf[TMP_BUF_SIZE];
@@ -3577,6 +3579,14 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
         ret = re_parse_term(s, is_backward_dir);
         if (ret)
             return ret;
+        /* a class can have all characters there are, and terms that go backward are moved each time */
+        s->worked += (*p == '[' || *p == '\\' ? 1024 : 1) + (is_backward_dir ? (s->byte_code.size - start) >> 6 : 0);
+        if (s->worked >= 1 << 14) {
+            s->worked = 0;
+            s->stopped = lre_check_timeout(s->opaque);
+            if (s->stopped)
+                return re_parse_error(s, "interrupted");
+        }
         if (is_backward_dir) {
             /* reverse the order of the terms (XXX: inefficient, but
                speed is not really critical here) */
@@ -3771,7 +3781,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         dbuf_free(&s->byte_code);
         dbuf_free(&s->group_names);
         js__pstrcpy(error_msg, error_msg_size, s->u.error_msg);
-        *plen = s->no_memory ? -1 : 0;
+        *plen = s->stopped ? -2 : s->no_memory ? -1 : 0;
         return NULL;
     }
 

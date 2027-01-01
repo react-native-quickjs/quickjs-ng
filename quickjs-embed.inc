@@ -961,6 +961,13 @@ void JS_CancelTerminate(JSRuntime *rt)
         JS_EndTermination(rt);
 }
 
+/* On the runtime's thread: the termination that was asked for is raised. */
+static void js_embed_raise(JSRuntime *rt)
+{
+    __atomic_or_fetch(&rt->embed.attention, JS_ATT_TERMINATING, __ATOMIC_ACQ_REL);
+    __atomic_and_fetch(&rt->embed.attention, ~(uint32_t)JS_ATT_TERMINATE, __ATOMIC_ACQ_REL);
+}
+
 /* On the runtime's thread, when `attention` says something: calls what was asked for, and raises a termination. -1: there is an exception. */
 static __attribute__((noinline)) int js_embed_attention(JSContext *ctx)
 {
@@ -996,8 +1003,7 @@ static __attribute__((noinline)) int js_embed_attention(JSContext *ctx)
         a = __atomic_load_n(&e->attention, __ATOMIC_ACQUIRE);
     }
     if (a & JS_ATT_TERMINATE) {
-        __atomic_or_fetch(&e->attention, JS_ATT_TERMINATING, __ATOMIC_ACQ_REL);
-        __atomic_and_fetch(&e->attention, ~(uint32_t)JS_ATT_TERMINATE, __ATOMIC_ACQ_REL);
+        js_embed_raise(rt);
         a |= JS_ATT_TERMINATING;
     }
     if (a & JS_ATT_TERMINATING)

@@ -1373,12 +1373,17 @@ static JSValue JJ_CC jh_str_has(JSContext *ctx, JSValue callee, JSValue this_obj
     if ((const void *)c->u.cfunc.c_function.generic == (const void *)js_string_indexOf) {
         if (c->u.cfunc.magic != 0)
             return jh_call_native(ctx, callee, this_obj, w, argc);
-        return js_int32(n > p->len ? -1 : string_indexof(p, q, 0));
+        at = n > p->len ? -1 : string_indexof(ctx, p, q, 0);
+        js_worked_pass(ctx, (at < 0 ? p->len : at) >> 3);
+        return at < -1 ? JS_EXCEPTION : js_int32(at);
     }
     if (n > p->len)
         return JS_FALSE;
-    if (c->u.cfunc.magic == 0)
-        return js_bool(string_indexof(p, q, 0) >= 0);
+    if (c->u.cfunc.magic == 0) {
+        at = string_indexof(ctx, p, q, 0);
+        js_worked_pass(ctx, (at < 0 ? p->len : at) >> 3);
+        return at < -1 ? JS_EXCEPTION : js_bool(at >= 0);
+    }
     at = c->u.cfunc.magic == 2 ? (int)(p->len - n) : 0;
     if (p->is_wide_char || q->is_wide_char)
         return js_bool(string_cmp(p, q, at, 0, (int)n) == 0);
