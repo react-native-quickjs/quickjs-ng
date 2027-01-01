@@ -5611,6 +5611,29 @@ static void jit_keeps_the_stop(void)
 }
 #endif
 
+#if defined(QJS_JIT) && QJS_JIT
+/* Compiled code that makes objects in a runtime without a nursery lets go of each. */
+static void jit_objects_without_a_nursery(void)
+{
+    static const char make[] = "let kept; function make(i) { const o = {}; kept = o; return i } for (let i = 0; i < 3000000; i++) make(i); kept = 0";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSMemoryUsage usage;
+    JSValue v;
+
+    JS_SetNursery(rt, false);
+    ctx = JS_NewContext(rt);
+    v = JS_Eval(ctx, make, strlen(make), "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &usage);
+    assert(usage.obj_count < 10000);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+#endif
+
 int main(void)
 {
     large_objects_growing();
@@ -5721,6 +5744,9 @@ int main(void)
 #endif
 #if defined(QJS_JIT) && QJS_JIT
     jit_keeps_the_stop();
+#endif
+#if defined(QJS_JIT) && QJS_JIT
+    jit_objects_without_a_nursery();
 #endif
     return 0;
 }
