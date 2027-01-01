@@ -22270,20 +22270,23 @@ static void js_site_caches_reset(JSRuntime *rt, JSFunctionBytecode *b)
     if (b->regvm_pic) {
         const uint32_t n = (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
         for (uint32_t j = 0; j < n; j++) {
-            js_free_shape_null(rt, b->regvm_pic_holder[n + j]);
-            b->regvm_pic_holder[n + j] = NULL;
+            JSShape **holder = REGVM_PIC_HOLDERS(b);
+
+            js_free_shape_null(rt, holder[n + j]);
+            holder[n + j] = NULL;
             if (b->regvm_pic[j].kind != REG_PIC_EMPTY)
-                regvm_pic_entry_reset(rt, &b->regvm_pic[j], &b->regvm_pic_holder[j]);
+                regvm_pic_entry_reset(rt, &b->regvm_pic[j], &holder[j]);
         }
     }
-    js_field_tpl_forget(rt, b->field_tpl);
 #elif JS_ENABLE_IC
     if (b->ic_table) {
         for (uint32_t j = 0; j < (uint32_t)b->ic_count * JS_IC_ENTRIES; j++)
             ic_entry_reset(rt, &b->ic_table[j]);
     }
 #endif
-    if (b->ctor) {
+    if (js_field_tpl(b)) {
+        js_field_tpl_forget(rt, b->field_tpl);
+    } else if (b->ctor) {
         js_free_shape_null(rt, b->ctor->fn_shape);
         b->ctor->fn_shape = NULL;
         for (i = 0; i < 4; i++) {
@@ -22296,28 +22299,26 @@ static void js_site_caches_reset(JSRuntime *rt, JSFunctionBytecode *b)
 /* What the sites of all functions remember of the objects they met, which keeps the prototypes of those. */
 static void js_drop_site_caches(JSRuntime *rt)
 {
-    struct list_head *el;
+    JSGCObjectHeader *p;
     JSFunctionBytecode **all;
     size_t n = 0, i = 0;
 
-    gco_whole(rt);
-    list_for_each(el, &rt->gc_obj_list)
-        n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE;
-    all = n ? js_malloc_rt(rt, n * sizeof(*all)) : NULL;
+    GC_EACH_USED(rt, p)
+        n += JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE;
+    all = n ? js_table_malloc(rt, n * sizeof(*all)) : NULL;
     if (!all)
         return;
-    list_for_each(el, &rt->gc_obj_list) {
-        JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
-        if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
-            JS_REF_COUNT(b)++;      /* what a shape lets go can be the last to have a function */
-            all[i++] = b;
+    GC_EACH_USED(rt, p) {
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            js_rc_up(p);        /* what a shape lets go can be the last to have a function */
+            all[i++] = (JSFunctionBytecode *)p;
         }
     }
     for (i = 0; i < n; i++)
         js_site_caches_reset(rt, all[i]);
     for (i = 0; i < n; i++)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, all[i]));
-    js_free_rt(rt, all);
+    js_table_free(rt, all);
 }
 
 /* Before a full collection's cycle pass, with the registers pinned and the parked values drained: the shape references of the runtime's
