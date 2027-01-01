@@ -47378,6 +47378,9 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
         return 0;
     if (k == JS_LEAN_OBJ && JS_ASKS_GLOBAL_NAME(ctx, JS_VALUE_GET_OBJ(this_obj)))
         return 0;       /* the host may do anything then */
+    /* a large array that grows here: whether it fits under the memory target is found out by a collection if need be */
+    if (k == JS_LEAN_ARR && unlikely(rt->mem.target != 0) && JS_VALUE_GET_OBJ(this_obj)->u.array.count >= JS_LARGE_REQUEST / sizeof(JSValue) / 2)
+        return 0;
     len = p->u.cfunc.length;
     if (unlikely(na < len)) {
         if (k == JS_LEAN_MAP)
