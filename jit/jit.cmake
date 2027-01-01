@@ -8,7 +8,7 @@ xoption(QJS_JIT_BASELINE "Baseline code made from the interpreter's handlers" ON
 xoption(QJS_JIT_AHEAD "Run only code that was compiled beforehand, without the compiler" OFF)
 # WebAssembly. Modules can be compiled beforehand: QJS_WASM_UNIT names the assembler file the tool wrote (jit/wasmc.c), or QJS_WASM_MODULES the
 # .wasm files, which are then compiled as part of the build. With QJS_JIT_AHEAD all other modules are interpreted.
-xoption(QJS_WASM "WebAssembly (needs QJS_JIT)" OFF)
+xoption(QJS_WASM "WebAssembly (needs QJS_JIT or QJS_JIT_AHEAD)" OFF)
 xoption(QJS_WASM_SIMD "128-bit vectors in WebAssembly modules" ON)
 xoption(QJS_WASM_GC "Structs, arrays and casts in WebAssembly modules" OFF)
 # On iOS addresses are few.
@@ -22,7 +22,20 @@ set(QJS_WASM_UNIT "" CACHE FILEPATH "WebAssembly modules compiled ahead of time 
 set(QJS_WASM_MODULES "" CACHE STRING "WebAssembly modules to compile while building (a list of files)")
 
 if(QJS_WASM AND NOT QJS_JIT)
-    message(FATAL_ERROR "QJS_WASM needs QJS_JIT, with or without QJS_JIT_AHEAD")
+    if(NOT QJS_JIT_AHEAD)
+        message(FATAL_ERROR "QJS_WASM needs QJS_JIT, or QJS_JIT_AHEAD to interpret all modules")
+    endif()
+    if(QJS_WASM_UNIT OR QJS_WASM_MODULES)
+        message(FATAL_ERROR "Modules that are compiled beforehand need QJS_JIT")
+    endif()
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "QJS_WASM needs Clang")
+    endif()
+    # all modules are interpreted, and the engine is otherwise the one without the JIT
+    target_sources(qjs PRIVATE quickjs-jit-mem.c quickjs-wasm-parse.c quickjs-wasm-build.c quickjs-wasm-code.c)
+    set_property(SOURCE quickjs-wasm-parse.c quickjs-wasm-build.c APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+    target_compile_definitions(qjs PUBLIC QJS_WASM=1 QJS_JIT_AHEAD=1 QJS_REGVM=1 QJS_NAN_BOXING64=1 QJS_WASM_SIMD=$<BOOL:${QJS_WASM_SIMD}>
+        QJS_WASM_GC=$<BOOL:${QJS_WASM_GC}> QJS_WASM_GUARD=$<BOOL:${QJS_WASM_GUARD}>)
 endif()
 
 if(QJS_JIT)

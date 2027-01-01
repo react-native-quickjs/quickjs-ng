@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the WebAssembly tests: tests/wasm/run.sh QJS [spec test directory]
 #
-# QJS is an engine built with -DQJS_JIT=ON -DQJS_WASM=ON. With QJS_JIT_DEBUG as well, the environment says how functions run: QJS_WASM_LAZY=1
+# QJS is an engine built with -DQJS_WASM=ON. With QJS_JIT_DEBUG as well, the environment says how functions run: QJS_WASM_LAZY=1
 # compiles each at its first call, =2 interprets all of them, =4 does that with the code for a debugger, =5 also
 # collects garbage at each instruction, =6 has modules of all three kinds by turns; and QJS_WASM_CACHE names the folder for code that is kept. The directory has the
 # official suite as wast2json converts it.

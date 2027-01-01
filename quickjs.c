@@ -1656,6 +1656,8 @@ typedef struct JSDebugWalk {
     uint32_t pos, vals;
     bool in_act, in_frame, after_js;
     JSDebugFrame under;             /* of the interpreter's frame that comes next */
+#endif
+#if QJS_WASM
     const struct JWRun *run;        /* of WebAssembly: the run to look at next; in one, the next frame */
     bool in_run;
     const void *wasm, *wasm_pc;
@@ -1767,6 +1769,19 @@ static void js_jit_set_limit(JSRuntime *rt);
 static void js_jit_never(JSRuntime *rt, JSValueConst func);
 #endif
 static void js_jit_new(JSRuntime *rt);
+struct JSJitRx;
+static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
+static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
+static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
+#define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
+#define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
+/* A function with optimized code is called through it, not through a light frame of the interpreter. */
+#define REGVM_LIGHT_OPEN(b, v) ((b)->jit_opt == NULL && !(b)->jit_first && (v))
+static void js_jit_first(JSContext *ctx, struct JSFunctionBytecode *b);
+#else
+#define JS_JIT_BUSY(rt) 0
+#define REGVM_LIGHT_OPEN(b, v) (v)
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
 /* The engine's side of WebAssembly (quickjs-wasm-rt.inc). */
 #define JS_WASM_OBJS QJS_WASM_GC
@@ -1783,19 +1798,6 @@ static void js_wasm_set_limit(JSRuntime *rt);
 static void js_wasm_set_trap(JSValueConst err);
 static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t size);
 static JSValue js_wasm_clone_module(JSContext *ctx, JSValueConst v);
-#endif
-struct JSJitRx;
-static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
-static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
-static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
-#define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
-#define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
-/* A function with optimized code is called through it, not through a light frame of the interpreter. */
-#define REGVM_LIGHT_OPEN(b, v) ((b)->jit_opt == NULL && !(b)->jit_first && (v))
-static void js_jit_first(JSContext *ctx, struct JSFunctionBytecode *b);
-#else
-#define JS_JIT_BUSY(rt) 0
-#define REGVM_LIGHT_OPEN(b, v) (v)
 #endif
 
 #if QJS_DRC || QJS_DRC_VALIDATE
@@ -151100,6 +151102,12 @@ uintptr_t js_std_cmd(int cmd, ...) {
 
 #if QJS_JIT
 static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
+static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
+static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
+static JSValue js_jit_debug_callee(const JSDebugFrame *f);
+static int js_jit_debug_pc(const JSDebugFrame *f);
+static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
 static const struct JWRun *js_wasm_debug_runs(JSRuntime *rt);
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
@@ -151116,12 +151124,6 @@ static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
 static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
 static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
 #endif
-static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
-static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
-static JSValue js_jit_debug_callee(const JSDebugFrame *f);
-static int js_jit_debug_pc(const JSDebugFrame *f);
-static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
-#endif
 
 static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
 {
@@ -151129,9 +151131,9 @@ static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
     regvm_debug_iter_init(rt, &w->it);
 #if QJS_JIT
     w->act = rt->jit_act;
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
     w->run = js_wasm_debug_runs(rt);
-#endif
 #endif
 }
 
@@ -151142,10 +151144,10 @@ static bool js_debug_walk_any(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
         /* the frames of compiled code that was entered from an interpreter's frame are further in than that */
         if (js_jit_debug_step(rt, w, out))
             return true;
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
         if (js_wasm_debug_step(rt, w, out))
             return true;
-#endif
 #endif
         memset(out, 0, sizeof(*out));
         out->pos = out->vals = UINT32_MAX;
@@ -151735,7 +151737,7 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
                 continue;
             return js_debug_promise_caught(ctx, promise, 0);
         }
-#if QJS_WASM && QJS_JIT && !QJS_JIT_TPL
+#if QJS_WASM && !QJS_JIT_TPL
         if (f.wasm != NULL && !rejection && js_wasm_debug_catches(rt, &f, rt->debug_thrown)) {
             *prejects = false;
             return true;
