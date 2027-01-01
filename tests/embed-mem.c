@@ -249,6 +249,36 @@ static void no_memory(void)
     JS_FreeRuntime(rt);
 }
 
+// Garbage that only a collection finds does not end a program that has room for what it uses, with a collector that works in pieces or not.
+static void garbage_near_limit(void)
+{
+    static const char *const live[] = { "[1, 2, 3, 4, 5]", "new Float64Array(256)" };
+    static const char *const garbage[] = { "[1, 2, 3, 4, 5, 6, 7, 8]", "new Uint8Array(20000)", "'x'.repeat(3000)" };
+    static const int bytes[] = { 300, 20000, 3000 };
+    size_t i, j, k;
+
+    for (i = 0; i < 2 * 2 * 3; i++) {
+        JSRuntime *rt = JS_NewRuntime();
+        JSContext *ctx = JS_NewContext(rt);
+        JSMemoryUsage use;
+        char src[300];
+
+        j = i / 2 % 2;
+        k = i / 4;
+        if (i % 2)
+            JS_SetGCPieces(rt, 1000);
+        snprintf(src, sizeof(src), "var kept = []; for (let i = 0; i < %d; i++) kept.push(%s); kept.length", j ? 6000 : 80000, live[j]);
+        CHECK(num(ctx, src) == (j ? 6000 : 80000));
+        JS_RunGC(rt);
+        JS_ComputeMemoryUsage(rt, &use);
+        JS_SetMemoryLimit(rt, (size_t)use.malloc_size * 5 / 4);
+        snprintf(src, sizeof(src), "var n = 0; for (let i = 0; i < %d; i++) { const a = { d: %s }; a.b = { a }; n++ } n", (64 << 20) / bytes[k], garbage[k]);
+        CHECK(num(ctx, src) == (64 << 20) / bytes[k]);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+}
+
 // ---- fast entries
 
 typedef struct Str { const char *data; uint32_t length; } Str;
@@ -848,6 +878,7 @@ int main(void)
 {
     buffers();
     no_memory();
+    garbage_near_limit();
     fast();
     fast_wide();
     fast_saved();
