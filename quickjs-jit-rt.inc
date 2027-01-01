@@ -216,6 +216,9 @@ typedef struct JSJitFn {
     uint32_t ngets, cgets;
     JSJitAcc *accs;
     uint32_t naccs, caccs;
+#if QJS_FIELD4
+    uint32_t wide_at;               /* wide_epoch when the shapes noted here and in the inline cache were looked at last */
+#endif
     JSJitCode *code;
     JSJitCode *gen[16];             /* the code a generator was last resumed in, by its place */
     struct JSJitBase *base;
@@ -423,6 +426,9 @@ static void js_jit_prof_start(JSRuntime *rt, JSFunctionBytecode *b, int again);
 static void jit_target_free(JSRuntime *rt, JSJitTarget *t);
 static int jit_fb_make(JSRuntime *rt, JSFunctionBytecode *b);
 static JSJitFn *jit_fn(JSRuntime *rt, JSFunctionBytecode *b);
+#if QJS_FIELD4
+static void prof_drop_retired(JSRuntime *rt, JSJitFn *jf);
+#endif
 static void js_jit_cancel(struct JSJitJob *job);
 static void js_jit_drop_job(JSJit *J, struct JSJitJob *job);
 static int js_jit_prof_op(JSContext *ctx, JSRegRun *f, JSValue *fr, const uint8_t *ip, JIns *s);
@@ -539,8 +545,19 @@ static void js_jit_roots(JSRuntime *rt, JSRegRootFn fn, void *opaque)
             if (co != NULL) {
                 const JSJitSite *s = &co->sites[(uint32_t)(uintptr_t)fp[-2]];
 
-                for (i = 0; i < s->nmap; i++)
-                    fn(opaque, &JIT_SLOT(fp, co->maps[s->map + i]), 1);
+                for (i = 0; i < s->nmap; i++) {
+                    const uint32_t at = co->maps[s->map + i];
+
+#if QJS_FIELD4
+                    if (at & JJ_MAP_WORD) {
+                        JSValue v = js_word_value((uint32_t)(uint64_t)JIT_SLOT(fp, at & ~JJ_MAP_WORD));
+
+                        fn(opaque, &v, 1);
+                        continue;
+                    }
+#endif
+                    fn(opaque, &JIT_SLOT(fp, at), 1);
+                }
             }
         }
     }
@@ -916,6 +933,9 @@ static JSValue jit_loc(const JSJitCode *co, uint32_t l, void **fp, const JSJitRe
     switch (JLOC_REP(l)) {
     case R_I32: return js_int32((int32_t)w);
     case R_BOOL: return js_bool((uint32_t)w & 1);
+#if QJS_FIELD4
+    case R_WORD: return js_word_value((uint32_t)w);
+#endif
     case R_F64: case R_VEC: {
         double d;
 
@@ -1022,7 +1042,7 @@ static JSObject *jit_plain_array(JSContext *ctx, JSValue v)
     if (unlikely(rt->arr_same[0] != ap)) {
         JSObject *op = JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]), *ac;
 
-        JSProperty *pr;
+        JSPlace pr;
 
         if (!js_array_species_is_default(ctx, v) || JS_SHAPE(ap)->proto != op || JS_SHAPE(op)->proto != NULL ||
             find_own_property(&pr, ap, JS_ATOM_Symbol_isConcatSpreadable) != NULL || find_own_property(&pr, op, JS_ATOM_Symbol_isConcatSpreadable) != NULL)
@@ -2317,13 +2337,19 @@ static int jit_state_objects(JSContext *ctx, JitState *x)
             continue;
         }
 
-        for (j = 0; j < vo[i]->n; j++) {
-            JSValue v = js_dup(ST_VAL(x, x->co->words[vo[i]->first + j]));
+        {
+            JSValue u[JJ_MAX_VFIELDS];
 
-            if (vo[i]->shape == JV_ARRAY)
-                JS_ARR_VALS(p)[j] = v;
-            else
-                JS_PROPS(p)[j].u.value = v;
+            for (j = 0; j < vo[i]->n; j++)
+                u[j] = js_dup(ST_VAL(x, x->co->words[vo[i]->first + j]));
+            if (vo[i]->shape == JV_ARRAY) {
+                if (vo[i]->n != 0)
+                    memcpy(JS_ARR_VALS(p), u, vo[i]->n * sizeof(u[0]));
+            } else if (js_fields_init(ctx, p, u, vo[i]->n)) {
+                while (j > 0)
+                    JS_FreeValue(ctx, u[--j]);
+                return -1;
+            }
         }
     }
     return 0;

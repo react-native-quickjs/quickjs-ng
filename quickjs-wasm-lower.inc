@@ -941,7 +941,7 @@ static int emit_wasm(L *l, uint32_t n)
         if (is_i32c(l, x->in[1], &cv))
             ja_cmpi(A, 0, a, cv);
         else if (jj_is_const(jj_at(l->g, x->in[1])))
-            cmp_const(l, a, const_bits(l, jj_at(l->g, x->in[1])));
+            cmp_const(l, a, const_bits(l, jj_at(l->g, x->in[1])), K_NUMBER);
         else
             ja_cmp(A, x->type >> 4, a, gp(l, x->in[1], JR_S1));
         ja_jcc(A, x->type & 15, to);

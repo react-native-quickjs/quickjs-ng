@@ -277,7 +277,7 @@ static void gcp_big_begin(JSRuntime *rt, JSObject *p, bool edges, JS_MarkFunc *f
         if (pr->flags & JS_PROP_TMASK)
             mark_prop_special(rt, &JS_PROPS(p)[k], pr, f);
         else
-            JS_MarkValue(rt, JS_PROPS(p)[k].u.value, f);
+            JS_MarkValue(rt, js_field(p, k), f);
     }
     rt->gcp.big = GC_HDR(p);
     rt->gcp.big_k = 0;
@@ -1096,15 +1096,15 @@ static bool gcp_is_whole(JSObject *p)
         if (n > GCP_WHOLE_MAX)
             return false;
         for (i = 0; i < np; i++)
-            if (!(pr[i].flags & JS_PROP_TMASK) && JS_VALUE_HAS_REF_COUNT(JS_PROPS(p)[i].u.value))
-                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(JS_PROPS(p)[i].u.value)), 1, 3);
+            if (!(pr[i].flags & JS_PROP_TMASK) && JS_VALUE_HAS_REF_COUNT(js_field(p, i)))
+                __builtin_prefetch(js_rc(JS_VALUE_GET_PTR(js_field(p, i))), 1, 3);
         for (i = 0; i < n; i++) {
             JSValue v;
             void *c;
 
             if (i < np && (pr[i].flags & JS_PROP_TMASK))
                 return false;
-            v = i < np ? JS_PROPS(p)[i].u.value : e[i - np];
+            v = i < np ? js_field(p, i) : e[i - np];
             if (!JS_VALUE_HAS_REF_COUNT(v))
                 continue;
             c = JS_VALUE_GET_PTR(v);

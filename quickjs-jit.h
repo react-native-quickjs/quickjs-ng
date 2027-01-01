@@ -45,6 +45,11 @@
 #error "QJS_WASM needs the register VM (QJS_REGVM) with one-word values (QJS_NAN_BOXING64)"
 #endif
 
+/* Properties of 4 bytes, see quickjs.c */
+#ifndef QJS_FIELD4
+#define QJS_FIELD4 0
+#endif
+
 /* Modules are only interpreted although there is a JIT, which then compiles JavaScript alone. What is kept of a module comes from the runtime's
    allocator as in a build without the compiler. */
 #ifndef QJS_WASM_INTERPRET

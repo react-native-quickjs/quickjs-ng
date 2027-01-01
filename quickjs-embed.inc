@@ -1245,7 +1245,7 @@ void JS_SetContextPromiseHooks(JSContext *ctx, JSValueConst hooks[4])
 
 static bool js_is_overflow(JSContext *ctx, JSValueConst error)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSObject *p;
     const char *text;
     bool is;
@@ -1253,9 +1253,9 @@ static bool js_is_overflow(JSContext *ctx, JSValueConst error)
     if (!JS_IsObject(error))
         return false;
     p = JS_VALUE_GET_OBJ(error);
-    if (JS_CLASS(p) != JS_CLASS_ERROR || !find_own_property(&pr, p, JS_ATOM_message) || !JS_IsString(pr->u.value))
+    if (JS_CLASS(p) != JS_CLASS_ERROR || !find_own_property(&pr, p, JS_ATOM_message) || !JS_IsString(js_place_get(pr)))
         return false;
-    text = JS_ToCString(ctx, pr->u.value);
+    text = JS_ToCString(ctx, js_place_get(pr));
     is = text != NULL && strcmp(text, "Maximum call stack size exceeded") == 0;
     JS_FreeCString(ctx, text);
     return is;

@@ -159,23 +159,23 @@ static size_t insp_string(const JSString *s, char *buf, size_t max)
 
 static JSValue insp_own(JSRuntime *rt, JSObject *p, JSAtom atom)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = find_own_property(&pr, p, atom);
 
     (void)rt;
     if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
         return JS_UNDEFINED;
-    return pr->u.value;
+    return js_place_get(pr);
 }
 
 /* The object's own Symbol.toStringTag, if it is a string. The ones of the engine are only made when a program reads them. */
 static size_t insp_tag(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_Symbol_toStringTag);
 
-    if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && js_autoinit_get_id(pr) == JS_AUTOINIT_ID_PROP) {
-        const JSCFunctionListEntry *e = js_autoinit_get_opaque(pr);
+    if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT && js_autoinit_get_id(js_place_wide(pr)) == JS_AUTOINIT_ID_PROP) {
+        const JSCFunctionListEntry *e = js_autoinit_get_opaque(js_place_wide(pr));
         const size_t n = e->def_type == JS_DEF_PROP_STRING ? strlen(e->u.str) : 0;
 
         if (n != 0 && n < max) {
@@ -217,9 +217,9 @@ static size_t insp_source_class(const JSFunctionBytecode *b, char *buf, size_t m
 /* The name of a function object, as far as it can be read without running code. */
 static size_t insp_fn_name(JSRuntime *rt, JSObject *p, char *buf, size_t max)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_name);
-    JSValue v = prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? pr->u.value : JS_UNDEFINED;
+    JSValue v = prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? js_place_get(pr) : JS_UNDEFINED;
 
     buf[0] = '\0';
     /* the one in the source, whatever a static `name` of the class is */
@@ -1423,9 +1423,9 @@ static uint64_t hs_object_size(JSRuntime *rt, JSObject *p)
 {
     uint64_t n = sizeof(JSObject);
 
-    n += JS_ROOM(p) * sizeof(JSProperty);
+    n += JS_CAP_OF(JS_SHAPE(p), JS_ROOM(p)) * sizeof(JSProperty);
     if (JS_OUTGROWN(p))
-        n += JS_SHAPE(p)->prop_size * sizeof(JSProperty);
+        n += JS_SHAPE(p)->prop_size * JS_PROP_SIZE(JS_SHAPE(p));
     switch (JS_CLASS(p)) {
     case JS_CLASS_ARRAY:
     case JS_CLASS_ARGUMENTS:
@@ -1736,7 +1736,7 @@ static void hs_object(HeapSnap *h, JSObject *p)
 #endif
     hs_named_gc(h, HE_INTERNAL, "map", GC_HDR(sh));
     for (i = 0; i < sh->prop_count; i++, prs++) {
-        JSProperty *pr = &JS_PROPS(p)[i];
+        JSPlace pr = js_place(p, i);
         uint32_t idx;
         char tmp[1040];
 
@@ -1745,22 +1745,22 @@ static void hs_object(HeapSnap *h, JSObject *p)
         switch (prs->flags & JS_PROP_TMASK) {
         case JS_PROP_NORMAL:
             if (insp_index(rt, prs->atom, &idx))
-                hs_value(h, HE_ELEMENT, idx, pr->u.value);
+                hs_value(h, HE_ELEMENT, idx, js_place_get(pr));
             else
-                hs_value(h, HE_PROPERTY, hs_atom(h, prs->atom), pr->u.value);
+                hs_value(h, HE_PROPERTY, hs_atom(h, prs->atom), js_place_get(pr));
             break;
         case JS_PROP_GETSET:
             memcpy(tmp, "get ", 5);
             insp_atom(rt, tmp + 4, sizeof(tmp) - 4, prs->atom);
-            if (JS_PR_GS(pr).getter != NULL)
-                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(pr).getter));
+            if (JS_PR_GS(js_place_wide(pr)).getter != NULL)
+                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(js_place_wide(pr)).getter));
             tmp[0] = 's';
-            if (JS_PR_GS(pr).setter != NULL)
-                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(pr).setter));
+            if (JS_PR_GS(js_place_wide(pr)).setter != NULL)
+                hs_named_gc(h, HE_PROPERTY, tmp, GC_HDR(JS_PR_GS(js_place_wide(pr)).setter));
             break;
         case JS_PROP_VARREF:
-            if (pr->u.var_ref->pvalue != NULL)
-                hs_value(h, HE_PROPERTY, hs_atom(h, prs->atom), *pr->u.var_ref->pvalue);
+            if (js_place_wide(pr)->u.var_ref->pvalue != NULL)
+                hs_value(h, HE_PROPERTY, hs_atom(h, prs->atom), *js_place_wide(pr)->u.var_ref->pvalue);
             break;
         default:
             break;
@@ -2795,7 +2795,7 @@ static JSValue js_debug_private_method(JSContext *ctx, JSValueConst this_val, in
     JSRuntime *rt = ctx->rt;
     int kind = JS_VALUE_GET_INT(argv[3]);
     uint32_t i, n = 0;
-    JSProperty *pr;
+    JSPlace pr;
     JSValue list;
     JSObject *p;
     int r = 0;
@@ -2814,16 +2814,18 @@ static JSValue js_debug_private_method(JSContext *ctx, JSValueConst this_val, in
         JS_FreeValue(ctx, name);
     }
     if (find_own_property(&pr, p, rt->debug_methods) == NULL) {
-        pr = add_property(ctx, p, rt->debug_methods, JS_PROP_C_W_E);
+        pr = add_field(ctx, p, rt->debug_methods, JS_PROP_C_W_E, JS_UNDEFINED);
         if (pr == NULL)
             return JS_EXCEPTION;
-        pr->u.value = JS_UNDEFINED;
         list = JS_NewArray(ctx);
         if (JS_IsException(list) || find_own_property(&pr, p, rt->debug_methods) == NULL)
             return JS_EXCEPTION;
-        set_value(ctx, &pr->u.value, js_dup(list));
+        if (js_place_for(ctx, p, &pr, list))
+            goto fail;
+        js_dup(list);
+        js_place_set(ctx, pr, list);
     } else {
-        list = js_dup(pr->u.value);
+        list = js_dup(js_place_get(pr));
     }
     if (js_get_length32(ctx, &n, list))
         goto fail;
@@ -2860,7 +2862,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
 {
     JSValue list = JS_NewArray(ctx);
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
     JSObject *p, *h, *with[64];         /* the prototypes that have some */
     uint32_t n = 0, k, count;
     int i, r = 0, nwith = 0;
@@ -2873,7 +2875,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
 
         if (find_own_property(&pr, h, JS_ATOM_Private_brand) == NULL)
             continue;
-        brand = pr->u.value;
+        brand = js_place_get(pr);
         if (JS_VALUE_GET_TAG(brand) == JS_TAG_SYMBOL && find_own_property(&pr, p, js_symbol_to_atom(ctx, brand)) != NULL &&
             find_own_property(&pr, h, ctx->rt->debug_methods) != NULL)
             with[nwith++] = h;
@@ -2883,7 +2885,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
         JSValue methods = JS_UNDEFINED;
 
         if (find_own_property(&pr, with[--nwith], ctx->rt->debug_methods) != NULL)
-            methods = js_dup(pr->u.value);
+            methods = js_dup(js_place_get(pr));
         count = 0;
         if (JS_VALUE_GET_TAG(methods) == JS_TAG_OBJECT)
             r |= js_get_length32(ctx, &count, methods);
@@ -2910,7 +2912,7 @@ JSValue JS_GetDebugPrivates(JSContext *ctx, JSValueConst v)
             continue;
         r |= insp_add(ctx, list, &n, JS_AtomToString(ctx, prs->atom));
         r |= insp_add(ctx, list, &n, js_int32(0));
-        r |= insp_add(ctx, list, &n, js_dup(JS_PROPS(p)[i].u.value));
+        r |= insp_add(ctx, list, &n, js_dup(js_field(p, i)));
         r |= insp_add(ctx, list, &n, JS_UNDEFINED);
     }
     return insp_list_done(ctx, list, r);
@@ -2966,12 +2968,12 @@ static bool insp_own_private(JSContext *ctx, JSObject *obj, JSValueConst name, i
 
         for (i = 0; h != NULL && i < 1000; h = JS_SHAPE(h)->proto, i++) {
             const int64_t want[] = { (int32_t)script, line, col };
-            JSProperty *pr;
+            JSPlace pr;
             JSValue list;
 
             if (find_own_property(&pr, h, ctx->rt->debug_methods) == NULL)
                 continue;
-            list = js_dup(pr->u.value);
+            list = js_dup(js_place_get(pr));
             count = 0;
             if (JS_VALUE_GET_TAG(list) == JS_TAG_OBJECT && js_get_length32(ctx, &count, list)) {
                 JS_FreeValue(ctx, list);

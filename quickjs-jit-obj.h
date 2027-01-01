@@ -267,7 +267,7 @@ static void ob_is_array(L *l, int o)
     ja_ld(A, JSZ_64, JR_S0, o, lay->off_flags);
     ja_movi(A, JR_S1, (uint64_t)0xffff << up | (uint64_t)0x3f << (8 * (lay->off_arr_kind - lay->off_flags)) | lay->fast_mask);
     ja_op(A, JA_AND, 1, JR_S0, JR_S0, JR_S1);
-    cmp_const(l, JR_S0, (uint64_t)lay->cls_array << up | lay->fast_mask);
+    cmp_const(l, JR_S0, (uint64_t)lay->cls_array << up | lay->fast_mask, K_NUMBER);
 }
 
 /* The byte of the header with the mark of an object that waits for the collector */

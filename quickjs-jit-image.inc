@@ -534,7 +534,7 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
 /* The numbers the compiler needs, and what holds in this context. */
 static void im_layout(JSContext *ctx, JSJitJob *job)
 {
-    JSProperty *q;
+    JSPlace q;
     JSShapeProperty *qs;
 
     job->lay = ctx->rt->jit->lay;
@@ -546,7 +546,7 @@ static void im_layout(JSContext *ctx, JSJitJob *job)
 #endif
     job->lay.no_text = ctx->rt->atom_array[JS_ATOM_empty_string];
     qs = find_own_property(&q, JS_VALUE_GET_OBJ(ctx->function_proto), JS_ATOM_apply);
-    job->lay.fn_apply = qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL ? JS_VALUE_GET_OBJ(q->u.value) : NULL;
+    job->lay.fn_apply = qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(js_place_get(q)) != NULL ? JS_VALUE_GET_OBJ(js_place_get(q)) : NULL;
 }
 
 /* What the numbers in a file mean: the same engine, the same processor. */

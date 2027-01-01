@@ -422,6 +422,19 @@ void ja_lea(JAsm *A, int d, int base, int idx, int sh, int32_t off)
         ja_opi(A, JA_ADD, 1, d, d, off);
 }
 
+void ja_addx(JAsm *A, int d, int base, int idx, int32_t off)
+{
+    ja_lea(A, idx, base, idx, 3, off);
+    ja_ld(A, JSZ_64, idx, idx, 0);
+    ja_op(A, JA_ADD, 1, d, d, idx);
+}
+
+void ja_twice1(JAsm *A, int d, int a)
+{
+    ja_op(A, JA_ADD, 0, d, a, a);
+    ja_opi(A, JA_ADD, 0, d, d, 1);
+}
+
 int ja_mema(JAsm *A, int st, int sz, int r, int base, int idx, int sh, int32_t off)
 {
     int f = sz == JM_F64, log = f ? 3 : sz_enc[sz].log;

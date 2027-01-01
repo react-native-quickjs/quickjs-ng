@@ -155,9 +155,27 @@ typedef struct JJShape {
 #define JJ_AWAY         2
 #define JJ_AWAY_FN      4
 #define JJ_NOWHERE      0xffffffffu
-#define JJ_OFF(aux)     ((int32_t)((aux) & ~7u))
+/* With QJS_FIELD4: the properties are words of 32 bits. Their places are counted as if they were 8 apart here, too: only the machine code has them where they are */
+#define JJ_NARROW       0x40000000u
+/* What such a word is for the value `v` (js_value_word); 0: `v` has none */
+static inline int jj_word(uint64_t v, uint32_t *w)
+{
+    const uint32_t tag = (uint32_t)(v >> 48);
+
+    if (tag == JJ_TAG_INT) {
+        *w = (uint32_t)v << 1 | 1;
+        return (int32_t)*w >> 1 == (int32_t)(uint32_t)v;
+    }
+    if (tag == JJ_TAG_OBJECT || tag == JJ_TAG_ROPE || tag == JJ_TAG_STRING) {
+        *w = (uint32_t)v | (tag == JJ_TAG_OBJECT ? 0 : tag == JJ_TAG_STRING ? 2 : 4);
+        return (v & 0xffff00000007ull) == 0;
+    }
+    *w = (tag - JJ_TAG_BOOL) << 4 | ((uint32_t)v & 1) << 3 | 6;
+    return tag >= JJ_TAG_BOOL && tag <= JJ_TAG_UNINIT;
+}
+#define JJ_OFF(aux)     ((int32_t)((aux) & ~(JJ_NARROW | 7u)))
 /* Which field of an ordinary object that has them inside; a large number for others */
-#define JJ_FIELD(lay, off) (((off) & 7) != 0 ? 0xffffffu : ((off) - (uint32_t)(lay)->off_fields) / 8)
+#define JJ_FIELD(lay, off) (((off) & 7) != 0 ? 0xffffffu : ((uint32_t)JJ_OFF(off) - (uint32_t)(lay)->off_fields) / 8)
 
 enum { JP_EMPTY = 0, JP_OWN = 1, JP_PROTO = 2, JP_OWN_W = 3, JP_ADD_W = 4, JP_PROTO2 = 5, JP_GLOBAL = 6,
        JP_GETTER = 7,               /* `val` is the getter, on the watched prototype chain */
@@ -431,7 +449,7 @@ typedef struct JJLayout {
     int32_t off_fn_bc, off_fn_varrefs, off_varref_pvalue, off_varref_value;
     int32_t off_ctx_exit;
     int32_t off_ctx_keep;           /* the engine's side of the shared routines, by JSK_* */
-    int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
+    int32_t off_ctx_counted, off_ctx_ptr, off_ctx_counter, off_ctx_tick, off_ctx_jitfp, off_ctx_exc, off_ctx_undef, off_ctx_false, off_ctx_more, off_ctx_osr;    /* the last: the interpreter frame code is entered with */
     /* a C function, and the frame the engine wants to find while it runs */
     int32_t off_cfn, off_cfn_magic, off_rt_classes, class_size, off_class_call, off_rt_frame, off_rt_cur, off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx,
             off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_mapit, off_mapit_kind, off_mapit_cur, off_rec_count,
@@ -571,6 +589,7 @@ static inline bool jit_cancelled(const JJInput *in) { return __atomic_load_n(&in
 
 /* ---- graph ---- */
 enum { R_NONE, R_TAG, R_I32, R_F64, R_BOOL, R_OBJ, R_PTR, R_VEC /* 16 bytes: four ints or two doubles */ };
+#define R_WORD 9                    /* a property of 32 bits as it is in the object (JJ_NARROW); that of an object is its value, too */
 #if QJS_WASM
 #define R_F32 8                     /* only in the graphs of WebAssembly functions */
 #define JJ_IS_FP(rep) ((rep) == R_F64 || (rep) == R_F32 || (rep) == R_VEC)
@@ -681,6 +700,9 @@ enum {
     X(CHECK_LENGTH, R_NONE, E_SHAPE, 0, OF_PURE | OF_CHECK) /* an array that has its length inside */ \
     X(CHECK_ARR, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) \
     X(CHECK_PLAIN, R_NONE, E_COUNT, 0, OF_PURE | OF_CHECK) /* extensible, not exotic, nobody's prototype; only calls can change that. aux: with room for so many properties */ \
+    X(CHECK_WORD, R_NONE, 0, 0, OF_PURE | OF_CHECK) /* the value fits in a property that is a word (JJ_NARROW) */ \
+    X(WORD_VALUE, R_TAG, 0, 0, OF_PURE) /* the value of a word (R_WORD) */ \
+    X(WORD_OF, R_TAG, 0, 0, OF_PURE | OF_CHECK) /* the word of an int or of any value (its rep becomes R_WORD); aux 1: of an int that is known to fit */ \
     X(CHECK_BC, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
     X(CHECK_IS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
     X(CHECK_BOUNDS, R_NONE, 0, 0, OF_PURE | OF_CHECK) \
@@ -721,6 +743,7 @@ enum {
     X(BNOT, R_BOOL, 0, 0, OF_PURE) \
     X(TRUTHY, R_BOOL, 0, 0, OF_PURE | OF_COLD) \
     X(SHAPE_IS, R_BOOL, E_SHAPE, 0, OF_PURE) \
+    X(WORD_FITS, R_BOOL, 0, 0, OF_PURE) /* CHECK_WORD as a truth value */ \
     X(BC_IS, R_BOOL, 0, 0, OF_PURE) /* a function object with this bytecode */ \
     X(SEQ, R_BOOL, 0, 0, OF_PURE | OF_COLD) /* strict equality of any two values; aux: invert */ \
     X(NAME, R_PTR, 0, 0, OF_PURE | OF_COLD) /* a value that is only compared with names known now: the one string of its text that names of properties\
@@ -968,6 +991,7 @@ typedef struct JGraph {
     uint8_t *reason;                /* exit reason per node; JJ_MAX_NODES */
     uint32_t *blame;                /* fn << 16 | pc per node: where a failed check leaves feedback */
     uint32_t *uses;                 /* per node, counted by the passes */
+    uint32_t nuses;                 /* how many of them there is room for */
     uint32_t nvec;                  /* loops that got one with vectors in front */
     uint32_t put_epoch_used, iter_used, ta_put_used;
     uint32_t feats;                 /* GF_*: what the graph contains, so that a pass with nothing to do is not run */
@@ -1212,6 +1236,7 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
 #define JJ_LOOK_GETTER  1               /* the kind between a value, 0, and no such property, 2 */
 #define JSK_CALL_SITES  (1 << 24)       /* the first scratch register has the call's number, and the count of the arguments from here on */
 #define JK_LAST             (1u << 18)      /* in the number of a store: the new value is counted already, and the old one may have its last count */
+#define JK_NARROW           (1u << 17)      /* the property is a word (JJ_NARROW) */
 #define JK_HOLE             1               /* in the number of JH_K_STORE_ELEM: the result says whether there is a hole, and then nothing was done */
 #define JK_NAME             2               /* the number of JH_K_FLAT for J_NAME */
 #define JK_TICK             (1u << 30)      /* JH_K_POLL, whose number is the site: the loop counts in jit_tick */
@@ -1246,10 +1271,11 @@ static inline int jj_is_const(const JNode *n)
 {
     return n->op == J_CONST || n->op == J_CONST_I32 || n->op == J_CONST_F64 || n->op == J_CONST_BOOL;
 }
+#define JJ_MAP_WORD (1u << 24)      /* in the list of the slots the collector looks at: a word (R_WORD) */
 /* A value the collector has to know about. */
 static inline int jj_counted(const JNode *n)
 {
-    return n->rep == R_OBJ || (n->rep == R_TAG && (n->type & JT_COUNTED));
+    return n->rep == R_OBJ || ((n->rep == R_TAG || n->rep == R_WORD) && (n->type & JT_COUNTED));
 }
 
 /* ---- entry points of the parts ---- */

@@ -395,7 +395,9 @@ static inline __attribute__((always_inline)) bool gco_edges(JSRuntime *rt, JSGCO
         return false;
     pr = get_shape_prop(JS_SHAPE(p));
     n = JS_SHAPE(p)->prop_count;
-    for (i = 0; i < n; i++) {
+    if (JS_NARROW(JS_SHAPE(p)))
+        JS_EACH_WORD(p, n, v, GCO_EDGE(v););
+    else for (i = 0; i < n; i++) {
         if (likely(!(pr[i].flags & JS_PROP_TMASK))) {
             JSValue v = JS_PROPS(p)[i].u.value;
 
@@ -487,7 +489,7 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
         JSShape *sh = JS_SHAPE(p);
 
         if (JS_SHAPE_OUTGROWN(sh))
-            js_free_block_acc(rt, JS_PROPS(p), acc);
+            js_free_block_acc(rt, (void *)JS_FIELDS_AT(p), acc);
         if (JS_CLASS(p) == JS_CLASS_ARRAY) {
             if (!JS_VALUES_INSIDE(p) && JS_ARR_RAW(p) != NULL)
                 js_free_block_acc(rt, JS_ARR_RAW(p), acc);

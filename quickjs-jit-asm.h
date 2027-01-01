@@ -126,6 +126,7 @@ enum { JB_CLZ, JB_SWAP };
 void ja_bits(JAsm *A, int op, int w, int d, int a);         /* the zero bits at the top (32 bits only), the bytes in the other order; may use both scratch registers, S1 not for the order */
 void ja_single(JAsm *A, int to, int g, int f);              /* the bits of a float in a general register to a double, or back (1); may use JF_S0 */
 void ja_sxt(JAsm *A, int d, int a);                  /* 32 bits to 64 with their sign */
+void ja_twice1(JAsm *A, int d, int a);               /* 32 bits: d = 2 * a + 1 */
 void ja_cmov(JAsm *A, int cc, int d, int s);        /* 64 bits */
 void ja_lea(JAsm *A, int d, int base, int idx, int sh, int32_t off);    /* idx: 64 bits, sh: 0 to 3 */
 /* A load, or with `st` a store, at base + (idx << sh) + off; sz may be JM_F64. 0 when the processor has no instruction for it. */
@@ -147,6 +148,7 @@ void ja_ovf(JAsm *A, int op, int d, int a, int b, uint32_t label);      /* 32-bi
 void ja_ovfi(JAsm *A, int op, int d, int a, int32_t v, uint32_t label);
 void ja_cmp(JAsm *A, int w, int a, int b);
 void ja_cmpi(JAsm *A, int w, int a, int32_t v);
+void ja_addx(JAsm *A, int d, int base, int idx, int32_t off);       /* d += the 64 bits at base + 8 * idx + off; `idx` is lost */
 void ja_cmpm32(JAsm *A, int a, int base, int32_t off);       /* compare a register with a 32-bit word in memory */
 void ja_cmpm64(JAsm *A, int a, int base, int32_t off);
 #if JJ_X64

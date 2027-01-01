@@ -303,6 +303,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_frame_rec = offsetof(JSStackFrame, rv_rec);
     l->off_ctx_undef = offsetof(JSContext, jit_undef);
     l->off_ctx_false = offsetof(JSContext, jit_false);
+#if QJS_FIELD4
+    l->off_ctx_more = offsetof(JSContext, jit_word_more);
+#endif
     l->off_ctx_jitfp = offsetof(JSContext, jit_fp);
     l->off_ctx_osr = offsetof(JSContext, jit_osr);
     l->off_run_fr = offsetof(JSRegRun, fr);
@@ -1177,9 +1180,13 @@ static int take_way(JSContext *ctx, JSJitJob *job, JSFunctionBytecode *b, uint32
         return 0;
     if (jit_is_global(ctx, e->shape))
         return 0;
+    if (js_shape_retired(e->shape) || (REGVM_PIC_HOLDERS(b)[i] != NULL && js_shape_retired(REGVM_PIC_HOLDERS(b)[i]))) {
+        regvm_pic_drop(ctx->rt, b, (uint32_t)i);
+        return 0;
+    }
     w->kind = (uint8_t)e->kind;
     w->off = e->slot_off;
-    switch (e->kind) {
+    switch (REG_PIC_KIND(e)) {
     case REG_PIC_OWN: case REG_PIC_OWN_W:
         w->off = jit_slot_off(e->shape, JS_SLOT_NO(e->shape, e->slot_off));
         break;
@@ -1269,7 +1276,7 @@ static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay
 {
     JSRuntime *rt = ctx->rt;
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
     JSObject *q, *f;
     int n = 0;
 
@@ -1287,19 +1294,19 @@ static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay
         if (!watch_link(ctx, job->co, q, g->atom))
             return 0;
     }
-    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (f = JS_PR_GS(pr).getter) != NULL) {
+    if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (f = JS_PR_GS(js_place_wide(pr)).getter) != NULL) {
         if (!jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !watch_accessor(ctx, job->co, q, g->atom, f, 1))
             return 0;
         w->kind = JP_GETTER;
         take_getter(ctx, job, f, w);
         return 1;
     }
-    if ((prs->flags & JS_PROP_TMASK) || rt->jit->flips[JIT_FLIP(q, g->atom)] >= JIT_FLIPS_MAX || !jit_ref(rt, &job->co->refs, pr->u.value) ||
-        !watch_value(ctx, job->co, q, g->atom, pr->u.value))
+    if ((prs->flags & JS_PROP_TMASK) || rt->jit->flips[JIT_FLIP(q, g->atom)] >= JIT_FLIPS_MAX || !jit_ref(rt, &job->co->refs, js_place_get(pr)) ||
+        !watch_value(ctx, job->co, q, g->atom, js_place_get(pr)))
         return 0;
     w->kind = JP_OBJ;
-    memcpy(&w->val, &pr->u.value, 8);
-    w->valbc = jit_bc_of(pr->u.value);
+    jit_bits(&w->val, js_place_get(pr));
+    w->valbc = jit_bc_of(js_place_get(pr));
     return 1;
 }
 
@@ -1307,18 +1314,18 @@ static int take_super(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay
    when methods there are replaced again and again. */
 static JSObject *noted_function(JSContext *ctx, const JSJitGet *g)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = find_own_property(&pr, g->holder, g->atom);
     int class_id;
 
     if (prs == NULL)
         return NULL;
     if (!g->value)
-        return (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET ? NULL : g->put ? JS_PR_GS(pr).setter : JS_PR_GS(pr).getter;
-    if ((prs->flags & JS_PROP_TMASK) || JS_VALUE_GET_TAG(pr->u.value) != JS_TAG_OBJECT || ctx->rt->jit->flips[JIT_FLIP(g->holder, g->atom)] >= JIT_FLIPS_MAX)
+        return (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET ? NULL : g->put ? JS_PR_GS(js_place_wide(pr)).setter : JS_PR_GS(js_place_wide(pr)).getter;
+    if ((prs->flags & JS_PROP_TMASK) || JS_VALUE_GET_TAG(js_place_get(pr)) != JS_TAG_OBJECT || ctx->rt->jit->flips[JIT_FLIP(g->holder, g->atom)] >= JIT_FLIPS_MAX)
         return NULL;
-    class_id = JS_CLASS(JS_VALUE_GET_OBJ(pr->u.value));
-    return class_id == JS_CLASS_BYTECODE_FUNCTION || class_id == JS_CLASS_C_FUNCTION ? JS_VALUE_GET_OBJ(pr->u.value) : NULL;
+    class_id = JS_CLASS(JS_VALUE_GET_OBJ(js_place_get(pr)));
+    return class_id == JS_CLASS_BYTECODE_FUNCTION || class_id == JS_CLASS_C_FUNCTION ? JS_VALUE_GET_OBJ(js_place_get(pr)) : NULL;
 }
 
 /* A getter on the prototype chain, or a name that no object of the chain has. */
@@ -1341,19 +1348,19 @@ static int take_get(JSContext *ctx, JSJitJob *job, const JSJitGet *g, JJPicWay *
         return 1;
     }
     if (g->shape == NULL) {
-        JSProperty *pr;
+        JSPlace pr;
         JSShapeProperty *prs = find_own_property(&pr, g->holder, g->atom);
 
-        if (prs == NULL || (prs->flags & JS_PROP_TMASK) || !jit_ref(ctx->rt, &job->co->refs, pr->u.value) ||
+        if (prs == NULL || (prs->flags & JS_PROP_TMASK) || !jit_ref(ctx->rt, &job->co->refs, js_place_get(pr)) ||
             ctx->rt->jit->flips[JIT_FLIP(g->holder, g->atom)] >= JIT_FLIPS_MAX ||       /* one that is replaced again and again is read each time */
             (g->value == 3 && !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(g->holder))) ||
-            !watch_value(ctx, job->co, g->holder, g->atom, pr->u.value))
+            !watch_value(ctx, job->co, g->holder, g->atom, js_place_get(pr)))
             return 0;
         w->kind = g->value == 3 ? JP_OBJ : g->holder == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_STRING]) ? JP_STR : JP_NUM;
         w->holder = g->holder;
         w->watched = 1;
-        memcpy(&w->val, &pr->u.value, 8);
-        w->valbc = jit_bc_of(pr->u.value);
+        jit_bits(&w->val, js_place_get(pr));
+        w->valbc = jit_bc_of(js_place_get(pr));
         return 1;
     }
     w->shape = take_shape(ctx, job, g->shape);
@@ -1499,6 +1506,8 @@ static void take_sites(JSContext *ctx, JSJitJob *job, JJFn *fn, JSFunctionByteco
 
             if (a->w[i].to != NULL && a->w[i].epoch != (uint16_t)rt->ic_put_epoch)
                 continue;
+            if (js_shape_retired(a->w[i].sh) || (a->w[i].to != NULL && js_shape_retired(a->w[i].to)))
+                continue;
             if (jit_is_global(ctx, a->w[i].sh)) {
                 t->mega = 1;
                 break;
@@ -1584,9 +1593,9 @@ static int jit_names_global(JSRuntime *rt, JSJitJob *job, JSAtom atom)
 }
 
 /* Where a global's value is, if it is a plain one; to be written, too. */
-static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
+static JSPlace jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, int write)
 {
-    JSProperty *pr;
+    JSPlace pr;
     int k;
 
     for (k = 0; k < 2; k++) {
@@ -1595,7 +1604,7 @@ static JSProperty *jit_global_slot(JSContext *ctx, JSJitJob *job, JSAtom atom, i
 
         if (prs == NULL)
             continue;
-        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(pr->u.value) || !JO_W(p)->gv_watched || JO_W(p)->is_exotic)
+        if ((prs->flags & JS_PROP_TMASK) || JS_IsUninitialized(js_place_get(pr)) || !JO_W(p)->gv_watched || JO_W(p)->is_exotic)
             return NULL;
         if (write)
             ctx->rt->jit->gvar[atom % JIT_GSEEN] = 1;
@@ -1613,10 +1622,10 @@ static int jit_global_getter(JSContext *ctx, JSJitJob *job, JSAtom atom, JJPicWa
     JSObject *vars = JS_VALUE_GET_OBJ(ctx->global_var_obj), *p = JS_VALUE_GET_OBJ(ctx->global_obj), *f;
     JSRuntime *rt = ctx->rt;
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
 
     if (rt->jit->save != NULL || JO_W(p)->is_exotic || !JO_W(vars)->gv_watched || !JO_W(p)->gv_watched || find_own_property(&pr, vars, atom) != NULL ||
-        (prs = find_own_property(&pr, p, atom)) == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(pr).getter) == NULL ||
+        (prs = find_own_property(&pr, p, atom)) == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || (f = JS_PR_GS(js_place_wide(pr)).getter) == NULL ||
         (JS_CLASS(f) == JS_CLASS_C_FUNCTION && (jit_native_getter(f) != 0 || f->u.cfunc.cproto == JS_CFUNC_field)) ||
         !jit_ref(rt, &job->co->refs, JIT_OBJVAL(p)) || !jit_ref(rt, &job->co->refs, JIT_OBJVAL(f)) || !jit_names_global(rt, job, atom))
         return 0;
@@ -1635,19 +1644,19 @@ static int jit_global_getter(JSContext *ctx, JSJitJob *job, JSAtom atom, JJPicWa
  * values when an earlier snapshot saw the same. The first write to it throws the code away, and from then on it is a variable. Code for later
  * runs has no such values: they are only good here.
  */
-static int jit_global_const(JSContext *ctx, JSJitJob *job, JSAtom atom, const JSProperty *pr, JJPicWay *w)
+static int jit_global_const(JSContext *ctx, JSJitJob *job, JSAtom atom, JSPlace pr, JJPicWay *w)
 {
     JSRuntime *rt = ctx->rt;
     JSJit *J = rt->jit;
     JSJitRefs *r = &job->co->refs;
     uint32_t h = atom % JIT_GSEEN, i;
-    int tag = JS_VALUE_GET_TAG(pr->u.value), was;
+    int tag = JS_VALUE_GET_TAG(js_place_get(pr)), was;
     uint64_t v;
 
     if (J->save != NULL || J->gvar[h] ||
         (tag != JS_TAG_OBJECT && tag != JS_TAG_INT && tag != JS_TAG_BOOL && tag != JS_TAG_STRING && !JS_TAG_IS_FLOAT64(tag)))
         return 0;
-    memcpy(&v, &pr->u.value, 8);
+    jit_bits(&v, js_place_get(pr));
     was = J->gseen[h].atom == atom && J->gseen[h].v == v;
     if (!was || J->gseen[h].turn == J->turn) {
         if (!was) {
@@ -1655,18 +1664,18 @@ static int jit_global_const(JSContext *ctx, JSJitJob *job, JSAtom atom, const JS
             J->gseen[h].v = v;
             J->gseen[h].turn = J->turn;
         }
-        if (tag != JS_TAG_OBJECT || jit_bc_of(pr->u.value) == NULL)
+        if (tag != JS_TAG_OBJECT || jit_bc_of(js_place_get(pr)) == NULL)
             return 0;
     }
     for (i = 0; i < r->ngk && r->gk[i] != atom; i++)
         ;
     if (i == r->ngk) {
-        if (!jit_ref(rt, r, pr->u.value) || !jit_room(rt, &r->gk, sizeof(r->gk[0]), &r->cgk, r->ngk + 1) || !js_jit_gwatch(rt, atom))
+        if (!jit_ref(rt, r, js_place_get(pr)) || !jit_room(rt, &r->gk, sizeof(r->gk[0]), &r->cgk, r->ngk + 1) || !js_jit_gwatch(rt, atom))
             return 0;
         r->gk[r->ngk++] = atom;
     }
-    memcpy(&w->val, &pr->u.value, 8);
-    w->valbc = jit_bc_of(pr->u.value);
+    jit_bits(&w->val, js_place_get(pr));
+    w->valbc = jit_bc_of(js_place_get(pr));
     w->watched = 1;
     return 1;
 }
@@ -1717,7 +1726,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
             n++;
         } else if (fn->code[pc] == ROP_get_global) {
             JIns s;
-            JSProperty *pr;
+            JSPlace pr;
 
             if (jj_decode(&job->lay, fn->code, fn->len, pc, &s) < 0 || (uint32_t)s.v[3] >= fn->nsites || fn->sites == NULL)
                 continue;
@@ -1726,7 +1735,7 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
                 continue;
             }
             fn->sites[s.v[3]].w[0].kind = JP_GLOBAL;
-            fn->sites[s.v[3]].w[0].holder = &pr->u.value;
+            fn->sites[s.v[3]].w[0].holder = &js_place_wide(pr)->u.value;
             fn->sites[s.v[3]].w[0].atom = (JSAtom)s.v[1];
             jit_global_const(ctx, job, (JSAtom)s.v[1], pr, &fn->sites[s.v[3]].w[0]);
             fn->sites[s.v[3]].n = 1;
@@ -1735,14 +1744,14 @@ static void take_accs(JSContext *ctx, JSJitJob *job, JJFn *fn, const JSJitFn *jf
         return;
     /* a global that can be written in place: its cell is dropped when that ends */
     for (pc = 0; pc < fn->len && (size = job->lay.opsize[fn->code[pc]]) != 0; pc += size) {
-        const JSProperty *pr;
+        JSPlace pr;
 
         if (fn->code[pc] != ROP_put_global || fn->code[pc + 7] != 0 ||
             (pr = jit_global_slot(ctx, job, get_u32(fn->code + pc + 1), 1)) == NULL)
             continue;
         fn->accs[fn->naccs].pc = pc;
         fn->accs[fn->naccs].s.w[0].atom = get_u32(fn->code + pc + 1);
-        fn->accs[fn->naccs++].key = (uint64_t)(uintptr_t)&pr->u.value;
+        fn->accs[fn->naccs++].key = (uint64_t)(uintptr_t)&js_place_wide(pr)->u.value;
     }
     if (jf == NULL)
         return;
@@ -1818,7 +1827,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
 {
     JSFunctionBytecode *b = co->u.func.function_bytecode;
     JSValue o, pv;
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs;
     int32_t sh = -1;
 
@@ -1831,7 +1840,7 @@ static int32_t take_instance(JSContext *ctx, JSJitJob *job, JSObject *co)
     }
     prs = find_own_property(&pr, co, JS_ATOM_prototype);
     if (prs != NULL && !(prs->flags & JS_PROP_TMASK)) {
-        pv = pr->u.value;
+        pv = js_place_get(pr);
         if (JS_VALUE_GET_TAG(pv) == JS_TAG_OBJECT && JS_CLASS(JS_VALUE_GET_OBJ(o)) == JS_CLASS_OBJECT &&
             JS_SHAPE(JS_VALUE_GET_OBJ(o))->prop_count == 0 && 
             JS_SHAPE(JS_VALUE_GET_OBJ(o))->proto == JS_VALUE_GET_OBJ(pv) && watch_value(ctx, job->co, co, JS_ATOM_prototype, pv))
@@ -2298,7 +2307,7 @@ static void take_trans(JSContext *ctx, JSJitJob *job)
 static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
 {
     JSObject *proto, *base;
-    JSProperty *pr;
+    JSPlace pr;
     int32_t s;
 
     if (k > JS_CLASS_FLOAT64_ARRAY - JS_CLASS_UINT8C_ARRAY || k >= countof(job->in.ta_shape))
@@ -2312,7 +2321,7 @@ static int32_t take_ta_length(JSContext *ctx, JSJitJob *job, uint32_t k)
     s = take_shape(ctx, job, find_hashed_shape_first(ctx->rt, proto, JS_CLASS_UINT8C_ARRAY + k));
     if (s < 0 || find_own_property(&pr, base, JS_ATOM_length) == NULL || !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(proto)) ||
         !jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(base)) || !watch_link(ctx, job->co, proto, JS_ATOM_length) ||
-        !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(pr).getter, 1))
+        !watch_accessor(ctx, job->co, base, JS_ATOM_length, JS_PR_GS(js_place_wide(pr)).getter, 1))
         return -1;
     return job->in.ta_shape[k] = s;
 }
@@ -2351,6 +2360,10 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
     for (k = 0; b->jit != NULL && b->jit->ta_len >> k != 0; k++)
         if (b->jit->ta_len >> k & 1)
             take_ta_length(ctx, job, k);
+#if QJS_FIELD4
+    if (b->jit != NULL && b->jit->wide_at != ctx->rt->wide_epoch)
+        prof_drop_retired(ctx->rt, b->jit);
+#endif
     take_sites(ctx, job, fn, b);
     take_accs(ctx, job, fn, b->jit);
     take_calls(ctx, job, fn, b->jit);
@@ -2385,8 +2398,18 @@ static void take_rest(JSContext *ctx, JSJitJob *job, uint32_t i)
     fn->varmem = vm;
     fn->pool = pool;
     for (k = 0; k < b->objlit_count; k++) {
-        const JSObjLitTemplate *t = &b->objlit_tab[k];
+        JSObjLitTemplate *t = &b->objlit_tab[k];
 
+#if QJS_FIELD4
+        if (t->shape != NULL && unlikely(t->shape->goes_wide)) {
+            JSShape *wide = js_shape_wide(ctx->rt, t->shape, 63);
+
+            if (wide != NULL) {
+                js_free_shape(ctx->rt, t->shape);
+                t->shape = wide;
+            }
+        }
+#endif
         tm[k] = t->shape != NULL && t->shape->prop_count == (int)t->prop_count ? take_shape(ctx, job, t->shape) : -1;
     }
     fn->tmpl = tm;
@@ -2627,12 +2650,12 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
     job->lay.regexp_keeps = jit_regexp_keeps;
     js_fnbc_gc_force_trace(rt, b);          /* its code may refer to anything from now on */
     {
-        JSProperty *q;
+        JSPlace q;
         JSShapeProperty *qs = find_own_property(&q, JS_VALUE_GET_OBJ(ctx->function_proto), JS_ATOM_apply);
 
         job->lay.fn_apply = NULL;
-        if (qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(q->u.value) != NULL && jit_ref(rt, &co->refs, q->u.value))
-            job->lay.fn_apply = JS_VALUE_GET_OBJ(q->u.value);
+        if (qs != NULL && !(qs->flags & JS_PROP_TMASK) && js_args_apply_is_builtin(js_place_get(q)) != NULL && jit_ref(rt, &co->refs, js_place_get(q)))
+            job->lay.fn_apply = JS_VALUE_GET_OBJ(js_place_get(q));
     }
     if (js_jit_only(rt, b) != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
         in->self_obj = jit_take_lone(rt->jit, b);

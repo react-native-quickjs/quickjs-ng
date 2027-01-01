@@ -568,6 +568,9 @@ static void js_jit_context_init(JSContext *ctx)
     ctx->jit_exc = JJ_EXCEPTION;
     ctx->jit_undef = JJ_UNDEFINED;
     ctx->jit_false = JJ_FALSE;
+#if QJS_FIELD4
+    memcpy(ctx->jit_word_more, js_word_more, sizeof(js_word_more));
+#endif
 }
 
 /* What has no saved code is not left to the interpreter any more. */

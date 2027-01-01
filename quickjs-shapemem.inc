@@ -6,9 +6,9 @@
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-#if QJS_HEAD8
+#if QJS_HEAD8 || QJS_FIELD4
 #define SM_SIZE  ((size_t)0x0f000000)
-#define SM_FIRST 0x01000000u            /* the only place: JS_HEAD_SHAPE. Half of it, the upper one, where something lies in the way */
+#define SM_FIRST 0x01000000u            /* the only place: JS_HEAD_SHAPE, and with QJS_FIELD4 the objects and the nursery are behind it. Half of it, the upper one, where something lies in the way */
 #define SM_END   0x10000000u
 #else
 #define SM_SIZE  ((size_t)1 << 30)
@@ -30,7 +30,7 @@ static void js_shape_mem_init(void)
     uintptr_t at;
 
     js_mutex_init(&js_shape_mem.lock);
-#if QJS_HEAD8
+#if QJS_HEAD8 || QJS_FIELD4
     size_t size = SM_SIZE;
 
     for (at = SM_FIRST; at <= 0x08000000; at += 0x07000000, size = 0x08000000) {

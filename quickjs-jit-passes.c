@@ -1252,7 +1252,8 @@ static void mark_all(JGraph *g)
     m.n = 0;
     m.stack = jj_alloc_raw(g->a, (g->n.n + 1) * sizeof(uint32_t));
     m.snap = jj_alloc(g->a, (g->snaps.n + 1) * sizeof(MarkSnap));
-    g->uses = jj_alloc(g->a, (g->n.n + 1) * sizeof(uint32_t));
+    g->nuses = g->n.n + 1;
+    g->uses = jj_alloc(g->a, g->nuses * sizeof(uint32_t));
     if (g->a->oom)
         return;
     for (i = 0; i < g->n.n; i++)
@@ -4392,16 +4393,49 @@ static int add_plain(JGraph *g, uint32_t n)
     return 0;
 }
 
+/* Is `v` made behind `c`, in front of `d`? */
+static int between(JGraph *g, uint32_t v, uint32_t c, uint32_t d)
+{
+    for (; c != d; c = jj_at(g, c)->next)
+        if (c == v)
+            return 1;
+    return 0;
+}
+
+/* Take `v` from behind `c` and put it in front of it. `*front`: the node that is there now */
+static void to_front(JGraph *g, JBlock *b, uint32_t v, uint32_t c, uint32_t *front)
+{
+    uint32_t q = c;
+
+    while (jj_at(g, q)->next != v)
+        q = jj_at(g, q)->next;
+    jj_at(g, q)->next = jj_at(g, v)->next;
+    jj_at(g, v)->next = c;
+    if (*front == JN_NONE)
+        b->first = v;
+    else
+        jj_at(g, *front)->next = v;
+    *front = v;
+}
+
 static void add_runs(JGraph *g)
 {
-    uint32_t i, c, d, k, n, at[31], start, plain;
+    uint32_t i, c, d, k, n, at[31], start, plain, sure, front;
 
     for (i = 0; i < g->order.n; i++)
-        for (c = g->b.v[g->order.v[i]].first, plain = JN_NONE; c != JN_NONE; c = jj_at(g, c)->next) {
+        for (c = g->b.v[g->order.v[i]].first, plain = sure = front = JN_NONE; c != JN_NONE; front = c, c = jj_at(g, c)->next) {
             if (jj_at(g, c)->op == J_CHECK_PLAIN)
                 plain = c;
-            if (!is_add(jj_at(g, c)) || !add_plain(g, c))
+            /* the state to go back to from in front of `c`: that of a check since which nothing was written */
+            if ((jj_ops[jj_at(g, c)->op].flags & OF_CHECK) && jj_at(g, c)->snap != JN_NONE && !(jj_at(g, c)->flags & NF_KNOWN))
+                sure = jj_at(g, c)->snap;
+            else if (!is_add(jj_at(g, c)) && (jj_ops[jj_at(g, c)->op].wr != 0 || (jj_ops[jj_at(g, c)->op].flags & (OF_CALL | OF_JCALL))))
+                sure = JN_NONE;
+            if (!is_add(jj_at(g, c)) || !add_plain(g, c)) {
+                if (is_add(jj_at(g, c)))
+                    sure = JN_NONE;
                 continue;
+            }
             n = 0;
             at[n++] = c;
             for (d = jj_at(g, c)->next; d != JN_NONE && n < 31; d = jj_at(g, d)->next) {
@@ -4413,13 +4447,20 @@ static void add_runs(JGraph *g)
                 if (x->op == J_CHECK_PLAIN && plain != JN_NONE && jj_at(g, plain)->in[0] == x->in[0] && x->in[0] == jj_inputs(g, jj_at(g, c))[0] &&
                     ((x->aux | jj_at(g, plain)->aux) & JJ_NO_ROOM) == 0)        /* that there is no room says nothing about less of it */
                     continue;
+                /* a look at a value that does not depend on them goes in front */
+                if (x->op == J_CHECK_WORD && sure != JN_NONE &&
+                    (!between(g, x->in[0], c, d) || jj_at(g, x->in[0])->op == J_LOAD_ABS ||
+                     (jj_at(g, x->in[0])->op == J_BOX && !between(g, jj_at(g, x->in[0])->in[0], c, d))))
+                    continue;
                 if (!is_add(x) || jj_inputs(g, x)[0] != jj_inputs(g, jj_at(g, c))[0] ||
                     add_const(g, d, 3) != add_const(g, at[n - 1], 3) + 8 || !add_plain(g, d))
                     break;
                 at[n++] = d;
             }
-            if (n < 2)
+            if (n < 2) {
+                sure = JN_NONE;
                 continue;
+            }
             d = at[n - 1];
             start = g->pool.n;
             for (k = 0; k < n + 2; k++)
@@ -4434,6 +4475,18 @@ static void add_runs(JGraph *g)
                     jj_at(g, k)->op = J_NOP;
                     jj_at(g, k)->in[0] = jj_at(g, k)->in[1] = JN_NONE;
                 }
+            for (k = c; k != d;) {
+                const uint32_t next = jj_at(g, k)->next, v = jj_at(g, k)->in[0];
+
+                if (jj_at(g, k)->op == J_CHECK_WORD) {
+                    if (between(g, v, c, k))
+                        to_front(g, &g->b.v[g->order.v[i]], v, c, &front);
+                    jj_at(g, k)->snap = sure;
+                    to_front(g, &g->b.v[g->order.v[i]], k, c, &front);
+                }
+                k = next;
+            }
+            sure = JN_NONE;
             jj_at(g, d)->op = J_CALL_W;
             jj_at(g, d)->aux = JH_ADD_RUN;
             jj_at(g, d)->in[0] = start;
@@ -4561,7 +4614,7 @@ int jj_verify(JGraph *g, const char *when)
                 if (n->in[1] != bl->npreds)
                     BAD("phi %u has %u inputs, block %u has %u predecessors", c, n->in[1], b, bl->npreds);
                 for (k = 0; k < n->in[1]; k++)
-                    if (jj_at(g, in[k])->rep != n->rep && !(n->rep == R_TAG && jj_at(g, in[k])->rep == R_OBJ))
+                    if (jj_at(g, in[k])->rep != n->rep && !((n->rep == R_TAG || n->rep == R_WORD) && jj_at(g, in[k])->rep == R_OBJ))
                         BAD("phi %u input %u has another form", c, k);
                 continue;
             }
@@ -4620,7 +4673,7 @@ static void dump_snap(JGraph *g, uint32_t s)
 
 void jj_dump(JGraph *g, const char *when)
 {
-    static const char *const reps[] = { "-", "tag", "i32", "f64", "bool", "obj", "ptr", "vec" };
+    static const char *const reps[] = { "-", "tag", "i32", "f64", "bool", "obj", "ptr", "vec", "f32", "word" };
     FILE *to = g->in->log != NULL ? g->in->log : stderr;
     uint32_t i, c;
     int k;
@@ -4661,6 +4714,552 @@ void jj_dump(JGraph *g, const char *when)
 int jj_verify(JGraph *g, const char *when) { (void)g; (void)when; return 1; }
 void jj_dump(JGraph *g, const char *when) { (void)g; (void)when; }
 #endif
+
+/* ---- properties that are words of 32 bits ---- */
+
+/* A property of 32 bits that is or can be kept as it is in the object. */
+static int word_load(JGraph *g, uint32_t n)
+{
+    const JNode *x = jj_at(g, n);
+
+    return x->rep == R_WORD || (x->op == J_LOAD_SLOT && (x->aux & JJ_NARROW) != 0 && x->rep == R_TAG);
+}
+
+/* Does `n` store its operand `k` to a property of 32 bits? */
+static int stores_word(JGraph *g, const JNode *n, int k)
+{
+    uint32_t i;
+    uint64_t sh;
+
+    if (n->op == J_STORE_SLOT)
+        return k == 1 && (n->aux & JJ_NARROW) != 0;
+    if (n->op == J_CALL_S)
+        return k == 1 && n->aux == JH_ADD_SLOT && (g->consts.v[jj_at(g, jj_inputs(g, n)[3])->aux] & JJ_NARROW) != 0;
+    if (k < 2 || !((n->op == J_CALL_W && n->aux == JH_ADD_RUN) || (n->op == J_CALL_A && n->aux == JH_NEW_FILLED)))
+        return 0;
+    sh = g->consts.v[jj_at(g, jj_inputs(g, n)[n->op == J_CALL_W])->aux];
+    for (i = 0; i < g->in->nshapes; i++)
+        if ((uint64_t)(uintptr_t)g->in->shapes[i].sh == sh)
+            return (g->in->shapes[i].at & JJ_NARROW) != 0;
+    return 0;
+}
+
+/* Does operand `k` of `n` do with the word of a property (R_WORD)? */
+static int takes_word(JGraph *g, const JNode *n, int k)
+{
+    const JNode *c;
+    uint64_t v;
+    uint32_t w;
+
+    switch (n->op) {
+    case J_CHECK_OBJ: return n->aux == 0;
+    case J_UNBOX_I32: return n->aux == 0;
+    case J_UNBOX_F64: case J_NULLISH: case J_CHECK_STR: case J_CHECK_WORD: case J_WORD_FITS: case J_WORD_VALUE: return 1;
+    case J_TRUTHY: return !g->cabi;
+    case J_PHI: return n->rep == R_WORD;
+    case J_SEQ: return !g->cabi && word_load(g, n->in[0]) && word_load(g, n->in[1]);
+    case J_TAGCMP:
+        w = n->aux & 0xff;
+        return w == JJ_TAG_OBJECT || w == JJ_TAG_STRING || w == JJ_TAG_ROPE || (w >= JJ_TAG_INT && w <= JJ_TAG_UNINIT);
+    case J_STORE_SLOT: case J_CALL_S: case J_CALL_W: case J_CALL_A: return stores_word(g, n, k);
+    case J_CHECK_VAL:
+        v = g->consts.v[n->aux];
+        break;
+    case J_VCMP:
+        c = jj_at(g, n->in[1]);
+        if (c->rep == R_OBJ)
+            return k == 0;
+        if (k != 0 || c->op != J_CONST)
+            return 0;
+        v = g->consts.v[c->aux];
+        break;
+    default:
+        return 0;
+    }
+    return v >> 48 == JJ_TAG_OBJECT || (v >> 48 >= JJ_TAG_COUNTED_END && jj_word(v, &w));
+}
+
+static int boxed_int(JGraph *g, uint32_t n)
+{
+    const JNode *x = jj_at(g, n);
+
+    return x->op == J_BOX && jj_at(g, x->in[0])->rep == R_I32 && !jj_is_const(jj_at(g, x->in[0]));
+}
+
+/* Has the int `n` no more than the 31 bits that a word has for it? */
+static int fits_word(JGraph *g, uint32_t n, int depth)
+{
+    const JNode *x = jj_at(g, n);
+    int32_t v;
+
+    if (depth > 4)
+        return 0;
+    switch (x->op) {
+    case J_CONST_I32:
+        v = (int32_t)x->aux;
+        return v >= -0x40000000 && v < 0x40000000;
+    case J_BOOL_TO_I32: return 1;
+    case J_UNBOX_I32:
+        x = jj_at(g, x->in[0]);
+        return x->rep == R_WORD || x->op == J_WORD_VALUE || (x->op == J_LOAD_SLOT && (x->aux & JJ_NARROW) != 0);
+    case J_TLOAD_SLOT: return (x->aux & JJ_NARROW) != 0;
+    case J_IAND:
+        for (int k = 0; k < 2; k++)
+            if (jj_at(g, x->in[k])->op == J_CONST_I32 && jj_at(g, x->in[k])->aux < 0x40000000)
+                return 1;
+        return fits_word(g, x->in[0], depth + 1) && fits_word(g, x->in[1], depth + 1);
+    case J_IOR: case J_IXOR: return fits_word(g, x->in[0], depth + 1) && fits_word(g, x->in[1], depth + 1);
+    case J_ISAR: return (jj_at(g, x->in[1])->op == J_CONST_I32 && (jj_at(g, x->in[1])->aux & 31) != 0) || fits_word(g, x->in[0], depth + 1);
+    case J_ISHR: return jj_at(g, x->in[1])->op == J_CONST_I32 && (jj_at(g, x->in[1])->aux & 31) > 1;
+    default: return 0;
+    }
+}
+
+/* An object whose address is known to be a word: it was loaded as one, by a variable that may be one too (`cand`), or this code made it. */
+static int low_object(JGraph *g, const JNode *x, const uint8_t *cand)
+{
+    if (x->rep != R_OBJ)
+        return 0;
+    if (x->op == J_CALL_A)
+        return x->aux == JH_NEW_FILLED || x->aux == JH_ARRAY_FROM || x->aux == JH_CLOSURE || x->aux == JH_REGEXP;
+    if (x->op == J_TLOAD_SLOT)
+        return (x->aux & JJ_NARROW) != 0;
+    return x->op == J_CHECK_OBJ && (word_load(g, x->in[0]) || (jj_at(g, x->in[0])->op == J_PHI && cand[x->in[0]] == 3));
+}
+
+/*
+ * A variable that only ever gets words of properties, objects that came from some, and null and the like, is a word itself when something looks at it as one: what walks a list does.
+ * Returns how many constants may be made for them, or -1 when there is no memory.
+ */
+static int word_phis(JGraph *g, uint8_t *cand)
+{
+    const uint32_t nn = g->n.n;
+    uint32_t i, c, w;
+    uint8_t *from = jj_alloc(g->a, nn);         /* it is one only because another variable asks for it */
+    int again, k, nin, consts = 0;
+    bool low = false;                           /* something here has narrow properties, so all objects are below 4 GB (jit_low) */
+
+    if (from == NULL)
+        return -1;
+
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *n = jj_at(g, c);
+            const uint32_t *in = jj_inputs(g, n);
+
+            if (n->op == J_PHI) {
+                if (n->rep == R_TAG)
+                    cand[c] |= 1;
+                continue;
+            }
+            if ((n->op == J_LOAD_SLOT || n->op == J_TLOAD_SLOT) && (n->aux & JJ_NARROW))
+                low = true;
+            for (k = 0, nin = jj_ninputs(n); k < nin; k++)
+                if (in[k] != JN_NONE && jj_at(g, in[k])->op == J_PHI && n->op != J_SEQ && takes_word(g, n, k))
+                    cand[in[k]] |= 2;
+        }
+    if (!low) {
+        memset(cand, 0, nn);
+        return 0;
+    }
+    /* what goes into such a variable is asked for as a word, too */
+    do {
+        again = 0;
+        for (c = 0; c < nn; c++) {
+            const uint32_t *in;
+
+            if (cand[c] != 3)
+                continue;
+            in = jj_inputs(g, jj_at(g, c));
+            for (k = 0, nin = jj_ninputs(jj_at(g, c)); k < nin; k++)
+                if (cand[in[k]] == 1) {
+                    cand[in[k]] = 3;
+                    from[in[k]] = 1;
+                    again = 1;
+                }
+        }
+    } while (again);
+    do {
+        again = 0;
+        for (c = 0; c < nn; c++) {
+            const JNode *n = jj_at(g, c);
+            const uint32_t *in;
+            int loads = 0;
+
+            if (cand[c] != 3)
+                continue;
+            in = jj_inputs(g, n);
+            for (k = 0, nin = jj_ninputs(n); k < nin; k++) {
+                const JNode *x = jj_at(g, in[k]);
+
+                if ((x->op == J_LOAD_SLOT && word_load(g, in[k])) || (x->op == J_PHI && in[k] != c && cand[in[k]] == 3) || low_object(g, x, cand))
+                    loads++;
+                else if (in[k] != c &&
+                         !(x->op == J_CONST && x->rep == R_TAG && g->consts.v[x->aux] >> 48 >= JJ_TAG_COUNTED_END && jj_word(g->consts.v[x->aux], &w)))
+                    break;
+            }
+            if (k < nin || loads == 0) {
+                cand[c] = 0;
+                again = 1;
+            }
+        }
+    } while (again);
+    /* and not when that one is none after all */
+    do {
+        again = 0;
+        for (c = 0; c < nn; c++) {
+            const uint32_t *in;
+
+            if (cand[c] != 3 || from[c] == 1)
+                continue;
+            in = jj_inputs(g, jj_at(g, c));
+            for (k = 0, nin = jj_ninputs(jj_at(g, c)); k < nin; k++)
+                if (from[in[k]] == 1 && cand[in[k]] == 3) {
+                    from[in[k]] = 0;
+                    again = 1;
+                }
+        }
+    } while (again);
+    for (c = 0; c < nn; c++)
+        if (from[c] == 1)
+            cand[c] = 0;
+    for (c = 0; c < nn; c++)
+        if (cand[c] == 3) {
+            const uint32_t *in = jj_inputs(g, jj_at(g, c));
+
+            for (k = 0, nin = jj_ninputs(jj_at(g, c)); k < nin; k++)
+                consts += jj_at(g, in[k])->op == J_CONST;
+        }
+    return consts;
+}
+
+/* The block all ways to `a` and to `b` come through; either may be JN_NONE: the other. */
+static uint32_t both_behind(JGraph *g, uint32_t a, uint32_t b)
+{
+    if (a == JN_NONE || b == JN_NONE)
+        return a == JN_NONE ? b : a;
+    while (a != b) {
+        if (a > b)
+            a = g->b.v[a].idom;
+        else
+            b = g->b.v[b].idom;
+        if (a == JN_NONE || b == JN_NONE)
+            return 0;
+    }
+    return a;
+}
+
+/* Is what was found out in block `a` known in block `b`, and in `a` itself when `here`? */
+static int found_in(JGraph *g, uint32_t a, uint32_t b, int here) { return a == b ? here : jj_dominates(g, a, b); }
+
+/* Where the value of the word `c` is made when all that want it are behind `t`, which is behind the block of `c`: in `t`, or on the way to it when `t`
+   runs more often. */
+static uint32_t value_block(JGraph *g, uint32_t c, uint32_t t, const uint8_t *live)
+{
+    const uint32_t from = jj_at(g, c)->block;
+    uint32_t q;
+
+    while (t != from && t > from) {
+        for (q = g->b.v[from].loop; q != 0 && q != g->b.v[t].loop; q = g->loops.v[q - 1].parent)
+            ;
+        if (live[t] && q == g->b.v[t].loop)
+            return t;
+        t = g->b.v[t].idom;
+    }
+    return from;
+}
+
+/* The node of block `t` that the value of `c` is made behind, JN_NONE for its start: in front of the first that wants it, or of the branch and its test. */
+static uint32_t value_behind(JGraph *g, uint32_t t, uint32_t c)
+{
+    uint32_t p = JN_NONE, pp = JN_NONE, x;
+    int k, nin;
+
+    for (x = g->b.v[t].first; x != g->b.v[t].last; pp = p, p = x, x = jj_at(g, x)->next) {
+        const JNode *n = jj_at(g, x);
+
+        if (n->op == J_PHI)
+            continue;
+        for (k = 0, nin = jj_ninputs(n); k < nin; k++)
+            if (jj_inputs(g, jj_at(g, x))[k] == c && !takes_word(g, n, k))
+                return p;
+    }
+    return jj_at(g, x)->op == J_BRANCH && p != JN_NONE && jj_at(g, x)->in[0] == p && jj_at(g, p)->op != J_PHI ? pp : p;
+}
+
+/*
+ * A property that is a word is looked at, compared and stored as it is. Its value is made where something else wants it: in front of the first that
+ * does when that is in the block of the load, else in the last block that all of them are behind. States may name the word, and so may the list of what
+ * the collector looks at.
+ */
+static void stay_words(JGraph *g)
+{
+    const uint32_t nn = g->n.n;
+    uint32_t *uses, *others, *at, *prev, *val, *made, *want, *chk, i, c, p;
+    uint8_t *cand, *live, *seen;
+    int any = 0, consts;
+
+    for (i = 0; i < g->in->nshapes && !any; i++)
+        any = (g->in->shapes[i].at & JJ_NARROW) != 0;
+    if (!any || (uses = jj_alloc(g->a, 7 * nn * sizeof(*uses))) == NULL || (live = jj_alloc(g->a, g->b.n)) == NULL || (seen = jj_alloc(g->a, nn)) == NULL)
+        return;
+    if ((cand = jj_alloc(g->a, nn)) == NULL)
+        return;
+    if ((consts = word_phis(g, cand)) < 0)
+        return;
+    /* each load and variable can get one node more, and so can each store */
+    if ((at = jj_alloc(g->a, (2 * nn + 1 + (uint32_t)consts) * sizeof(*at))) == NULL)
+        return;
+    memcpy(at, g->uses, (g->nuses < nn ? g->nuses : nn) * sizeof(*at));
+    g->uses = at;
+    g->nuses = 2 * nn + 1 + (uint32_t)consts;
+    if (2 * nn + (uint32_t)consts < JJ_MAX_NODES)
+        for (c = 0; c < nn; c++) {
+            int k, nin;
+
+            if (cand[c] != 3)
+                continue;
+            jj_at(g, c)->rep = R_WORD;
+            for (k = 0, nin = jj_ninputs(jj_at(g, c)); k < nin; k++) {
+                const uint32_t y = jj_inputs(g, jj_at(g, c))[k];
+                uint32_t z, w = 0;
+
+                if (jj_at(g, y)->op != J_CONST)
+                    continue;
+                jj_word(g->consts.v[jj_at(g, y)->aux], &w);
+                z = new_node(g, jj_at(g, y)->block, J_CONST_I32, R_WORD, JN_NONE, JN_NONE, w, JN_NONE, 0, 0);
+                if (z == JN_NONE) {
+                    g->failed = 1;
+                    g->why = "too much code";
+                    return;
+                }
+                jj_at(g, z)->type = jj_at(g, y)->type;
+                g->uses[z] = 1;
+                jj_inputs(g, jj_at(g, c))[k] = z;
+            }
+        }
+    others = uses + nn;             /* uses that want the value */
+    at = others + nn;               /* the first one in the same block */
+    prev = at + nn;                 /* and what is in front of that one */
+    val = prev + nn;
+    want = val + nn;                /* the block that all of them are behind, plus one */
+    chk = want + nn;                /* the first that found an object in it */
+    for (i = 0; i < g->order.n; i++)
+        live[g->order.v[i]] = 1;
+#define IS(x) ((x) < nn && ((jj_at(g, x)->op == J_LOAD_SLOT && (jj_at(g, x)->aux & JJ_NARROW) != 0 && jj_at(g, x)->rep == R_TAG) || \
+                           (jj_at(g, x)->op == J_PHI && jj_at(g, x)->rep == R_WORD)))
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *n = jj_at(g, c);
+
+            if (n->op == J_CHECK_OBJ && n->aux == 0 && IS(n->in[0]) && chk[n->in[0]] == 0)
+                chk[n->in[0]] = c;
+        }
+    for (i = 0; i < g->order.n; i++)
+        for (p = JN_NONE, c = g->b.v[g->order.v[i]].first; c != JN_NONE; p = c, c = jj_at(g, c)->next) {
+            const JNode *n = jj_at(g, c);
+            uint32_t *in = jj_inputs(g, jj_at(g, c));
+            int k, nin = jj_ninputs(n);
+
+            if (c < nn)
+                seen[c] = 1;
+            for (k = 0; k < nin; k++) {
+                if (in[k] == JN_NONE || !IS(in[k]))
+                    continue;
+                if (takes_word(g, n, k)) {
+                    uses[in[k]]++;
+                } else if (chk[in[k]] != 0 && (n->op == J_PHI || n->op == J_STORE_ELEM || n->op == J_STORE_VAR || (jj_ops[n->op].flags & (OF_CALL | OF_JCALL))) &&
+                           found_in(g, jj_at(g, chk[in[k]])->block, n->op == J_PHI ? g->pool.v[g->b.v[n->block].preds + k] : n->block, n->op == J_PHI || seen[chk[in[k]]])) {
+                    /* it is an object here, whose word is its value */
+                    g->uses[in[k]]--;
+                    in[k] = chk[in[k]];
+                    g->uses[in[k]]++;
+                } else {
+                    others[in[k]]++;
+                    want[in[k]] = 1 + both_behind(g, want[in[k]] - 1, n->op == J_PHI ? g->pool.v[g->b.v[n->block].preds + k] : n->block);
+                    if (at[in[k]] == 0 && n->op != J_PHI && n->block == jj_at(g, in[k])->block && !(jj_ops[n->op].flags & OF_TERM)) {
+                        at[in[k]] = c;
+                        prev[in[k]] = p;
+                    }
+                }
+            }
+        }
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            uint32_t v, next;
+
+            if (!IS(c) || (uses[c] == 0 && others[c] != 0 && jj_at(g, c)->op != J_PHI))
+                continue;
+            if (others[c] != 0) {
+                JNode x;
+
+                if (g->n.n >= JJ_MAX_NODES)
+                    continue;
+                memset(&x, 0, sizeof(x));
+                x.op = J_WORD_VALUE;
+                x.rep = R_TAG;
+                x.type = jj_at(g, c)->type;
+                x.block = jj_at(g, c)->block;
+                x.in[0] = c;
+                x.in[1] = x.in[2] = x.snap = JN_NONE;
+                v = g->n.n;
+                if (at[c] == 0 && (x.block = (uint16_t)value_block(g, c, want[c] - 1, live)) != jj_at(g, c)->block) {
+                    JBlock *b = &g->b.v[x.block];
+
+                    p = value_behind(g, x.block, c);
+                    x.next = p == JN_NONE ? b->first : jj_at(g, p)->next;
+                    if (!jj_push(g->a, &g->n, x))
+                        return;
+                    if (p == JN_NONE)
+                        b->first = v;
+                    else
+                        jj_at(g, p)->next = v;
+                    goto placed;
+                }
+                p = at[c] != 0 ? prev[c] : c;
+                while (at[c] != 0 ? (next = jj_at(g, p)->next) != at[c] : (next = jj_at(g, p)->next) != JN_NONE && jj_at(g, next)->op == J_PHI)
+                    p = next;
+                x.next = jj_at(g, p)->next;
+                if (!jj_push(g->a, &g->n, x))
+                    return;
+                jj_at(g, p)->next = v;
+placed:
+                g->reason[v] = 0;
+                g->blame[v] = g->blame[c];
+                g->uses[v] = others[c];
+                g->uses[c] -= others[c] - 1;
+                val[c] = v;
+            }
+            jj_at(g, c)->rep = R_WORD;
+        }
+#undef IS
+    memset(at, 0, nn * sizeof(*at));        /* the word of a boxed int, made in this block */
+    if ((made = jj_alloc(g->a, (g->n.n + nn) * sizeof(*made))) == NULL)        /* ... and of any other value */
+        return;
+    memset(prev, 0, nn * sizeof(*prev));                /* is it stored to a property of 32 bits? */
+    for (i = 0; i < g->order.n; i++)
+        for (c = g->b.v[g->order.v[i]].first; c != JN_NONE; c = jj_at(g, c)->next) {
+            const JNode *n = jj_at(g, c);
+
+            if (n->op == J_STORE_SLOT || n->op == J_CALL_S || n->op == J_CALL_W || n->op == J_CALL_A)
+                for (int k = 0, nin = jj_ninputs(n); k < nin; k++)
+                    if (jj_inputs(g, n)[k] < nn && stores_word(g, n, k))
+                        prev[jj_inputs(g, n)[k]] = 1;
+        }
+#define HERE(x) (jj_at(g, x)->block == n->block || jj_dominates(g, jj_at(g, x)->block, n->block))
+    for (i = 0; i < g->order.n; i++) {
+        JBlock *b = &g->b.v[g->order.v[i]];
+
+        for (p = JN_NONE, c = b->first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *n = jj_at(g, c);
+            uint32_t *in = jj_inputs(g, n);
+            int k, nin = jj_ninputs(n);
+
+            if (n->op == J_CHECK_WORD && jj_at(g, n->in[0])->rep == R_WORD) {
+                g->uses[n->in[0]]--;
+                if (p == JN_NONE)
+                    b->first = n->next;
+                else
+                    jj_at(g, p)->next = n->next;
+                continue;
+            }
+            /* an int goes from its register into the word, without becoming a value first */
+            if (n->op == J_CHECK_WORD && boxed_int(g, n->in[0]) && prev[n->in[0]]) {
+                const uint32_t box = n->in[0];
+
+                n->op = J_WORD_OF;
+                n->rep = R_WORD;
+                n->type = JT_INT;
+                n->aux = (uint32_t)fits_word(g, jj_at(g, box)->in[0], 0);
+                if (n->aux)
+                    n->flags |= NF_KNOWN;
+                n->in[0] = jj_at(g, box)->in[0];
+                g->uses[n->in[0]]++;
+                g->uses[box]--;
+                at[box] = c;
+            }
+            /* any other value is looked at and made a word at once */
+            if (n->op == J_CHECK_WORD && jj_at(g, n->in[0])->rep == R_TAG && n->in[0] < nn && prev[n->in[0]] &&
+                !jj_is_const(jj_at(g, n->in[0])) && (jj_at(g, n->in[0])->type & ~JT_OBJ) != 0 &&
+                (jj_at(g, n->in[0])->type & ~JT_DBL) != 0) {
+                n->op = J_WORD_OF;
+                n->rep = R_WORD;
+                n->type = jj_at(g, n->in[0])->type & ~JT_DBL;
+                n->aux = 0;
+                made[n->in[0]] = c;
+            }
+            for (k = 0; k < nin && (n->op == J_STORE_SLOT || n->op == J_CALL_S || n->op == J_CALL_W || n->op == J_CALL_A); k++) {
+                const uint32_t v = in[k];
+
+                if (v >= nn || !stores_word(g, n, k))
+                    continue;
+                if (boxed_int(g, v)) {
+                    if (at[v] == 0 || !HERE(at[v])) {
+                        JNode x;
+
+                        if (g->n.n >= JJ_MAX_NODES || g->n.n >= g->nuses)
+                            continue;
+                        memset(&x, 0, sizeof(x));
+                        x.op = J_WORD_OF;
+                        x.rep = R_WORD;
+                        x.type = JT_INT;
+                        x.aux = 1;              /* it has been looked at */
+                        x.flags = NF_USED | NF_KNOWN;
+                        x.block = n->block;
+                        x.in[0] = jj_at(g, v)->in[0];
+                        x.in[1] = x.in[2] = x.snap = JN_NONE;
+                        x.next = c;
+                        at[v] = g->n.n;
+                        if (!jj_push(g->a, &g->n, x))
+                            return;
+                        n = jj_at(g, c);
+                        in = jj_inputs(g, n);
+                        g->reason[at[v]] = 0;
+                        g->blame[at[v]] = g->blame[c];
+                        g->uses[at[v]] = 0;
+                        g->uses[x.in[0]]++;
+                        if (p == JN_NONE)
+                            b->first = at[v];
+                        else
+                            jj_at(g, p)->next = at[v];
+                        p = at[v];
+                    }
+                    in[k] = at[v];
+                } else if (made[v] != 0 && HERE(made[v])) {
+                    in[k] = made[v];
+                } else {
+                    continue;
+                }
+                g->uses[in[k]]++;
+                g->uses[v]--;
+            }
+            in = jj_inputs(g, n);
+            p = c;
+            for (k = 0; k < nin; k++)
+                if (in[k] != JN_NONE && in[k] < nn && val[in[k]] != 0 && !takes_word(g, n, k))
+                    in[k] = val[in[k]];
+        }
+    }
+#undef HERE
+    /* the values that nobody asks for now */
+    for (i = 0; i < g->order.n; i++) {
+        JBlock *b = &g->b.v[g->order.v[i]];
+
+        for (p = JN_NONE, c = b->first; c != JN_NONE; c = jj_at(g, c)->next) {
+            JNode *n = jj_at(g, c);
+
+            if (n->op != J_BOX || c >= nn || at[c] == 0 || g->uses[c] != 0) {
+                p = c;
+                continue;
+            }
+            g->uses[n->in[0]]--;
+            if (p == JN_NONE)
+                b->first = n->next;
+            else
+                jj_at(g, p)->next = n->next;
+        }
+    }
+}
 
 /* ---- one compile ---- */
 
@@ -4753,6 +5352,8 @@ again:
         polls_by_counter(g);
         split_joins(g);
         add_runs(g);
+        if (!g->a->oom)
+            stay_words(g);
     }
     if (in->dump)
         jj_dump(g, "cleaned");

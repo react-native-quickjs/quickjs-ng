@@ -143,12 +143,12 @@ static JSAtom im_atom(JSJitImage *M, uint32_t ref)
 }
 
 /* A property, which the engine makes now if it makes it when it is first asked for. */
-static JSShapeProperty *im_own(JSContext *ctx, JSObject *p, JSAtom a, JSProperty **pr)
+static JSShapeProperty *im_own(JSContext *ctx, JSObject *p, JSAtom a, JSPlace *pr)
 {
     JSShapeProperty *prs = find_own_property(pr, p, a);
 
     if (prs != NULL && (prs->flags & JS_PROP_TMASK) == JS_PROP_AUTOINIT) {
-        if (JS_AutoInitProperty(ctx, p, a, *pr, prs)) {
+        if (JS_AutoInitProperty(ctx, p, a, js_place_wide(*pr), prs)) {
             JS_FreeValue(ctx, JS_GetException(ctx));
             return NULL;
         }
@@ -162,7 +162,7 @@ static JSShapeProperty *im_own(JSContext *ctx, JSObject *p, JSAtom a, JSProperty
 static int im_like_shape(JSContext *ctx, JSObject *p, JSShape *sh)
 {
     int i, n = JS_SHAPE(p)->prop_count, wait = 0;
-    JSProperty *pr;
+    JSPlace pr;
 
     if (n != sh->prop_count || JS_SHAPE(p)->proto != sh->proto)
         return 0;
@@ -198,18 +198,18 @@ static uint64_t im_hold(JSJitImage *M, JSValue v, int tag)
 }
 
 /* Shapes that are not there yet are made: the objects of the program will find them the way they find any other. */
-static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size, uint32_t cls, uint32_t room)
+static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size, uint32_t cls, uint32_t room, uint32_t at)
 {
     JSRuntime *rt = ctx->rt;
     uint32_t h = shape_initial_hash(proto, cls, room);
     JSShape *sh;
 
     for (sh = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh != NULL; sh = sh->shape_hash_next)
-        if (sh->hash == h && sh->proto == proto && sh->class_id == cls && sh->room == room && sh->props_at == js_object_body_size(cls) && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
+        if (sh->hash == h && sh->proto == proto && sh->class_id == cls && sh->room == room && sh->props_at == at && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
             return js_dup_shape(sh);
     if (cls != JS_CLASS_OBJECT && size != 0 && size != room)
         return NULL;
-    return js_new_shape2(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, cls != JS_CLASS_OBJECT ? (int)room : size != 0 ? (int)size : JS_PROP_INITIAL_SIZE, cls);
+    return js_new_shape3(ctx, proto, JS_PROP_INITIAL_HASH_SIZE, cls != JS_CLASS_OBJECT ? (int)room : size != 0 ? (int)size : JS_PROP_INITIAL_SIZE, cls, at);
 }
 
 static JSShape *im_next_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int flags)
@@ -278,7 +278,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
     JSRuntime *rt = ctx->rt;
     JSJit *J = rt->jit;
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
     JSObject *p;
     JSShape *sh;
     uint64_t v;
@@ -335,12 +335,12 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
         if (p == NULL || a == JS_ATOM_NULL || (prs = im_own(ctx, p, a, &pr)) == NULL)
             return IM_NONE;
         if (e->op == IE_GETTER)
-            return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && pr->u.getset->getter != NULL ?
-                   im_hold(M, JIT_OBJVAL(pr->u.getset->getter), JS_TAG_OBJECT) : IM_NONE;
+            return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_place_wide(pr)->u.getset->getter != NULL ?
+                   im_hold(M, JIT_OBJVAL(js_place_wide(pr)->u.getset->getter), JS_TAG_OBJECT) : IM_NONE;
         if (e->op == IE_SETTER)
-            return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && pr->u.getset->setter != NULL ?
-                   im_hold(M, JIT_OBJVAL(pr->u.getset->setter), JS_TAG_OBJECT) : IM_NONE;
-        return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? im_hold(M, pr->u.value, e->x) : IM_NONE;
+            return (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_place_wide(pr)->u.getset->setter != NULL ?
+                   im_hold(M, JIT_OBJVAL(js_place_wide(pr)->u.getset->setter), JS_TAG_OBJECT) : IM_NONE;
+        return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? im_hold(M, js_place_get(pr), e->x) : IM_NONE;
     case IE_ELEM:
         p = im_obj(M, e->a);
         return p != NULL && JO_W(p)->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && e->b < p->u.array.count ?
@@ -370,7 +370,13 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
             p = e->a != 0 ? im_obj(M, e->a) : NULL;
             if (e->a != 0 && p == NULL)
                 return IM_NONE;
-            sh = e->b >> 16 > JS_OBJ_LEARNED_INLINE_MAX || (e->b & 0xffff) >= JS_CLASS_INIT_COUNT ? NULL : im_empty_shape(ctx, p, e->size, e->b & 0xffff, e->b >> 16);
+            {
+                const uint32_t cls = e->b & 0xffff, room = e->b >> 16 & 0x7fff;
+                const int narrow = e->b >> 31;
+
+                sh = room > JS_OBJ_LEARNED_INLINE_MAX || cls >= JS_CLASS_INIT_COUNT || (narrow && !(js_object_props_at(rt, (JSClassID)cls) & 2)) ? NULL :
+                     im_empty_shape(ctx, p, e->size, cls, room, (uint32_t)js_object_body_size((JSClassID)cls) | (narrow ? 2 : 0));
+            }
         } else {
             a = im_atom(M, e->b);
             if (e->a >= no || (M->ent[e->a].op != IE_SH0 && M->ent[e->a].op != IE_SHADD) || (v = im_get(M, e->a)) == IM_NONE || a == JS_ATOM_NULL)
@@ -405,7 +411,7 @@ static uint64_t im_find_ent(JSJitImage *M, uint32_t no)
     case IE_GSLOT:
         a = im_atom(M, e->a);
         pr = a != JS_ATOM_NULL ? jit_global_slot(ctx, M->job, a, 0) : NULL;
-        return pr != NULL ? (uint64_t)(uintptr_t)&pr->u.value : IM_NONE;
+        return pr != NULL ? (uint64_t)(uintptr_t)&js_place_wide(pr)->u.value : IM_NONE;
     case IE_CFN:
         p = im_obj(M, e->a);
         return p != NULL && JS_CLASS(p) == JS_CLASS_C_FUNCTION ? (uint64_t)(uintptr_t)&p->u.cfunc.c_function : IM_NONE;
@@ -533,7 +539,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
     JSJitJob *job = M->job;
     JSFunctionBytecode *b;
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
     JSObject *p, *q;
     JSShape *sh;
     uint64_t v;
@@ -576,7 +582,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         a = im_atom(M, f[2]);
         v = im_get(M, f[3]);
         return p != NULL && a != JS_ATOM_NULL && v != IM_NONE && (prs = find_own_property(&pr, p, a)) != NULL && !(prs->flags & JS_PROP_TMASK) &&
-               js_same_value_bits(pr->u.value, im_bits(v)) && watch_value(ctx, job->co, p, a, im_bits(v));
+               js_same_value_bits(js_place_get(pr), im_bits(v)) && watch_value(ctx, job->co, p, a, im_bits(v));
     case IF_LINK:
         p = im_obj(M, f[1]);
         a = im_atom(M, f[2]);
@@ -591,7 +597,7 @@ static int im_holds(JSJitImage *M, const uint32_t *f)
         a = im_atom(M, f[2]);
         q = im_obj(M, f[3]);
         return p != NULL && a != JS_ATOM_NULL && q != NULL && (prs = find_own_property(&pr, p, a)) != NULL &&
-               (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (f[0] == IF_SETTER ? pr->u.getset->setter : pr->u.getset->getter) == q &&
+               (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && (f[0] == IF_SETTER ? js_place_wide(pr)->u.getset->setter : js_place_wide(pr)->u.getset->getter) == q &&
                watch_accessor(ctx, job->co, p, a, q, f[0] == IF_SETTER ? 2 : 1);
     case IF_NATIVE:
         p = im_obj(M, f[1]);

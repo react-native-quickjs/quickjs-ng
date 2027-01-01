@@ -902,6 +902,20 @@ void ja_lea(JAsm *A, int d, int base, int idx, int sh, int32_t off)
     memxo(A, d, base, idx, sh, off);
 }
 
+void ja_addx(JAsm *A, int d, int base, int idx, int32_t off)
+{
+    rex(A, 1, d, idx, base, 0);
+    b1(A, 0x03);
+    memxo(A, d, base, idx, 3, off);
+}
+
+void ja_twice1(JAsm *A, int d, int a)
+{
+    rex(A, 0, d, a, a, 0);
+    b1(A, 0x8d);
+    memxo(A, d, a, a, 0, 1);
+}
+
 int ja_mema(JAsm *A, int st, int sz, int r, int base, int idx, int sh, int32_t off)
 {
     if (sz == JM_F64) {

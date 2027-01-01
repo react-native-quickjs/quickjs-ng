@@ -1859,12 +1859,16 @@ static uint8_t *REGVM_CC regvm_s_ROP_define_field(uint8_t *ip, JSValue *fr, JSRe
                 if (JS_VALUE_GET_TAG(regs[o]) == JS_TAG_OBJECT) {
                     JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
                     if (likely(!JO_W(po)->is_exotic)) {
-                        JSProperty *pr;
+                        JSPlace pr;
                         JSShapeProperty *prs = find_own_property(&pr, po, atom);
                         if (likely(prs != NULL &&
                                    (prs->flags & (JS_PROP_TMASK | JS_PROP_C_W_E |
                                                   JS_PROP_LENGTH)) == JS_PROP_C_W_E)) {
-                            set_value(ctx, &pr->u.value, val);
+                            if (js_place_for(ctx, po, &pr, val)) {
+                                JS_FreeValue(ctx, val);
+                                goto exception;
+                            }
+                            js_place_set(ctx, pr, val);
                             REGVM_NEXT();
                         }
                     }
@@ -4494,8 +4498,14 @@ static uint8_t *REGVM_CC regvm_s_ROP_object_fill(uint8_t *ip, JSValue *fr, JSReg
                     JSObject *po = JS_VALUE_GET_OBJ(regs[o]);
                     if (likely(!JO_W(po)->is_exotic && JS_SHAPE(po) == tpl->shape &&
                                (int)tpl->prop_count == n)) {
+#if QJS_FIELD4
+                        if (js_literal_fill_dup(ctx, po, vals, n))
+                            goto exception;
+#endif
                         for (i2 = 0; i2 < n; i2++) {
-#if QJS_DRC
+#if QJS_FIELD4
+                            vals[i2] = JS_UNDEFINED;
+#elif QJS_DRC
                             /* The register only borrows: the property takes its
                                own reference. */
                             set_value(ctx, &JS_PROPS(po)[i2].u.value, js_dup(vals[i2]));
@@ -4767,16 +4777,21 @@ static uint8_t *REGVM_CC regvm_s_ROP_put_field(uint8_t *ip, JSValue *fr, JSRegRu
                         JSRegPIC *e = &pic[site];
 
                         if (likely(e->shape == JS_SHAPE(p)) &&
-                            e->kind == REG_PIC_OWN_W) {
-                            JSValue *slot = &JS_SLOT(p, e->slot_off)->u.value;
-                            JSValue old = *slot;
+                            REG_PIC_KIND(e) == REG_PIC_OWN_W) {
+                            JSPlace slot = JS_SLOT(p, e->slot_off);
+                            JSValue old = js_place_get(slot);
 
 #if JS_ENABLE_IC
                             if (unlikely(JO_W(p)->is_prototype))
                                 ic_watchpoint_bump(ctx->rt);
 #endif
-                            js_aot_content_store(ctx->rt, p, JS_SLOT_NO(JS_SHAPE(p), e->slot_off), regs[v]);
-                            *slot = js_dup(regs[v]);
+                            if (!js_place_fits(slot, regs[v])) {
+                                REGVM_CAPTURE_IP_MONO(rpc - 1);
+                                if (js_place_for(ctx, p, &slot, regs[v]))
+                                    goto exception;
+                            }
+                            js_aot_content_store(ctx->rt, p, js_place_no(p, slot), regs[v]);
+                            js_place_put(slot, js_dup(regs[v]));
                             JS_FreeValue(ctx, old);
                             REGVM_NEXT();
                         }

@@ -251,21 +251,21 @@ static void im_look(JSImSave *K, JSObject *p, uint32_t no, uint32_t cost)
             im_name(K, JS_SHAPE(p), IE_SHOF, 0, no, 0, cost + 1);
     }
     for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
-        const JSProperty *pr = &JS_PROPS(p)[i];
+        JSPlace pr = js_place(p, (uint32_t)i);
         int t = prs->flags & JS_PROP_TMASK;
 
         if (!im_plain_name(rt, prs->atom))
             continue;
         if (t == JS_PROP_GETSET) {
-            if (pr->u.getset->getter != NULL)
-                im_reach(K, JIT_OBJVAL(pr->u.getset->getter), IE_GETTER, no, prs->atom, cost + 2);
-            if (pr->u.getset->setter != NULL)
-                im_reach(K, JIT_OBJVAL(pr->u.getset->setter), IE_SETTER, no, prs->atom, cost + 2);
+            if (js_place_wide(pr)->u.getset->getter != NULL)
+                im_reach(K, JIT_OBJVAL(js_place_wide(pr)->u.getset->getter), IE_GETTER, no, prs->atom, cost + 2);
+            if (js_place_wide(pr)->u.getset->setter != NULL)
+                im_reach(K, JIT_OBJVAL(js_place_wide(pr)->u.getset->setter), IE_SETTER, no, prs->atom, cost + 2);
         } else if (t == JS_PROP_NORMAL) {
             /* what functions and prototypes have stays where it is; other objects come and go */
-            int stays = b != NULL || JO_W(p)->is_prototype || jit_bc_of(pr->u.value) != NULL;
+            int stays = b != NULL || JO_W(p)->is_prototype || jit_bc_of(js_place_get(pr)) != NULL;
 
-            im_reach(K, pr->u.value, IE_PROP, no, prs->atom, cost + (prs->atom == JS_ATOM_prototype ? 1 : stays ? 2 : 4));
+            im_reach(K, js_place_get(pr), IE_PROP, no, prs->atom, cost + (prs->atom == JS_ATOM_prototype ? 1 : stays ? 2 : 4));
         }
     }
     if (JO_W(p)->fast_array && JS_CLASS(p) == JS_CLASS_ARRAY && JS_ARR_GENERIC(p) && p->u.array.count <= 32)
@@ -518,10 +518,10 @@ static uint32_t im_shape(JSImSave *K, const void *shape)
     if (no != 0 && K->name[no - 1].op == IE_SH0)
         return K->name[no - 1].ent;
     if (!sh->is_hashed || sh->deleted_prop_count != 0 || n > IM_MAX_PROPS || sh->prop_size > 0xffff || jit_is_global(K->ctx, sh) ||
-        sh->class_id >= JS_CLASS_INIT_COUNT || (sh->props_at & ~1u) != js_object_body_size(sh->class_id) ||
+        sh->class_id >= JS_CLASS_INIT_COUNT || JS_BODY_OF(sh) != js_object_body_size(sh->class_id) ||
         (sh->proto != NULL && (a = im_ent(K, sh->proto)) == 0))
         return 0;
-    e = im_entity(K, IE_SH0, 0, n == 0 ? (uint32_t)sh->prop_size : 0, a, sh->class_id | (uint32_t)sh->room << 16);
+    e = im_entity(K, IE_SH0, 0, n == 0 ? (uint32_t)sh->prop_size : 0, a, sh->class_id | (uint32_t)sh->room << 16 | (JS_NARROW(sh) ? 1u << 31 : 0));
     for (i = 0; i < n && e != 0; i++)
         e = (ref = im_atomref(K, prs[i].atom)) == 0 ? 0 : im_entity(K, IE_SHADD, prs[i].flags | (i + 1 == n && JS_SHAPE_OUTGROWN(sh) ? 0x80 : 0), i + 1 == n ? (uint32_t)sh->prop_size : 0, e, ref);
     if (e != 0 && no != 0 && n != 0) {
@@ -664,7 +664,7 @@ static int im_way(JSImSave *K, const JJPicWay *w)
 static int im_super(JSImSave *K, const JJPicWay *w)
 {
     JSObject *q = w->holder;
-    JSProperty *pr;
+    JSPlace pr;
     uint32_t atom, n = 0;
 
     if (w->kind != JP_OBJ && w->kind != JP_GETTER)
@@ -948,7 +948,7 @@ static int im_put_value(JSImSave *K, uint64_t v, uint32_t kind)
             return 0;
         return im_u(&K->rec, (uint64_t)e << 2 | IV_ENT);
     }
-    if (v <= 0xffffffffu && kind != JLK_RAW)
+    if (v <= 0xffff && kind != JLK_RAW)
         return im_u(&K->rec, v << 2 | IV_NUM);
     if (kind == JLK_RAW || v >> 48 == JJ_TAG_OBJECT) {
         e = im_ent(K, (const void *)(uintptr_t)(v & 0xffffffffffffull));

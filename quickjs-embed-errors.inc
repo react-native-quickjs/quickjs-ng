@@ -145,11 +145,11 @@ static bool js_own_key(JSContext *ctx, JSAtom *key)
 static JSErrorStackData *js_sites_of(JSContext *ctx, JSValueConst v)
 {
     JSErrorStackData *esd = js_stack_data_of(v);
-    JSProperty *pr;
+    JSPlace pr;
 
     if (!esd && JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && ctx->rt->embed.kept_sites != JS_ATOM_NULL &&
         find_own_property(&pr, JS_VALUE_GET_OBJ(v), ctx->rt->embed.kept_sites))
-        esd = JS_GetOpaque(pr->u.value, JS_CLASS_ERROR_STACK);
+        esd = JS_GetOpaque(js_place_get(pr), JS_CLASS_ERROR_STACK);
     return esd;
 }
 
@@ -669,10 +669,10 @@ static void js_put_location(JSContext *ctx, DynBuf *d, JSSite *s)
 /* The value of an own data property that can be read without running code, or undefined */
 static JSValueConst js_plain_property(JSObject *p, JSAtom atom)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = find_own_property(&pr, p, atom);
 
-    return prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? pr->u.value : JS_UNDEFINED;
+    return prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL ? js_place_get(pr) : JS_UNDEFINED;
 }
 
 /* The text of an atom or of a function's name: a string, or undefined */
@@ -800,7 +800,7 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
 {
     JSObject *p, *f;
     JSShapeProperty *prs;
-    JSProperty *pr;
+    JSPlace pr;
     JSAtom found = JS_ATOM_NULL, atom;
     uint32_t i;
 
@@ -2040,7 +2040,7 @@ static bool js_give_place(JSContext *ctx, const JSThrowPlace *place, QJSPlace *o
 
 static int js_stack_limit(JSContext *ctx)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs;
     JSValueConst v;
     JSAtom key;
@@ -2053,7 +2053,7 @@ static int js_stack_limit(JSContext *ctx)
     JS_FreeAtom(ctx, key);
     if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
         return 0;
-    v = pr->u.value;
+    v = js_place_get(pr);
     if (!JS_IsNumber(v) || JS_ToFloat64(ctx, &d, v) || !(d > 0))
         return 0;
     return d > JS_MAX_SITES ? JS_MAX_SITES : (int)d;
@@ -2492,7 +2492,7 @@ static const JSTextPair js_v8_texts[] = {
 /* The object has the toString of Object's prototype: V8 then shows the class. */
 static bool js_has_plain_to_string(JSContext *ctx, JSObject *p)
 {
-    JSProperty *pr;
+    JSPlace pr;
 
     for (; p != NULL; p = JS_SHAPE(p)->proto) {
         if (JS_CLASS(p) == JS_CLASS_PROXY)
@@ -2583,14 +2583,14 @@ static const char *js_type_word(JSContext *ctx, JSValueConst v)
 /* The own property of `p` that is `f`, or whose getter or setter it is */
 static bool js_holds_function(JSObject *p, JSAtom name, const JSObject *f)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs = JS_CLASS(p) == JS_CLASS_PROXY ? NULL : find_own_property(&pr, p, name);
 
     if (!prs)
         return false;
     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
-        return JS_PR_GS(pr).getter == f || JS_PR_GS(pr).setter == f;
-    return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(pr->u.value) && JS_VALUE_GET_OBJ(pr->u.value) == f;
+        return JS_PR_GS(js_place_wide(pr)).getter == f || JS_PR_GS(js_place_wide(pr)).setter == f;
+    return (prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(js_place_get(pr)) && JS_VALUE_GET_OBJ(js_place_get(pr)) == f;
 }
 
 /* The builtin that runs, or NULL */
@@ -3281,7 +3281,7 @@ static bool js_put_link(JSContext *ctx, DynBuf *d, JSObject *p, const JSObject *
     for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
         if (prs->atom == JS_ATOM_NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL)
             continue;
-        if (JS_IsObject(JS_PROPS(p)[i].u.value) && JS_VALUE_GET_OBJ(JS_PROPS(p)[i].u.value) == q) {
+        if (JS_IsObject(js_field(p, i)) && JS_VALUE_GET_OBJ(js_field(p, i)) == q) {
             const char *name = JS_AtomGetStr(ctx, buf, sizeof(buf), prs->atom);
 
             dbuf_printf(d, __JS_AtomIsTaggedInt(prs->atom) ? "index %s" : "property '%s'", name);

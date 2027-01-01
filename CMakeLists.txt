@@ -356,6 +356,10 @@ xoption(QJS_HEAD8 "Objects with a header of 8 bytes: less memory, a little slowe
 if(QJS_HEAD8)
     target_compile_definitions(qjs PUBLIC QJS_HEAD8=1)
 endif()
+xoption(QJS_FIELD4 "Ordinary objects with fields of 4 bytes where all their values fit (64-bit Linux and Android)" OFF)
+if(QJS_FIELD4)
+    target_compile_definitions(qjs PUBLIC QJS_FIELD4=1)
+endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 # The interpreter: the register VM with values of one word, which is the fastest, wherever the compiler and the processor can have it, and the stack VM
 # elsewhere. What CMAKE_C_FLAGS says of QJS_REGVM is kept as it is, and then nothing is chosen here.

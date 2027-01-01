@@ -385,7 +385,7 @@ static int JSON_NAME(value)(JSParseState *s, const JSON_CHAR **pp, const JSON_CH
                         goto no_object;
                     }
                     if (next) {
-                        if (json_obj_adopt_shape(ctx, obj, c->shapes[k + 1], v)) {
+                        if (json_obj_adopt_shape(ctx, c, obj, c->shapes[k + 1], v)) {
                             JS_FreeValue(ctx, v);
                             goto no_object;
                         }

@@ -109,7 +109,7 @@ bool JS_HasOwnClass(JSValueConst v)
 /* The function that `constructor` names in the first object of the chain that has such a property; no user code runs. */
 static JSValueConst js_known_constructor(JSObject *p)
 {
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs;
 
     for (; p != NULL; p = JS_SHAPE(p)->proto) {
@@ -118,8 +118,8 @@ static JSValueConst js_known_constructor(JSObject *p)
         prs = find_own_property(&pr, p, JS_ATOM_constructor);
         if (!prs)
             continue;
-        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(pr->u.value))
-            return pr->u.value;
+        if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL && JS_IsObject(js_place_get(pr)))
+            return js_place_get(pr);
         break;
     }
     return JS_UNDEFINED;
@@ -249,16 +249,16 @@ JSValue JS_GetConstructorName(JSContext *ctx, JSValueConst obj)
 
     if (JS_IsObject(obj)) {
         JSObject *p = JS_VALUE_GET_OBJ(obj);
-        JSProperty *pr;
+        JSPlace pr;
 
         if (!JS_SHAPE(p)->proto && ctx->rt->embed.kept_name != JS_ATOM_NULL && find_own_property(&pr, p, ctx->rt->embed.kept_name))
-            return js_dup(pr->u.value);
+            return js_dup(js_place_get(pr));
         name = get_func_name_value(ctx, js_known_constructor(JS_VALUE_GET_OBJ(obj)));
         if (JS_IsString(name) && js_string_length(name) != 0)
             return name;
         JS_FreeValue(ctx, name);
         if (JS_SHAPE(p)->proto && ctx->rt->embed.maker_name != JS_ATOM_NULL && find_own_property(&pr, JS_SHAPE(p)->proto, ctx->rt->embed.maker_name))
-            return js_dup(pr->u.value);
+            return js_dup(js_place_get(pr));
         if (JS_CLASS(p) == JS_CLASS_ARRAY)
             return JS_AtomToString(ctx, JS_ATOM_Array);
     }
@@ -340,7 +340,7 @@ static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHos
     JSContext *realm = l->realm;
     JSHostSaved saved;
     JSValue v, data = js_dup(l->data), obj = js_dup(JS_MKPTR(JS_TAG_OBJECT, p));
-    JSProperty *pr;
+    JSPlace pr;
     JSShapeProperty *prs;
     int ret = -1;
 
@@ -354,7 +354,7 @@ static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHos
     v = l->make(realm, obj, prop, data, l->opaque);
     js_host_leave(realm, &saved);
     prs = find_own_property(&pr, p, prop);
-    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT || js_lazy_host(pr) != l) {
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_AUTOINIT || js_lazy_host(js_place_wide(pr)) != l) {
         /* it was replaced or deleted */
         if (JS_IsException(v))
             js_host_failed(realm);
@@ -367,11 +367,11 @@ static int js_make_lazy_host(JSContext *ctx, JSObject *p, JSAtom prop, JSLazyHos
         l->busy = false;
         JS_FreeValue(ctx, v);
     } else {
-        js_autoinit_free(ctx->rt, pr);
+        js_autoinit_free(ctx->rt, js_place_wide(pr));
         prs->flags &= ~JS_PROP_TMASK;
-        pr->u.value = JS_UNDEFINED;
-        js_aot_content_store(ctx->rt, p, (uint32_t)(pr - JS_PROPS(p)), v);
-        pr->u.value = v;
+        js_place_put(pr, JS_UNDEFINED);
+        js_aot_content_store(ctx->rt, p, js_place_no(p, pr), v);
+        js_place_put(pr, v);
         ret = 0;
     }
     JS_FreeAtom(ctx, prop);
@@ -385,7 +385,7 @@ int JS_DefineLazyProperty(JSContext *ctx, JSValueConst obj, JSAtom name, QJSLazy
 {
     JSObject *p = JS_IsObject(obj) ? JS_VALUE_GET_OBJ(obj) : NULL;
     JSLazyHost *l;
-    JSProperty *pr;
+    JSPlace pr;
 
     if (!p || JS_CLASS(p) == JS_CLASS_PROXY || (JO_W(p)->is_exotic && JS_CLASS(p) != JS_CLASS_HOST_EXOTIC && JS_CLASS(p) != JS_CLASS_HOST_CALLABLE_EXOTIC)) {
         JS_FreeValue(ctx, data);
@@ -451,13 +451,13 @@ static JSValue js_native_data_set(JSContext *ctx, JSValueConst this_val, int arg
     const bool obj = JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT;
     JSShapeProperty *prs;
     JSHostSaved saved;
-    JSProperty *pr;
+    JSPlace pr;
     int r = 0, own;
 
     if (name == JS_ATOM_NULL)
         return JS_EXCEPTION;
     prs = obj && set ? find_own_property(&pr, JS_VALUE_GET_OBJ(this_val), name) : NULL;
-    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(pr).getter) >= 0) {
+    if (prs && (prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET && js_native_data_flags(JS_PR_GS(js_place_wide(pr)).getter) >= 0) {
         js_host_enter(ctx, &saved);
         r = set(ctx, this_val, name, argv[0], data[JS_ND_DATA], js_nd_pointer(data[JS_ND_OPAQUE]));
         js_host_leave(ctx, &saved);
@@ -495,11 +495,11 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
 #if QJS_NAN_BOXING64
     JSGetSet *gs = NULL;
 #endif
-    JSProperty *pr;
+    JSPlace pr;
     bool made = false;
 
     find_own_property(&pr, p, prop);
-    memcpy(vals, JS_PR_GS(pr).getter->u.c_function_data_record->data, sizeof(vals));
+    memcpy(vals, JS_PR_GS(js_place_wide(pr)).getter->u.c_function_data_record->data, sizeof(vals));
     vals[JS_ND_FLAGS] = js_int32((JS_VALUE_GET_INT(vals[JS_ND_FLAGS]) & ~JS_PROP_WRITABLE) | writable);
     getter = JS_NewCFunctionData(ctx, js_native_data_get, 0, 0, JS_ND_COUNT, vc(vals));
     if (!JS_IsException(getter) && writable)
@@ -517,12 +517,12 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
             js_aot_obj_event(ctx->rt, p, JS_AOT_EV_EDIT, prop, JS_UNDEFINED);
         }
         find_own_property(&pr, p, prop);
-        js_prop_free_getset(ctx->rt, pr);
+        js_prop_free_getset(ctx->rt, js_place_wide(pr));
 #if QJS_NAN_BOXING64
-        pr->u.getset = gs;
+        js_place_wide(pr)->u.getset = gs;
 #endif
-        JS_PR_GS(pr).getter = JS_VALUE_GET_OBJ(js_dup(getter));
-        JS_PR_GS(pr).setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
+        JS_PR_GS(js_place_wide(pr)).getter = JS_VALUE_GET_OBJ(js_dup(getter));
+        JS_PR_GS(js_place_wide(pr)).setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
         if (JO_W(p)->is_prototype) {
             ic_watchpoint_bump(ctx->rt);
         }
@@ -542,12 +542,12 @@ static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSVal
     int flags = *pflags, had, want, mask = 0, r;
     JSShapeProperty *prs;
     JSValue getter, v;
-    JSProperty *pr;
+    JSPlace pr;
     bool has_set;
 
     prs = find_own_property(&pr, p, prop);
-    had = js_native_data_flags(JS_PR_GS(pr).getter) & JS_PROP_WRITABLE;
-    has_set = js_nd_pointer(JS_PR_GS(pr).getter->u.c_function_data_record->data[JS_ND_SET]) != NULL;
+    had = js_native_data_flags(JS_PR_GS(js_place_wide(pr)).getter) & JS_PROP_WRITABLE;
+    has_set = js_nd_pointer(JS_PR_GS(js_place_wide(pr)).getter->u.c_function_data_record->data[JS_ND_SET]) != NULL;
     if (!check_define_prop_flags((prs->flags & (JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE)) | had, flags))
         return 0;
     if (flags & (JS_PROP_HAS_GET | JS_PROP_HAS_SET)) {
@@ -559,7 +559,7 @@ static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSVal
     if (!had && !(prs->flags & JS_PROP_CONFIGURABLE)) {         /* nothing can change: only the value that it has is not refused */
         if (!(flags & JS_PROP_HAS_VALUE))
             return 1;
-        getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+        getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(js_place_wide(pr)).getter));
         v = JS_Call(ctx, getter, obj, 0, NULL);
         JS_FreeValue(ctx, getter);
         if (JS_IsException(v))
@@ -587,7 +587,7 @@ static int js_native_data_define(JSContext *ctx, JSObject *p, JSAtom prop, JSVal
     prs = find_own_property(&pr, p, prop);
     if (js_update_property_flags(ctx, p, &prs, (prs->flags & ~mask) | (flags & mask)))
         return -1;
-    getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(pr).getter));
+    getter = js_dup(JS_MKPTR(JS_TAG_OBJECT, JS_PR_GS(js_place_wide(pr)).getter));
     v = js_native_data_set(ctx, obj, 1, &val, 0, vc(JS_VALUE_GET_OBJ(getter)->u.c_function_data_record->data));
     JS_FreeValue(ctx, getter);
     return JS_IsException(v) ? -1 : 1;
