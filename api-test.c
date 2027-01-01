@@ -5851,6 +5851,78 @@ static void compiled_sites_of_a_freed_context(void)
 }
 #endif
 
+/* Each block has a strip after it that must stay as it is. */
+#define GUARD 128
+
+static void *guarded_malloc(void *opaque, size_t size)
+{
+    uint8_t *p = malloc(16 + size + GUARD);
+
+    if (!p)
+        return NULL;
+    memcpy(p, &size, sizeof(size));
+    memset(p + 16 + size, 0xa5, GUARD);
+    return p + 16;
+}
+
+static void *guarded_calloc(void *opaque, size_t count, size_t size)
+{
+    void *p = guarded_malloc(opaque, count * size);
+
+    return p ? memset(p, 0, count * size) : NULL;
+}
+
+static void guarded_free(void *opaque, void *ptr)
+{
+    uint8_t *p = ptr;
+    size_t size, i;
+
+    if (!p)
+        return;
+    memcpy(&size, p - 16, sizeof(size));
+    for (i = 0; i < GUARD; i++)
+        assert(p[size + i] == 0xa5);
+    free(p - 16);
+}
+
+static void *guarded_realloc(void *opaque, void *ptr, size_t size)
+{
+    size_t old = 0;
+    void *p = guarded_malloc(opaque, size);
+
+    if (p && ptr) {
+        memcpy(&old, (uint8_t *)ptr - 16, sizeof(old));
+        memcpy(p, ptr, old < size ? old : size);
+        guarded_free(opaque, ptr);
+    }
+    return p;
+}
+
+/* The first function of a runtime may need an array that the first scratch block has no room for. */
+static void first_scratch_block(void)
+{
+    static const JSMallocFunctions mf = { guarded_calloc, guarded_malloc, guarded_free, guarded_realloc, NULL };
+    static const char statement[] = "a=a+1;";
+    char *source = malloc(700 * (sizeof(statement) - 1) + 16);
+    int n, i;
+
+    for (n = 560; n < 640; n++) {
+        JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+        JSContext *ctx = JS_NewContext(rt);
+        char *p = source + sprintf(source, "var a = 1;");
+        JSValue v;
+
+        for (i = 0; i < n; i++)
+            p += sprintf(p, "%s", statement);
+        v = JS_Eval(ctx, source, p - source, "a", JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(v));
+        JS_FreeValue(ctx, v);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    free(source);
+}
+
 int main(void)
 {
     large_objects_growing();
@@ -5926,6 +5998,7 @@ int main(void)
     owned_file_names();
     bytecode_without_debug();
     small_start();
+    first_scratch_block();
     compile_leaves_nothing();
     constructor_leaves_nothing();
     gc_min_step();
