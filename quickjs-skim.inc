@@ -1314,6 +1314,8 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
 {
     int tok = s->token.val, r;
 
+    if (js_work_parse(s))
+        return -1;
     SKIM_TRY(skim_enter(s, k));
     switch (tok) {
     case '{':

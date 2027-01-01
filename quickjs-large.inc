@@ -517,7 +517,7 @@ static int js_large_find(JSContext *ctx, JSValueConst str, JSString *what, uint3
 
         if (JS_IsException(flat))
             return -2;
-        k = string_indexof(JS_VALUE_GET_STRING(flat), what, (int)from);
+        k = string_indexof(ctx, JS_VALUE_GET_STRING(flat), what, (int)from);
         JS_FreeValue(ctx, flat);
         return k;
     }
@@ -527,7 +527,9 @@ static int js_large_find(JSContext *ctx, JSValueConst str, JSString *what, uint3
         JSString *p = js_large_piece(r, from, &t);
 
         end = from + p->len;
-        k = n <= p->len ? string_indexof(p, what, 0) : -1;
+        k = js_work(ctx, p->len >> 3) ? -2 : n <= p->len ? string_indexof(ctx, p, what, 0) : -1;
+        if (k < -1)
+            break;
         if (k >= 0) {
             k += (int)from;
             break;
@@ -542,7 +544,9 @@ static int js_large_find(JSContext *ctx, JSValueConst str, JSString *what, uint3
         edge.s.is_wide_char = 1;
         edge.s.len = hi - lo;
         edge.a.chars = chars;
-        k = n <= hi - lo ? string_indexof(&edge.s, what, 0) : -1;
+        k = n <= hi - lo ? string_indexof(ctx, &edge.s, what, 0) : -1;
+        if (k < -1)
+            break;
         if (k >= 0) {
             k += (int)lo;
             break;
