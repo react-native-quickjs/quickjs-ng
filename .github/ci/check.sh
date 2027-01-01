@@ -1,6 +1,6 @@
 #!/bin/bash
 # check.sh [CONFIGURATION...]: builds the engine in each configuration, several at a time, and then runs the tests that apply to each. Without
-# arguments: those of this system. CC: the compiler. The builds are in build-ci/ (or $BUILD_DIR); ccache is used where there is one.
+# arguments: those of this system. CC: the compiler. OPTIONS: more for cmake, as in OPTIONS=-DQJS_HEAD8=ON. The builds are in build-ci/ (or $BUILD_DIR); ccache is used where there is one.
 cd "$(dirname "$0")/../.." || exit 2
 out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
@@ -91,7 +91,7 @@ build() { # CONFIGURATION
         ios) target=qjs; set -- -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
         *) echo "no configuration $1"; return 1;;
     esac
-    cmake -B "$b" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$flags $more" "$@" && cmake --build "$b" -j 2 ${target:+--target $target}
+    cmake -B "$b" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_FLAGS=$flags $more" "$@" $OPTIONS && cmake --build "$b" -j 2 ${target:+--target $target}
 }
 if [ "$1" = --build ]; then
     name=$2; b=$out/$name; mkdir -p "$b"; rm -f "$b/built"; t=$SECONDS
