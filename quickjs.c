@@ -9918,7 +9918,9 @@ void JS_FreeRuntime(JSRuntime *rt)
     rt->gcp.on = false;
     gco_end(rt);
 #if QJS_REGVM
-    js_cells_end(rt);                   /* what the search held last */
+    if (rt->gcp.hold_n != 0)
+        js_drc_reconcile(rt);           /* the variables among what the search held last go on the list */
+    js_cells_end(rt);
 #endif
     JS_RunGC(rt);
 
