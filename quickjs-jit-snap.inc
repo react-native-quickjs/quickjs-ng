@@ -131,6 +131,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 #if QJS_HEAD8
     l->off_parked = l->off_shape + 7;       /* JSObjHead.in_zct */
     l->parked_bit = 0x40;
+    l->more_bit = 0x20;                     /* JSObjHead.more */
 #else
     {
         JSMallocBlockHeader h;

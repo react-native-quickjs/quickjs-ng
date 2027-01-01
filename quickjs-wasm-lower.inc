@@ -992,7 +992,28 @@ static int emit_wasm(L *l, uint32_t n)
             ja_cmpi(A, 0, JR_S0, 0);
             ja_jcc(A, JCC_NE, ok);
         }
-        ja_addm32(A, b, JW_OBJ_COUNT, 1);
+        if (!l->lay->one_head) {
+            ja_addm32(A, b, JW_OBJ_COUNT, 1);
+        } else {
+            /* js_rc_up: what the 16 bits have no room for goes into the units above them, as long as there are more */
+            uint32_t full = ja_label(A);
+
+#if JJ_X64
+            ja_stepm16(A, b, JW_OBJ_COUNT, 0);
+#else
+            ja_addm16(A, b, JW_OBJ_COUNT, 1);
+#endif
+            ja_cmpmi16(A, b, JW_OBJ_COUNT, 0);
+            ja_jcc(A, JCC_GE, ok);
+            ja_ld(A, JSZ_16, JR_S0, b, JW_OBJ_COUNT + 2);
+            ja_cmpi(A, 0, JR_S0, 0xffc0);
+            ja_jcc(A, JCC_AE, full);
+            ja_opi(A, JA_ADD, 0, JR_S0, JR_S0, 0x40);
+            ja_st(A, JSZ_16, JR_S0, b, JW_OBJ_COUNT + 2);
+            ja_bind(A, full);
+            ja_movi(A, JR_S0, 0x4000);
+            ja_st(A, JSZ_16, JR_S0, b, JW_OBJ_COUNT);
+        }
         ja_bind(A, ok);
         break;
 #endif

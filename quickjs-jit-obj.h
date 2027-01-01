@@ -277,11 +277,19 @@ static inline void ob_parked(L *l, int d, int o)
 
     ja_ld(A, JSZ_8, d, o, lay->off_parked);
 }
-static inline void ob_test_parked(L *l, int o)
+/* To `yes` when it waits for the collector and has no more references than its own 16 bits say: the last of those can go without a look at it. */
+static inline void ob_if_parked(L *l, int o, uint32_t yes)
 {
     OB(l);
+    uint32_t no = ja_label(A);
 
+    if (lay->one_head) {
+        ja_testi(A, JSZ_8, o, lay->off_parked, lay->more_bit);
+        ja_jcc(A, JCC_NE, no);
+    }
     ja_testi(A, JSZ_8, o, lay->off_parked, lay->parked_bit);
+    ja_jcc(A, JCC_NE, yes);
+    ja_bind(A, no);
 }
 
 /* ---- a new object ---- */

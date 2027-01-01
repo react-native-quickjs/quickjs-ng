@@ -410,7 +410,7 @@ typedef struct JJLayout {
     uint8_t opsize[256];                        /* 0: no format */
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
-    int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
+    int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, more_bit, off_fast_byte;
     int32_t one_head;                           /* the shape's address is in one word with the flags, in front of the object, and the class is the shape's */
     uint32_t shape_mask, arr_head;              /* the address in that word; the whole word of most arrays */
     int32_t off_shape_dda, off_chunk_stride;    /* the size of the blocks in a chunk of the nursery */

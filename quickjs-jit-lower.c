@@ -2599,8 +2599,7 @@ static void old_waits(L *l, LCold *c)
     ja_opi(A, JA_SHR, 1, JR_S0, JR_S0, 48);
     ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
     ja_jcc(A, JCC_NE, no);
-    ob_test_parked(l, c->old);
-    ja_jcc(A, JCC_NE, c->less);
+    ob_if_parked(l, c->old, c->less);
     ja_bind(A, no);
 }
 
@@ -3642,8 +3641,7 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
     ja_cmpi(A, 0, JR_S0, 0);
 #if JJ_X64
     ja_jcc(A, JCC_NE, undo);
-    ob_test_parked(l, old);
-    ja_jcc(A, JCC_NE, more);
+    ob_if_parked(l, old, more);
     ja_bind(A, undo);
     if (maybe) {
         /* the helper counts both values itself */
@@ -3657,9 +3655,9 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
 #else
     ja_jcc(A, JCC_NE, toc);
     ob_parked(l, JR_S0, old);
-    ja_opi(A, JA_AND, 0, JR_S0, JR_S0, l->lay->parked_bit);
-    ja_cmpi(A, 0, JR_S0, 0);
-    ja_jcc(A, JCC_EQ, toc);
+    ja_opi(A, JA_AND, 0, JR_S0, JR_S0, l->lay->parked_bit | l->lay->more_bit);
+    ja_cmpi(A, 0, JR_S0, l->lay->parked_bit);
+    ja_jcc(A, JCC_NE, toc);         /* or it has more references than its 16 bits say */
 #endif
 #if JJ_X64
     ja_bind(A, more);
@@ -7024,8 +7022,7 @@ static void shared_store(LShared *h, int o, int v, int k, uint32_t word)
     ja_bind(A, last);
     ja_testi(A, JSZ_16, JR_S1, 6, 0xffff);
     ja_jcc(A, JCC_NE, out);
-    ob_test_parked(l, t);
-    ja_jcc(A, JCC_NE, less);
+    ob_if_parked(l, t, less);
     ja_bind(A, out);
     out = ja_label(A);
     if (saved)

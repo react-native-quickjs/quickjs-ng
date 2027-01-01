@@ -5190,7 +5190,7 @@ static int jk_last(JSContext *ctx, JSValue *at, JSValue v)
 
 #define JK_RC(v) JS_RC16((void *)(uintptr_t)((v) & 0xffffffffffffull))
     if (old >> 48 == JJ_TAG_OBJECT && JS_GC_IN_ZCT((void *)(uintptr_t)(old & 0xffffffffffffull))) {
-        JK_RC(old)--;
+        (void)js_rc_drop((void *)(uintptr_t)(old & 0xffffffffffffull));
         *at = v;
         return 1;
     }

@@ -32,8 +32,8 @@ typedef struct __attribute__((may_alias)) { int w; } GCOWord;
 #define GCO_IS_IN(r) (((r) & (GCO_IN | 0x8000)) == GCO_IN)
 /* A word without marks; those of a search that is over can be there still. Of a block that is no object some of the count is at the last one. */
 static inline int gco_clean(const void *p, int r) { return js_is_obj(p) ? r & ~GCO_MARKS : r & ~(GCO_IN | GCO_LIVE | GCO_ALL); }
-/* Whether the count in the word is not zero. A member has no more references than the 16 bits say, if it is an object. */
-static inline bool gco_held(const void *p, int r) { return (r & 0xffff) != 0 || (!js_is_obj(p) && (uint32_t)r >> (16 + JS_RC_UNITS) != 0); }
+/* Whether the count in the word is not zero */
+static inline bool gco_held(const void *p, int r) { return (r & 0xffff) != 0 || js_rc_rest(p); }
 static inline bool gco_is_host(const void *p, int r) { return (r & GCO_HOST) != 0 && js_is_obj(p); }
 #else
 #define GCO_IN      (1 << 30)

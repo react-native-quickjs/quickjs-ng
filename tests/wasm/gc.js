@@ -56,6 +56,32 @@ const traps = (f, text) => { for (let i = 0; i < 12; i++) throws(f, WebAssembly.
   eq(map.get(e.get9(z)), 7);
 }
 
+// one object that so many elements hold that its count comes to the limits of a count of 16 bits, and that lives when they let go of it
+{
+  const m = new Mod();
+  const s = m.rec([{ fields: [mut(I32)] }]), a = m.rec([{ array: mut(refOrNull(s)) }]);
+  m.func([I32], [ref(s)], [], [get(0), structNew(s)], 'make');
+  m.func([I32], [ref(a)], [], [get(0), arrayDefault(a)], 'array');
+  // elements from 0 to n - 1, one after the other: (a, v, n)
+  m.func([ref(a), refOrNull(s), I32], [], [I32], [block(undefined, loop(undefined, get(3), get(2), O.i32_ge_u, brIf(1),
+    get(0), get(3), get(1), arraySet(a), get(3), i32(1), O.i32_add, set(3), br(0)))], 'put');
+  m.func([ref(s)], [I32], [], [get(0), structGet(s, 0)], 'get');
+  const e = m.make(), many = e.array(200000);
+  for (const n of [1, 5, 16384, 32766, 32767, 32768, 32769, 49152, 65536, 70000, 200000]) {
+    const o = e.make(n), other = e.make(-n);
+    e.put(many, o, n);
+    e.put(many, o, n);
+    eq(e.get(o), n);
+    e.put(many, other, n);
+    for (let i = 0; i < 100; i++) e.make(7);
+    eq(e.get(o), n);
+    eq(e.get(other), -n);
+    e.put(many, null, n);
+    for (let i = 0; i < 100; i++) e.make(7);
+    eq(e.get(other), -n);
+  }
+}
+
 // lists and trees: many objects, garbage among them, and what is reached stays
 {
   const m = new Mod();

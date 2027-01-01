@@ -705,7 +705,7 @@ typedef struct JSMallocBlockHeader {
 /* What an object has in place of a JSMallocBlockHeader. `word` is the address of its shape, a multiple of 32 in the 128 MB from 0x08000000 on (quickjs-shapemem.inc), with the flags that
    are tested often or that few objects have in the bits this leaves; its highest bit is JSMallocBlockHeader.is_object of any other block. Most objects have none of
    the flags, so one comparison of the word tells their shape.
-   The count has 16 bits. An object that has had more references than that (`more`) is never freed by counting. In a cell of the nursery the sign is set (Y_RCB).
+   The count has 16 bits. `more`: js_rc_more has the references that do not fit. In a cell of the nursery the sign is set (Y_RCB).
    Any other block whose references are values or variables is counted in the same 16 bits; what does not fit is in the 10 bits that JS_RC_UNITS leaves, in
    units of 0x4000. So its count, read as the 32 bits of JSMallocBlockHeader, is right for none and one, and more than one for all others. */
 typedef struct __attribute__((may_alias)) JSObjHead {
@@ -1997,19 +1997,134 @@ static inline bool js_set_notrace(void *p, bool v)
    string, a bigint or another block that is no object where only none, one and more are told apart. */
 #if QJS_HEAD8
 #define JS_RC16(p) (js_head(p)->rc)
+#define JS_RC_UNIT  0x4000
+#define JS_RC_FULL  (0xffffu >> JS_RC_UNITS)    /* the units of a block that is no object when js_rc_more has the rest */
+/* The references of the few blocks that have more than their heads can say, for all runtimes of the process. A block that is said to have more and is not in it is
+   never freed by counting: there was no memory for the table, or the garbage that it is part of is being taken apart. */
+typedef struct JSRcMore { const void *p; uint64_t n; } JSRcMore;
+static struct { js_mutex_t lock; JSRcMore *v; uint32_t n, size; } js_rc_more;
+static js_once_t js_rc_more_once = JS_ONCE_INIT;
+static void js_rc_more_init(void) { js_mutex_init(&js_rc_more.lock); }
+static JSRcMore *js_rc_more_find(const void *p)
+{
+    uint32_t i;
+
+    for (i = 0; i < js_rc_more.n; i++)
+        if (js_rc_more.v[i].p == p)
+            return &js_rc_more.v[i];
+    return NULL;
+}
+static no_inline __attribute__((cold)) uint64_t js_rc_more_get(const void *p)
+{
+    const JSRcMore *e;
+    uint64_t n;
+
+    js_once(&js_rc_more_once, js_rc_more_init);
+    js_mutex_lock(&js_rc_more.lock);
+    e = js_rc_more_find(p);
+    n = e != NULL ? e->n : 0;
+    js_mutex_unlock(&js_rc_more.lock);
+    return n;
+}
+/* `n` = 0: it is in the table no longer. */
+static no_inline __attribute__((cold)) void js_rc_more_put(const void *p, uint64_t n)
+{
+    JSRcMore *e, *v;
+
+    js_once(&js_rc_more_once, js_rc_more_init);
+    js_mutex_lock(&js_rc_more.lock);
+    e = js_rc_more_find(p);
+    if (n == 0) {
+        if (e != NULL)
+            *e = js_rc_more.v[--js_rc_more.n];
+        if (js_rc_more.n == 0) {
+            free(js_rc_more.v);
+            js_rc_more.v = NULL;
+            js_rc_more.size = 0;
+        }
+    } else {
+        if (e == NULL && js_rc_more.n == js_rc_more.size) {
+            v = realloc(js_rc_more.v, (js_rc_more.size * 2 + 8) * sizeof(*v));
+            if (v != NULL) {
+                js_rc_more.v = v;
+                js_rc_more.size = js_rc_more.size * 2 + 8;
+            }
+        }
+        if (e == NULL && js_rc_more.n < js_rc_more.size) {
+            e = &js_rc_more.v[js_rc_more.n++];
+            e->p = p;
+        }
+        if (e != NULL)
+            e->n = n;
+    }
+    js_mutex_unlock(&js_rc_more.lock);
+}
 /* Whether more references are noted than the 16 bits say */
-static inline unsigned int js_rc_rest(const void *p) { return js_is_obj(p) ? js_head(p)->more : js_head(p)->hi >> JS_RC_UNITS; }
-static inline int js_rc_all(const void *p) { return js_head(p)->rc + (int)(js_rc_rest(p) << 14); }
+static inline bool js_rc_rest(const void *p) { return js_is_obj(p) ? js_head(p)->more : js_head(p)->hi >> JS_RC_UNITS != 0; }
+static no_inline __attribute__((cold)) int js_rc_all_more(const void *p)
+{
+    const JSObjHead *h = js_head(p);
+    const uint32_t units = js_is_obj(p) ? JS_RC_FULL : h->hi >> JS_RC_UNITS;
+    uint64_t n = js_is_obj(p) ? 0 : (uint64_t)(units == JS_RC_FULL ? units - 1 : units) * JS_RC_UNIT;
+
+    if (units == JS_RC_FULL) {
+        const uint64_t more = js_rc_more_get(p);
+
+        n += more != 0 ? more : JS_RC_UNIT;
+    }
+    return h->rc + (int)(n < 1 << 30 ? n : 1 << 30);
+}
+static inline int js_rc_all(const void *p) { return unlikely(js_rc_rest(p)) ? js_rc_all_more(p) : js_head(p)->rc; }
 #define JS_RC(p) js_rc_all(p)
-/* The 16 bits went to zero, or below it since: some of the rest goes into them. An object keeps its mark and so its last reference, and so does a block that the
-   units did not suffice for. */
-static inline void js_rc_refill(void *p)
+/* The 16 bits went to zero, or below it since: some of the rest goes into them. */
+static no_inline __attribute__((cold)) void js_rc_refill(void *p)
 {
     JSObjHead *h = js_head(p);
+    uint64_t n;
 
-    h->rc += 0x4000;
-    if (!js_is_obj(p) && h->hi >> JS_RC_UNITS != 0xffff >> JS_RC_UNITS)
+    if (!js_is_obj(p) && h->hi >> JS_RC_UNITS != JS_RC_FULL) {
         h->hi -= 1 << JS_RC_UNITS;
+        h->rc += JS_RC_UNIT;
+        return;
+    }
+    n = js_rc_more_get(p);
+    if (n == 0 || n > JS_RC_UNIT) {
+        h->rc += JS_RC_UNIT;
+        if (n != 0)
+            js_rc_more_put(p, n - JS_RC_UNIT);
+        return;
+    }
+    h->rc += (int16_t)n;
+    js_rc_more_put(p, 0);
+    if (js_is_obj(p))
+        h->more = 0;
+    else
+        h->hi -= 1 << JS_RC_UNITS;
+}
+/* An old block has had one reference more than the 16 bits hold. */
+static no_inline __attribute__((cold)) void js_rc_spill(void *p)
+{
+    JSObjHead *h = js_head(p);
+    const uint32_t units = h->hi >> JS_RC_UNITS;
+    uint64_t n = 0;
+
+    h->rc = JS_RC_UNIT;
+    if (js_is_obj(p)) {
+        if (h->more && (n = js_rc_more_get(p)) == 0)
+            return;
+        h->more = 1;
+    } else if (units != JS_RC_FULL) {
+        h->hi += 1 << JS_RC_UNITS;
+        if (units != JS_RC_FULL - 1)
+            return;
+        if (js_rc(p)->gc_obj_type == JS_GC_OBJ_TYPE_WASM) {     /* compiled code of WebAssembly counts up to here and no further */
+            js_rc_more_put(p, 0);
+            return;
+        }
+    } else if ((n = js_rc_more_get(p)) == 0) {
+        return;
+    }
+    js_rc_more_put(p, n + JS_RC_UNIT);
 }
 /* After a reference was taken away: whether there are others. False as well for a cell of the nursery, which nothing is done for. */
 static inline bool js_rc_left(void *p)
@@ -2018,23 +2133,25 @@ static inline bool js_rc_left(void *p)
 
     if (rc > 0)
         return true;
-    if (rc < -0x4000 || likely(js_rc_rest(p) == 0))
+    if (rc < -0x4000 || likely(!js_rc_rest(p)))
         return false;
     js_rc_refill(p);
     return true;
 }
 /* Take one away. True: it was the last, or the cell is in the nursery. */
 static inline __attribute__((always_inline)) bool js_rc_drop(void *p) { return --js_head(p)->rc <= 0 && !js_rc_left(p); }
-/* An object that so many refer to, or did once, that it is not freed by counting */
-#define JS_RC_STAYS(p) (js_head(p)->more)
+/* An object that is not freed by counting, see js_rc_more */
+#define JS_RC_STAYS(p) (unlikely(js_head(p)->more) && js_rc_more_get(p) == 0)
 /* No number of references given up brings it to zero. */
 static inline void js_rc_swept(void *p)
 {
-    js_head(p)->rc = 0x4000;
+    if (unlikely(__atomic_load_n(&js_rc_more.n, __ATOMIC_RELAXED) != 0))
+        js_rc_more_put(p, 0);
+    js_head(p)->rc = JS_RC_UNIT;
     if (js_is_obj(p))
         js_head(p)->more = 1;
     else
-        js_head(p)->hi |= (0xffff >> JS_RC_UNITS) << JS_RC_UNITS;
+        js_head(p)->hi |= JS_RC_FULL << JS_RC_UNITS;
 }
 #else
 #define JS_RC16(p) JS_REF_COUNT(p)
@@ -5025,11 +5142,7 @@ static inline __attribute__((always_inline)) void js_rc_over(void *p)
     JSObjHead *h = js_head(p);
 
     if ((uint16_t)h->rc == 0x8000) {
-        h->rc = 0x4000;
-        if (js_is_obj(p))
-            h->more = 1;
-        else if (h->hi >> JS_RC_UNITS != 0xffff >> JS_RC_UNITS)
-            h->hi += 1 << JS_RC_UNITS;
+        js_rc_spill(p);
     } else if ((uint16_t)h->rc >= 0xc000) {
         y_rc_full(p);
     }
@@ -5038,7 +5151,22 @@ static inline __attribute__((always_inline)) void js_rc_over(void *p)
 #if QJS_HEAD8
 /* One reference more, which needs no note when it is to a cell of the nursery */
 static inline __attribute__((always_inline)) void js_rc_up(void *p) { if (unlikely(++js_head(p)->rc < 0)) js_rc_over(p); }
-static void js_rc_add(void *p, uint32_t n) { while (n-- != 0) js_rc_up(p); }
+static void js_rc_add(void *p, uint32_t n)
+{
+    JSObjHead *h = js_head(p);
+
+    while (n != 0) {
+        if (h->rc > 0 && h->rc < 0x7fff) {
+            const uint32_t room = 0x7fff - h->rc, k = n < room ? n : room;
+
+            h->rc += (int16_t)k;
+            n -= k;
+        } else {
+            js_rc_up(p);
+            n--;
+        }
+    }
+}
 /* The cell `p` leaves the nursery: its count is an ordinary one, and what was the number of its site says now how large it is and what the collector notes. */
 static inline void js_rc_leave(void *p);
 /* The count of anything that the collector looks at, and the same put in place of it */
@@ -5048,16 +5176,26 @@ static inline void js_gc_rc_put(void *p, int n)
 {
     JSObjHead *h = js_head(p);
 
+    const int low = ((n - 1) & (JS_RC_UNIT - 1)) + 1, units = (n - low) / JS_RC_UNIT;
+
+    if (js_rc_whole(p)) {
+        JS_REF_COUNT(p) = n;
+        return;
+    }
+    if (unlikely(__atomic_load_n(&js_rc_more.n, __ATOMIC_RELAXED) != 0))
+        js_rc_more_put(p, 0);
     if (js_is_obj(p)) {
         h->more = n > 0x7fff;
-        h->rc = (int16_t)(n > 0x7fff ? 0x4000 : n);
-    } else if (js_rc_whole(p) || n <= 0x7fff) {
-        JS_REF_COUNT(p) = n < 0 && !js_rc_whole(p) ? n & 0xffff : n;
+        h->rc = (int16_t)(n > 0x7fff ? low : n);
+        if (unlikely(n > 0x7fff))
+            js_rc_more_put(p, (uint64_t)units * JS_RC_UNIT);
+    } else if (n <= 0x7fff) {
+        JS_REF_COUNT(p) = n & 0xffff;
     } else {
-        const int low = ((n - 1) & 0x3fff) + 1, units = (n - low) >> 14;
-
         h->rc = (int16_t)low;
-        h->hi = (uint16_t)((units < 0xffff >> JS_RC_UNITS ? units : 0xffff >> JS_RC_UNITS) << JS_RC_UNITS);
+        h->hi = (uint16_t)((units < (int)JS_RC_FULL ? units : (int)JS_RC_FULL) << JS_RC_UNITS);
+        if (units >= (int)JS_RC_FULL)
+            js_rc_more_put(p, (uint64_t)(units - JS_RC_FULL + 1) * JS_RC_UNIT);
     }
 }
 static inline int js_gc_rc_up(void *p)
@@ -5065,7 +5203,7 @@ static inline int js_gc_rc_up(void *p)
     if (unlikely(js_rc_whole(p)))
         return ++JS_REF_COUNT(p);
     js_rc_up(p);
-    return js_head(p)->rc == 1 && js_rc_rest(p) == 0 ? 1 : 2;
+    return js_head(p)->rc == 1 && !js_rc_rest(p) ? 1 : 2;
 }
 static inline void js_gc_rc_down(void *p)
 {
@@ -8439,10 +8577,15 @@ static inline void js_rc_leave(void *p)
     uint32_t stride;
 
     h->rc &= 0x7fff;
-    if (!js_is_obj(p))
+    if (!js_is_obj(p)) {
+        if (unlikely(h->rc == 0) && js_rc_rest(p))
+            js_rc_refill(p);
         return;
+    }
     stride = Y_SIDE_OF(Y_CHUNK_OF(p))->stride;
     h->hi = (uint16_t)((stride > JS_ARENA_MAX_SMALL_SIZE ? OM_LARGE_CLASS : (unsigned int)arena_get_size_index(stride)) << 6 | (h->more ? 1u << 13 : 0));
+    if (unlikely(h->rc == 0 && h->more))
+        js_rc_refill(p);
 }
 #endif
 static inline void y_occ_set(YChunk *c, const void *p)
@@ -9173,8 +9316,14 @@ static no_inline __attribute__((cold)) void y_rc_full(void *p)
         y_promote_now((JSObject *)p);
         return;
     }
-    js_rc_swept(p);
-    js_head(p)->rc = (int16_t)0xa000;
+    if (js_is_obj(p)) {
+        js_rc_more_put(p, (js_head(p)->more ? js_rc_more_get(p) : 0) + 0x2000);
+        js_head(p)->more = 1;
+        js_head(p)->rc = (int16_t)0xa000;
+    } else {
+        js_head(p)->hi += 1 << JS_RC_UNITS;
+        js_head(p)->rc = (int16_t)0x8000;       /* js_rc_leave refills it */
+    }
     yn->cnt_full++;
 }
 static no_inline __attribute__((cold)) void y_full_now(YNursery *yn)
@@ -9183,7 +9332,7 @@ static no_inline __attribute__((cold)) void y_full_now(YNursery *yn)
 
     yn->cnt_full = 0;
     for (i = 0; i < yn->kept_n; i++)
-        if (Y_IS(yn->kept[i]) && js_rc_rest(yn->kept[i]) != 0)
+        if (Y_IS(yn->kept[i]) && js_rc_rest(yn->kept[i]))
             y_promote_now(yn->kept[i]);
 }
 #endif
@@ -14769,12 +14918,14 @@ static inline JSShape *get_shape_from_alloc(void *sh_alloc, size_t hash_size)
 static inline uint32_t *prop_hash_end(JSShape *sh)
 {
     return sh->hash_table + sh->prop_hash_mask + 1;
+#endif
 }
 
 /* the JSShapeProperty array */
 static inline JSShapeProperty *get_shape_prop(JSShape *sh)
 {
     return (JSShapeProperty *)(void *)(sh->hash_table + sh->prop_hash_mask + 1);
+#endif
 }
 
 static inline void *get_alloc_from_shape(JSShape *sh)
