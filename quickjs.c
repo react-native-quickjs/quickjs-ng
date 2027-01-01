@@ -22275,9 +22275,9 @@ static void js_run_gc1(JSRuntime *rt, bool young);
 #if QJS_EMBED
 static void js_gc_empty_dead_regs(JSRuntime *rt);
 #endif
-static no_inline void js_run_gc(JSRuntime *rt, bool young)
+static no_inline SS_NO_ASAN void js_run_gc(JSRuntime *rt, bool young)
 {
-    /* The registers of the program are saved in this frame, above the block, which is at its end. */
+    /* The registers of the program are saved in this frame, above the block, which is at its end. The address sanitizer would put the block elsewhere. */
     __builtin_unwind_init();
     rt->gc_stack = (uintptr_t)__builtin_alloca(sizeof(uintptr_t));
     rt->gc_runs += !young;
