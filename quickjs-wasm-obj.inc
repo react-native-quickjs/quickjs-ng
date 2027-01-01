@@ -42,8 +42,8 @@ static void jw_uncount(JSRuntime *rt, JWVal type, uint64_t v)
 /* Memory gives up `v`, which is not null, of the kind `any`. */
 static inline void jw_give(JSRuntime *rt, uint64_t v)
 {
-    if (v >> 48 == 0 && JS_REF_COUNT((JWObj *)(uintptr_t)v) > 1)
-        JS_REF_COUNT((JWObj *)(uintptr_t)v)--;
+    if (v >> 48 == 0 && JS_RC((JWObj *)(uintptr_t)v) > 1)
+        (void)js_rc_drop((JWObj *)(uintptr_t)v);
     else if (v >> 48 != JW_I31 >> 48)
         jw_drop(rt, jw_held(JWT_ANYREF, v));
 }
@@ -54,7 +54,7 @@ static void jw_put_ref(JSRuntime *rt, JWVal type, uint64_t *p, uint64_t v)
 
     if (jw_top(type) == JWT_ANYREF && v >> 48 == 0) {
         if (v != 0)
-            JS_REF_COUNT((JWObj *)(uintptr_t)v)++;
+            js_rc_up((JWObj *)(uintptr_t)v);
         *p = v;
         if (old != 0)
             jw_give(rt, old);
@@ -258,7 +258,7 @@ static JSValue jw_wrapped(JSContext *ctx, JWObj *o)
     w->next = NULL;
     w->js = JS_VALUE_GET_OBJ(v);
     w->obj = o;
-    JS_REF_COUNT(o)++;
+    js_rc_up(o);
     p = jw_wrap_at(st, o);
     *p = w;
     st->nwraps++;

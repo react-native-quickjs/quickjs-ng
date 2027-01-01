@@ -1896,7 +1896,7 @@ static __attribute__((noinline)) JSValue jit_str_append(JSContext *ctx, JSString
     if (unlikely(q == NULL))
         return JS_EXCEPTION;
     if (buf != NULL) {
-        JS_REF_COUNT(buf)++;
+        js_rc_up(buf);
     } else {
         uint32_t cap = max_uint32(len < 1u << 20 ? 2 * (len + (uint32_t)n) : len + (uint32_t)n + len / 2, 256);
 
@@ -2039,7 +2039,7 @@ static inline JSValue jit_pair_find(JSRuntime *rt, JSString *a, JSString *b, JSJ
                     JSString *old = e->r;
 
                     e->r = rt->atom_array[atom];
-                    JS_REF_COUNT(e->r)++;
+                    js_rc_up(e->r);
                     JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_STRING, old));
                 }
             }
@@ -2066,13 +2066,13 @@ static JSValue jit_pair_note(JSRuntime *rt, JSJitPair *e, JSString *a, JSString 
     atom = jit_find_atom(rt, s);
     if (atom != JS_ATOM_NULL) {
         s = rt->atom_array[atom];
-        JS_REF_COUNT(s)++;
+        js_rc_up(s);
         JS_FreeValueRT(rt, r);
         r = JS_MKPTR(JS_TAG_STRING, s);
     }
-    JS_REF_COUNT(a)++;
-    JS_REF_COUNT(b)++;
-    JS_REF_COUNT(s)++;
+    js_rc_up(a);
+    js_rc_up(b);
+    js_rc_up(s);
     e->r = s;
     return r;
 }
@@ -3506,7 +3506,7 @@ static inline JSValue jit_out_new(JSContext *ctx, JSObject *p)
 
     if (unlikely(!js_drc_zarray || rt->zpark_len >= rt->zpark_cap || rt->drc_in_reconcile))
         return jit_out(ctx, JS_MKPTR(JS_TAG_OBJECT, p));
-    JS_REF_COUNT(p) = 0;
+    JS_RC16(p) = 0;
     JS_SET_GC_IN_ZCT(p, 1);
     rt->zpark[rt->zpark_len++] = GC_HDR(p);
     rt->zct_nobj++;
@@ -3517,7 +3517,7 @@ static inline void jit_fill_new(JSRuntime *rt, JSValue *restrict dst, const JSVa
     for (uint32_t i = 0; i < n; i++) {
         JSValue v = dst[i] = js_dup(w[i]);
 
-        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && rt->zpark_len != 0 && rt->zpark[rt->zpark_len - 1] == JS_VALUE_GET_PTR(v) && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) == 1) {
+        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && rt->zpark_len != 0 && rt->zpark[rt->zpark_len - 1] == JS_VALUE_GET_PTR(v) && JS_RC(JS_VALUE_GET_PTR(v)) == 1) {
             JS_SET_GC_IN_ZCT(JS_VALUE_GET_PTR(v), 0);
             rt->zpark_len--;
             rt->zct_nobj--;
@@ -3894,7 +3894,7 @@ static JSValue js_jit_map_iterator(JSContext *ctx, int set)
         return JS_UNDEFINED;
     spare = &ctx->rt->jit->mapit_spare[set];
     r = *spare;
-    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(r)) != 1 || JS_GC_ENROLLED(JS_VALUE_GET_OBJ(r)) ||
+    if (JS_VALUE_GET_TAG(r) != JS_TAG_OBJECT || JS_RC(JS_VALUE_GET_OBJ(r)) != 1 || JS_GC_ENROLLED(JS_VALUE_GET_OBJ(r)) ||
         JS_SHAPE(JS_VALUE_GET_OBJ(r))->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_MAP_ITERATOR + set]) || JS_SHAPE(JS_VALUE_GET_OBJ(r))->prop_count != 0)
         return JS_UNDEFINED;
     *spare = JS_UNDEFINED;
@@ -4206,7 +4206,7 @@ static bool jit_for_in_again(JSContext *ctx, JSValue o, JSValue s)
     JSValue old;
     int slot;
 
-    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_REF_COUNT(JS_VALUE_GET_OBJ(s)) != 1 ||
+    if (JS_VALUE_GET_TAG(s) != JS_TAG_OBJECT || JS_VALUE_GET_TAG(o) != JS_TAG_OBJECT || JS_RC(JS_VALUE_GET_OBJ(s)) != 1 ||
         JS_GC_ENROLLED(JS_VALUE_GET_OBJ(s)))       /* the count is in the table of a search */
         return false;
     p = JS_VALUE_GET_OBJ(o);
@@ -4883,8 +4883,12 @@ static void JJ_CC jh_set_var(JSContext *ctx, JSValue *var_buf, JSValue v, uint64
         void *p = JS_VALUE_GET_PTR(v);
 
         if (Y_YOUNG(p) && !y_formless) {
-            if (Y_RCN(++JS_REF_COUNT(p)) <= 2)
+            if (Y_RCN(++JS_RC16(p)) <= 2)
                 y_note(p);
+#if QJS_HEAD8
+            else if (unlikely(js_rc_is_over(JS_RC16(p))))
+                js_rc_over(p);
+#endif
             set_value(ctx, (JSValue *)((uint8_t *)var_buf + off), v);
             return;
         }
@@ -4939,7 +4943,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
         js_widen((uint16_t *)&buf[1] + len, str8(t), n);
     }
     buf->len = len + n;
-    JS_REF_COUNT(buf)++;
+    js_rc_up(buf);
     JS_REF_COUNT(q) = 1;
     q->len = len + n;
     q->is_wide_char = wide;
@@ -4951,7 +4955,7 @@ static inline __attribute__((always_inline)) JSValue jit_add_quick(JSContext *ct
     ((JSStringSlice *)&q[1])->start = 0;
     r = JS_MKPTR(JS_TAG_STRING, q);
     y_slot_touch(slot);
-    if (--JS_REF_COUNT(a) == 0 && !JS_GC_IN_ZCT(a)) {
+    if (js_rc_drop(a) && !JS_GC_IN_ZCT(a)) {
         JS_SET_GC_IN_ZCT(a, 1);
         rt->zct[rt->zct_len++] = *slot;
     }
@@ -5182,10 +5186,9 @@ JK_HELPER(jk_poll)
    goes on waiting; otherwise the helper counts both values itself. */
 static int jk_last(JSContext *ctx, JSValue *at, JSValue v)
 {
-    const JJLayout *lay = &ctx->rt->jit->lay;
     JSValue old = *at;
 
-#define JK_RC(v) (*(int32_t *)(void *)((char *)(uintptr_t)((v) & 0xffffffffffffull) + lay->off_rc))
+#define JK_RC(v) JS_RC16((void *)(uintptr_t)((v) & 0xffffffffffffull))
     if (old >> 48 == JJ_TAG_OBJECT && JS_GC_IN_ZCT((void *)(uintptr_t)(old & 0xffffffffffffull))) {
         JK_RC(old)--;
         *at = v;
@@ -5296,10 +5299,22 @@ JIT_KEEP_STUB(jit_k_poll, jk_poll, JIT_KEEP_THROWS)
 /* The nursery cell in the first scratch register is about to be counted by a place outside the nursery for the first or second time: it is noted
    for the next collection. "Not equal": the helper of the store has to do it all. No register changes. */
 static __attribute__((noinline, preserve_all)) void jit_note_full(void *p) { qjs_y_note_slow(p); }
+#if QJS_HEAD8
+static __attribute__((noinline, preserve_all)) void jit_over(void *p) { js_rc_over(p); }
+#endif
 static __attribute__((noinline, preserve_all)) void jit_note(void *p)
 {
     YNursery *yn;
 
+#if QJS_HEAD8
+    /* it is counted, and so is every reference to a cell of the nursery that comes here, and one too many for the count of any other */
+    if (unlikely(js_rc_is_over(JS_RC16(p)))) {
+        jit_over(p);
+        return;
+    }
+    if (Y_RCN(JS_RC16(p)) > 2)
+        return;
+#endif
     if (Y_NOTED(p))
         return;
     yn = Y_NUR_OF(p);

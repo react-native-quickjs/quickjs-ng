@@ -46,7 +46,7 @@ static void js_cells_hold(JSRuntime *rt)
 
         if (JS_REF_COUNT(c) == 1 && !JS_GC_ENROLLED(c) && c->is_detached && JS_VALUE_GET_TAG(c->value) == JS_TAG_OBJECT && Y_IS(JS_VALUE_GET_OBJ(c->value)) &&
             !JS_GC_ENROLLED(JS_VALUE_GET_OBJ(c->value))) {
-            JS_REF_COUNT(JS_VALUE_GET_OBJ(c->value))--;
+            JS_RC16(JS_VALUE_GET_OBJ(c->value))--;
             c->is_lexical = Y_CELL_HELD;
         }
     }
@@ -128,7 +128,7 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
     Y_NEW_HEAD(cell, head + si);
     JS_HEAD_CLEAR(p);
     JS_SET_EXTENSIBLE(p, true);
-    JS_SET_CTOR(p, c->has_prototype);
+    JS_SET_CTOR_NEW(p, c->has_prototype);
     JS_SET_ROOM(p, sh->room);
     JS_SET_CLASS(p, JS_CLASS_BYTECODE_FUNCTION);
     JS_SET_REFS_INSIDE(p, c->closure_var_count != 0);
@@ -229,7 +229,7 @@ static JSObject *js_young_closure(JSContext *ctx, JSFunctionBytecode *b, JSVarRe
         if (JS_REF_COUNT(vr) == 1)
             js_cell_listed(ctx->rt, vr);
         else
-            JS_REF_COUNT(vr)--;
+            (void)js_rc_drop(vr);
         refs[i] = vr;
     }
     p = js_young_fn_in(ctx, b, sh, cls);

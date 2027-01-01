@@ -768,6 +768,25 @@ void ja_cmpm64(JAsm *A, int a, int base, int32_t off) { JOINS(rm(A, 1, 0x3b, a, 
 void ja_andm64(JAsm *A, int d, int base, int32_t off) { rm(A, 1, 0x23, d, base, off); }
 void ja_stepm32(JAsm *A, int base, int32_t off, int down) { rm(A, 0, 0xff, down != 0, base, off); }
 
+void ja_stepm16(JAsm *A, int base, int32_t off, int down)
+{
+    b1(A, 0x66);
+    rm(A, 0, 0xff, down != 0, base, off);
+}
+
+void ja_cmpmi16(JAsm *A, int base, int32_t off, int32_t v)
+{
+    b1(A, 0x66);
+    if (v == (int8_t)v) {
+        rm(A, 0, 0x83, 7, base, off);
+        b1(A, v & 0xff);
+    } else {
+        rm(A, 0, 0x81, 7, base, off);
+        b1(A, v & 0xff);
+        b1(A, v >> 8 & 0xff);
+    }
+}
+
 void ja_cmpmi32(JAsm *A, int base, int32_t off, int32_t v)
 {
     if (v == (int8_t)v) {
@@ -827,7 +846,7 @@ void ja_testi(JAsm *A, int sz, int base, int32_t off, uint32_t mask)
 }
 
 static const uint8_t x64_cc[] = { [JCC_EQ] = 4, [JCC_NE] = 5, [JCC_LT] = 0xc, [JCC_LE] = 0xe, [JCC_GT] = 0xf, [JCC_GE] = 0xd, [JCC_B] = 2,
-                                  [JCC_BE] = 6, [JCC_A] = 7, [JCC_AE] = 3, [JCC_O] = 0, [JCC_NO] = 1 };
+                                  [JCC_BE] = 6, [JCC_A] = 7, [JCC_AE] = 3, [JCC_O] = 0, [JCC_NO] = 1, [JCC_S] = 8 };
 
 static void jump_to(JAsm *A, uint32_t label)
 {

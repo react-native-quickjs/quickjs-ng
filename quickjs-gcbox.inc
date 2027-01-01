@@ -95,6 +95,8 @@ static no_inline void *gc_block_gone(JSRuntime *rt, void *p)
     return g;
 }
 
-/* Memory for an object */
+/* Memory for an object; with QJS_HEAD8 see quickjs-objmem.inc */
+#if !QJS_HEAD8
 #define js_obj_malloc_rt js_gc_malloc_rt
 #define js_obj_malloc js_gc_malloc
+#endif

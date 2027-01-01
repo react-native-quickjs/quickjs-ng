@@ -152,8 +152,12 @@ void ja_cmpm64(JAsm *A, int a, int base, int32_t off);
 #if JJ_X64
 void ja_andm64(JAsm *A, int d, int base, int32_t off);
 void ja_stepm32(JAsm *A, int base, int32_t off, int down);  /* memory + 1 or - 1 */
+void ja_stepm16(JAsm *A, int base, int32_t off, int down);
+#else
+void ja_addm16(JAsm *A, int base, int32_t off, int32_t v);  /* a word of 16 bits */
 #endif
 void ja_cmpmi32(JAsm *A, int base, int32_t off, int32_t v);  /* compare a 32-bit word in memory */
+void ja_cmpmi16(JAsm *A, int base, int32_t off, int32_t v);  /* the same for a signed word of 16 bits */
 /* Load the word at base + 8 * idx (idx -1: base + off) when the 16 bits at its top are `tag`, else jump; of an int only the low half is
    loaded. Then the same for a double: `bad` for any other tag, `odd` for the few that are not stored as they are. Both may use S0 and S1 */
 void ja_ldt(JAsm *A, int d, int base, int idx, int32_t off, int tag, uint32_t bad);

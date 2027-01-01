@@ -609,7 +609,8 @@ static void js_jit_cell_kept(JSRuntime *rt, JSVarRef *c)
     int n = JS_REF_COUNT(c);
 
     js_cell_listed(rt, c);
-    JS_REF_COUNT(c) = n + 1;
+    JS_REF_COUNT(c) = n;
+    js_rc_up(c);
 }
 
 /* The collector's byte in the header of a cell. */
@@ -774,7 +775,7 @@ static JSValue jit_make_closure(JSContext *ctx, JSValue maker, JSFunctionBytecod
                 return r;
             p = JS_VALUE_GET_OBJ(r);
         }
-        JS_SET_CTOR(p, c->has_prototype);
+        JS_SET_CTOR_NEW(p, c->has_prototype);
         to = js_object_record(p);
         for (i = 0; i < (int)nref; i++) {
             const JSClosureVar *v = &c->closure_var[i];
@@ -2342,9 +2343,9 @@ static void jit_attach_cell(JSRuntime *rt, JSRegRun *f, int idx, int arg, JSVarR
     int k = b->vardefs[arg ? idx : b->arg_count + idx].var_ref_idx;
 
     if (Y_IS(c)) {
-        JS_REF_COUNT(c)++;
+        JS_RC16(c)++;
         y_promote_now((JSObject *)c);
-        JS_REF_COUNT(c)--;
+        JS_RC16(c)--;
         js_jit_cell_kept(rt, c);
     }
     /* It stays on the list of cells, which holds it for the nursery's function objects: whether one has it is not known until a collection. */

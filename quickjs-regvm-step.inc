@@ -6580,7 +6580,7 @@ static uint8_t *REGVM_CC regvm_s_return(uint8_t *ip, JSValue *fr, JSRegRun *rf, 
         JSValue rv = regs[s];
 #if QJS_DRC
         if (JS_VALUE_HAS_REF_COUNT(rv))
-            JS_REF_COUNT(JS_VALUE_GET_PTR(rv))++;
+            js_rc_up(JS_VALUE_GET_PTR(rv));
 #endif
         regs[s] = JS_UNDEFINED;
         rf->ret = rv;

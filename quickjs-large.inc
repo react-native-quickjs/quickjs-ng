@@ -218,7 +218,7 @@ static no_inline void js_large_gone(JSRuntime *rt, JSStringRope *r)
    still, it gets on the list again when it is made one string. */
 static void js_large_inner(JSRuntime *rt, JSValueConst v)
 {
-    if (js_large_listed(v) && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) == 1) {
+    if (js_large_listed(v) && JS_RC(JS_VALUE_GET_PTR(v)) == 1) {
         JSStringRope *r = JS_VALUE_GET_STRING_ROPE(v);
 
         if (!r->away && !js_large_is_flat(r))
@@ -233,7 +233,7 @@ static size_t js_large_own(JSValueConst v)
 {
     const JSStringRope *r;
 
-    if (JS_REF_COUNT(JS_VALUE_GET_PTR(v)) != 1)
+    if (JS_RC(JS_VALUE_GET_PTR(v)) != 1)
         return 0;
     if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING)
         return (size_t)JS_VALUE_GET_STRING(v)->len << JS_VALUE_GET_STRING(v)->is_wide_char;

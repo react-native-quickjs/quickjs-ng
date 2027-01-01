@@ -115,6 +115,9 @@ typedef struct LCold {
 typedef struct LBack { uint32_t node, in, exit; } LBack;
 
 /* A nursery value to note before it is counted for its place: register `v` has it, or the first scratch register when -1. */
+/* The word in front of the object in `o` is not that of an object of the shape without flags: it may have some. */
+typedef struct LFlag { uint32_t in, back, exit; int o; const void *sh; } LFlag;
+
 typedef struct LNote { uint32_t in, back, slow; int v; } LNote;
 
 enum { SNAP_REGS, SNAP_SAVED, SNAP_BT, SNAP_MODES };       /* values in registers; in the save area; only what a backtrace needs */
@@ -138,6 +141,7 @@ typedef struct L {
     JJ_VEC(LCold) colds;
     JJ_VEC(LBack) backs;
     JJ_VEC(LNote) notes;
+    JJ_VEC(LFlag) flagged;
     uint32_t *memo[SNAP_MODES];     /* per snapshot: what encode_snap made of it, plus one */
     uint32_t *lastexit;             /* per snapshot: its last exit, plus one */
     JJ_VEC(JSJitSite) sites;
@@ -970,17 +974,31 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
     } else {
         ja_addm32(A, t[0], (int32_t)site + (int32_t)lay->off_y_made, 1);
     }
-    if (input->link) {
-        ja_ldlink(A, val, link_slot(l, (uint64_t)(uintptr_t)sitep, JLK_SITE));
-        ja_movi(A, JR_S0, lay->y_head[cls]);
-        ja_op(A, JA_ADD, 1, val, val, JR_S0);
-    } else {
-        ja_movi(A, val, lay->y_head[cls] + no);
+    if (cell_has_head(lay)) {
+        if (input->link) {
+            ja_ldlink(A, val, link_slot(l, (uint64_t)(uintptr_t)sitep, JLK_SITE));
+            ja_movi(A, JR_S0, lay->y_head[cls]);
+            ja_op(A, JA_ADD, 1, val, val, JR_S0);
+        } else {
+            ja_movi(A, val, lay->y_head[cls] + no);
+        }
+        ja_st(A, JSZ_64, val, t[1], 0);
     }
-    ja_st(A, JSZ_64, val, t[1], 0);
     cell_word(l, t[1], t[0], t[0], (int32_t)ep, plain_word(lay, cap), 0);
-    load_const(l, val, sh, 1);
-    cell_shape(l, t[1], val);
+    if (!lay->one_head) {
+        load_const(l, val, sh, 1);
+        cell_shape(l, t[1], val, cls, 0);
+    } else if (!input->link) {
+        ja_movi(A, val, lay->y_head[cls] | (uint64_t)no << 48 | sh);
+        ja_st(A, JSZ_64, val, t[1], 0);
+    } else {
+        if (empty)
+            ja_movi(A, JR_S0, no);
+        else
+            ja_ldlink(A, JR_S0, link_slot(l, (uint64_t)(uintptr_t)sitep, JLK_SITE));
+        load_const(l, val, sh, 1);
+        cell_shape_site(l, t[1], val, cls, JR_S0);
+    }
     for (k = 0; k < s->nprops; k++) {
         if (k + 2 < cnt) {
             r = gp(l, in[k + 2], val);
@@ -1029,7 +1047,6 @@ static int young_regs(L *l, const uint32_t *in, uint32_t k, uint32_t cnt, int *t
 }
 
 /* An array literal of up to 8 elements: what js_new_young_array makes. */
-
 static int emit_new_array(L *l, uint32_t n, uint32_t slow)
 {
     JNode *x = jj_at(l->g, n);
@@ -1044,11 +1061,13 @@ static int emit_new_array(L *l, uint32_t n, uint32_t slow)
     if (lay->y_cls == NULL || cnt > 10 || l->g->consts.v[jj_at(l->g, in[1])->aux] != 0 || lay->y_stride[cls] == 0 || ep != (int32_t)ep || !young_regs(l, in, 2, cnt, t))
         return 0;
     young_cell(l, cls, t, slow);
-    ja_movi(A, JR_S1, lay->y_head[cls]);
-    ja_st(A, JSZ_64, JR_S1, t[1], 0);
+    if (cell_has_head(lay)) {
+        ja_movi(A, JR_S1, lay->y_head[cls]);
+        ja_st(A, JSZ_64, JR_S1, t[1], 0);
+    }
     cell_word(l, t[1], t[0], t[0], (int32_t)ep, lay->y_arr_word, 0);
     ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
-    cell_shape(l, t[1], JR_S1);
+    cell_shape(l, t[1], JR_S1, cls, lay->y_arr_word);
     ja_opi(A, JA_ADD, 1, JR_S1, t[1], body + 8);
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_arr_values);
     ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | (cnt - 2));
@@ -1121,11 +1140,13 @@ static int emit_new_func(L *l, uint32_t n, uint32_t slow)
     ja_jcc(A, JCC_NE, slow);
     young_cell(l, cls, t, slow);
     ja_addm32(A, t[0], (int32_t)site + (int32_t)lay->off_y_made, 1);
-    ja_movi(A, JR_S1, lay->y_head[cls] + c->y.site);
-    ja_st(A, JSZ_64, JR_S1, t[1], 0);
+    if (cell_has_head(lay)) {
+        ja_movi(A, JR_S1, lay->y_head[cls] + c->y.site);
+        ja_st(A, JSZ_64, JR_S1, t[1], 0);
+    }
     cell_word(l, t[1], t[0], t[0], (int32_t)ep, c->y.word, 0);
     load_addr(l, JR_S1, c->y.shape);
-    cell_shape(l, t[1], JR_S1);
+    cell_shape(l, t[1], JR_S1, cls, lay->one_head ? (uint64_t)c->y.site << 48 : 0);
     load_const(l, JR_S1, b, 1);
     ja_st(A, JSZ_64, JR_S1, t[1], 8 + lay->off_fn_bc);
     if (c->ncv != 0)
@@ -1183,11 +1204,10 @@ static int emit_add(L *l, uint32_t n, uint32_t slow)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
     /* the room was looked at before (J_CHECK_PLAIN) */
-    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0)
+    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0 || (lay->one_head && input->link))
         return 0;
     o = gp(l, in[0], JR_S1);
-    rc_ld(l, JR_S0, o);
-    ja_cmpi(A, 0, JR_S0, 0);
+    rc_cmp(l, o, 0);
     ja_jcc(A, JCC_GE, slow);
     ob_test(l, o, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
@@ -1215,11 +1235,10 @@ static int emit_adds(L *l, uint32_t n, uint32_t slow)
     for (k = 0; k < input->nshapes && s == NULL; k++)
         if ((uint64_t)(uintptr_t)input->shapes[k].sh == sh)
             s = &input->shapes[k];
-    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0)
+    if (s == NULL || s->at != (uint32_t)lay->off_fields || lay->flags_watched == 0 || (lay->one_head && input->link))
         return 0;
     o = gp(l, in[0], JR_S1);
-    rc_ld(l, JR_S0, o);
-    ja_cmpi(A, 0, JR_S0, 0);
+    rc_cmp(l, o, 0);
     ja_jcc(A, JCC_GE, slow);
     ob_test(l, o, lay->flags_watched);
     ja_jcc(A, JCC_NE, slow);
@@ -3559,11 +3578,15 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
 #if JJ_X64
         if (val->rep != R_OBJ)
             untag(l, JR_S0, v, val);
-        rc_cmp(l, val->rep != R_OBJ ? JR_S0 : v, l->lay->rc_noted);
+        if (l->lay->one_head && !l->g->cabi)
+            rc_step(l, val->rep != R_OBJ ? JR_S0 : v, 0);       /* of a cell in the nursery the sign stays, and it is looked at behind this */
+        else if (l->lay->one_head)
+            rc_room(l, val->rep != R_OBJ ? JR_S0 : v, toc);
+        else
+            rc_cmp(l, val->rep != R_OBJ ? JR_S0 : v, l->lay->rc_noted);
 #else
         untag(l, JR_S0, v, val);
-        rc_ld(l, JR_S0, JR_S0);
-        ja_cmpi(A, 0, JR_S0, l->lay->rc_noted);
+        rc_room(l, JR_S0, toc);
 #endif
         /* the first uses of a nursery value in old objects have to be noted */
 #if JJ_X64
@@ -3576,14 +3599,14 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
             o.back = ja_label(A);
             if (!jj_push(l->g->a, &l->notes, o))
                 lfail(l);
-            ja_jcc(A, JCC_LT, o.in);
+            ja_jcc(A, l->lay->one_head ? JCC_S : JCC_LT, o.in);
             ja_bind(A, o.back);
-        } else
+        } else if (!l->lay->one_head)
+            ja_jcc(A, JCC_LT, toc);
 #endif
-        ja_jcc(A, JCC_LT, toc);
     }
 #if JJ_X64
-    if (maybe)                          /* the new value is counted while its address is at hand */
+    if (maybe && (!l->lay->one_head || l->g->cabi))                          /* the new value is counted while its address is at hand */
         rc_step(l, val->rep != R_OBJ ? JR_S0 : v, 0);
 #endif
     ja_bind(A, v_ok);
@@ -4276,7 +4299,26 @@ static void emit_backs(L *l)
         ja_bind(A, o->in);
         if (o->v >= 0)
             ja_mov(A, JR_S0, o->v);
+#if JJ_X64
+        if (l->lay->one_head) {                 /* js_rc_usual */
+            const uint32_t look = ja_label(A);
+
+            rc_cmp(l, JR_S0, (int16_t)0x8002);
+            ja_jcc(A, JCC_LE, look);
+            rc_cmp(l, JR_S0, (int16_t)0xc000);
+            ja_jcc(A, JCC_LT, o->back);
+            ja_bind(A, look);
+        }
+#endif
         ja_call_keep(A, JH_K_NOTE);
+#if JJ_X64
+        if (l->lay->one_head) {
+            ja_jcc(A, JCC_EQ, o->back);
+            rc_step(l, JR_S0, 1);               /* the helper counts it itself */
+            ja_jmp(A, o->slow);
+            continue;
+        }
+#endif
         ja_jcc(A, JCC_NE, o->slow);
         ja_jmp(A, o->back);
     }
@@ -4753,6 +4795,18 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     }
     case J_CHECK_SHAPE:
+#if JJ_X64
+        if (lay->one_head && !l->g->in->link) {
+            LFlag f = { ja_label(A), ja_label(A), ex, gp(l, x->in[0], JR_S0), l->g->in->shapes[x->aux].sh };
+
+            ja_cmpmi32(A, f.o, lay->off_shape, (int32_t)((uint32_t)(uintptr_t)f.sh | 0x80000000u));
+            ja_jcc(A, JCC_NE, f.in);
+            ja_bind(A, f.back);
+            if (!jj_push(l->g->a, &l->flagged, f))
+                lfail(l);
+            break;
+        }
+#endif
         ob_shape_is(l, gp(l, x->in[0], JR_S0), l->g->in->shapes[x->aux].sh);
         ja_jcc(A, JCC_NE, ex);
         break;
@@ -4788,7 +4842,11 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         const int without = x->aux & JJ_NO_ROOM ? JCC_AE : JCC_B;
 
         a = gp(l, x->in[0], JR_S0);
-        if (room != 0 && lay->small_head) {      /* a block of this size or a larger one */
+        if (room != 0 && lay->one_head) {
+            ob_room(l, a, room);
+            ja_jcc(A, without, ex);
+            a = gp(l, x->in[0], JR_S0);
+        } else if (room != 0 && lay->small_head) {      /* a block of this size or a larger one */
             ja_ld(A, JSZ_8, JR_S1, a, lay->off_bsi);
             ja_cmpi(A, 0, JR_S1, lay->plain_bsi[room]);
             ja_jcc(A, without, ex);
@@ -6695,6 +6753,17 @@ body:
         emit_cold(l, &l->colds.v[i]);
         exits_here(l, 0);
     }
+    for (i = 0; i < l->flagged.n && !A->failed; i++) {
+        const LFlag *f = &l->flagged.v[i];
+        const int d = f->o == JR_S0 ? JR_S1 : JR_S0;
+
+        ja_bind(A, f->in);
+        ob_shape(l, d, f->o);
+        ja_cmpi(A, 0, d, (int32_t)(uint32_t)(uintptr_t)f->sh);
+        ja_jcc(A, JCC_EQ, f->back);
+        ja_jmp(A, f->exit < k && exit_of[f->exit] != 0 ? exit_for(l, l->exits.v[exit_of[f->exit] - 1]) : f->exit);
+        exits_here(l, 0);
+    }
 #if QJS_WASM
     if (g->wasm) {
         mark_code(l, out, JN_NONE);
@@ -6901,13 +6970,20 @@ static void shared_store(LShared *h, int o, int v, int k, uint32_t word)
     ja_jcc(A, JCC_LT, store);
     if_free(l, v, v_ok);
     untag(l, t, v, NULL);
-    rc_cmp(l, t, lay->rc_noted);        /* the first uses of a nursery value in old objects have to be noted */
+    /* the first uses of a nursery value in old objects have to be noted */
 #if JJ_X64
-    ja_jcc(A, JCC_LT, note);
-    ja_bind(A, noted);
-    rc_step(l, t, 0);
+    if (lay->one_head) {
+        rc_step(l, t, 0);
+        ja_jcc(A, JCC_S, note);
+        ja_bind(A, noted);
+    } else {
+        rc_cmp(l, t, lay->rc_noted);
+        ja_jcc(A, JCC_LT, note);
+        ja_bind(A, noted);
+        rc_step(l, t, 0);
+    }
 #else
-    ja_jcc(A, JCC_LT, slow);
+    rc_room(l, t, slow);
     rc_add(l, t, 1);
 #endif
     ja_bind(A, v_ok);
@@ -6940,6 +7016,8 @@ static void shared_store(LShared *h, int o, int v, int k, uint32_t word)
     if (!saved)
         ja_ld(A, JSZ_64, JR_S0, JR_SP, SHARED_WORD);
     ja_jcc(A, JCC_EQ, noted);
+    if (lay->one_head)
+        rc_step(l, t, 1);                       /* the helper counts it itself */
     ja_jmp(A, slow);
 #endif
     /* the old value's last count: an object that waits already for being looked at goes on waiting */
@@ -7073,10 +7151,12 @@ static void shared_head(L *l, uint32_t cls, int tab, int t, uint64_t word, int n
     const JJLayout *lay = l->lay;
     JAsm *A = &l->A;
 
-    ja_movi(A, JR_S1, lay->y_head[cls]);
-    if (no >= 0)
-        ja_op(A, JA_ADD, 1, JR_S1, JR_S1, no);
-    ja_st(A, JSZ_64, JR_S1, t, 0);
+    if (var || cell_has_head(lay)) {
+        ja_movi(A, JR_S1, lay->y_head[cls]);
+        if (no >= 0)
+            ja_op(A, JA_ADD, 1, JR_S1, JR_S1, no);
+        ja_st(A, JSZ_64, JR_S1, t, 0);
+    }
     cell_word(l, t, JR_S0, tab, (int32_t)((const char *)lay->y_epoch - (const char *)lay->y_cls), word, var);
 }
 
@@ -7106,7 +7186,7 @@ static void shared_make(L *l, int kind, uint32_t num)
         ja_movi(A, JR_S1, 0);
         ja_st(A, JSZ_32, JR_S1, t, 8 + lay->off_arr_holes);
         ja_ld(A, JSZ_64, JR_S1, JR_CTX, lay->off_ctx_array_shape);
-        cell_shape(l, t, JR_S1);
+        cell_shape(l, t, JR_S1, cls, lay->y_arr_word);
         ja_opi(A, JA_ADD, 1, JR_S1, t, body + 8);
         ja_st(A, JSZ_64, JR_S1, t, 8 + lay->off_arr_values);
         ja_movi(A, JR_S1, (uint64_t)JJ_TAG_INT << 48 | cnt);
@@ -7130,7 +7210,10 @@ static void shared_make(L *l, int kind, uint32_t num)
         ja_addm32(A, s, site + (int32_t)lay->off_y_made, 1);
         sh_ld(l, JSZ_16, s, arg_regs[1], l->lay->off_shape_ysite);
         shared_head(l, cls, tab, t, plain_word(lay, cap), s, 0);
-        cell_shape(l, t, arg_regs[1]);
+        if (lay->one_head)
+            cell_shape_site(l, t, arg_regs[1], cls, s);
+        else
+            cell_shape(l, t, arg_regs[1], cls, 0);
     } else {
         shared_cell(l, cls, tab, t, slow);
         shared_head(l, cls, tab, t, lay->y_var_word, -1, 1);

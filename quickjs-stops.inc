@@ -440,7 +440,7 @@ static JSAsyncFunctionState *js_stops_state(JSGCObjectHeader *g)
 
     if (JS_GC_TYPE(g) == JS_GC_OBJ_TYPE_ASYNC_FUNCTION)
         return ((JSAsyncFunctionData *)g)->is_active ? &((JSAsyncFunctionData *)g)->func_state : NULL;
-    if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_JS_OBJECT || JO_T(p)->free_mark)
+    if (JS_GC_TYPE(g) != JS_GC_OBJ_TYPE_JS_OBJECT || JS_FREE_MARK(p))
         return NULL;
     if (JS_CLASS(p) == JS_CLASS_GENERATOR && p->u.generator_data != NULL && p->u.generator_data->state != JS_GENERATOR_STATE_COMPLETED)
         return &p->u.generator_data->func_state;
@@ -477,7 +477,7 @@ static JSObject *js_stops_stand_in(JSContext *ctx, JSObject *of)
         for (int i = 0; i < b->closure_var_count; i++) {
             refs[i] = of->u.func.var_refs[i];
             if (refs[i] != NULL)
-                JS_REF_COUNT(refs[i])++;
+                js_rc_up(refs[i]);
         }
         p->u.func.var_refs = refs;
     }
@@ -691,7 +691,7 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
                 n++;
             } else if (nwaiting < n) {
                 waiting[nwaiting++] = (JSStopWaiting){ .owner = g, .state = s, .b = w->from };
-                JS_REF_COUNT(g)++;
+                js_rc_up(g);
             }
         }
         if (n == 0)
@@ -730,7 +730,7 @@ static void js_stops_apply(JSContext *ctx, JSStopSwap *swaps, int count)
         JSObject *p = (JSObject *)g;
         JSStopSwap *w;
 
-        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || JO_T(p)->free_mark || !js_class_has_bytecode(JS_CLASS(p)))
+        if (JS_GC_TYPE(GC_HDR(p)) != JS_GC_OBJ_TYPE_JS_OBJECT || JS_FREE_MARK(p) || !js_class_has_bytecode(JS_CLASS(p)))
             continue;
         w = js_stops_swap_of(swaps, count, p->u.func.function_bytecode);
         if (w == NULL || w->to == NULL)

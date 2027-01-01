@@ -45,6 +45,10 @@ static inline const uint32_t *gcp_base(const JSGCObjectHeader *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
+#if QJS_HEAD8
+    if (js_is_obj(p) && !Y_REG(p))
+        return &om_page_of(p)->base;
+#endif
     if (gc_is_cell(p))
         return &Y_SIDE_OF(Y_CHUNK_OF(p))->base;
     if (idx == JS_ARENA_FREE_NIL)
@@ -57,6 +61,10 @@ static inline uint32_t gcp_index(const JSGCObjectHeader *p)
 {
     const unsigned int idx = js_rc(p)->u.block_idx;
 
+#if QJS_HEAD8
+    if (js_is_obj(p) && !Y_REG(p))
+        return om_page_of(p)->base + om_index(om_page_of(p), p);
+#endif
     if (gc_is_cell(p))
         return Y_SIDE_OF(Y_CHUNK_OF(p))->base + y_cell_index(Y_CHUNK_OF(p), p);
     if (idx == JS_ARENA_FREE_NIL)
@@ -73,11 +81,11 @@ static no_inline void gcp_touch(JSRuntime *rt, JSGCObjectHeader *p)
     assert(rt->gcp.phase != GCP_IDLE);
     if (unlikely(rt->gcp.phase >= GCP_RESTORE)) {
         /* It is dead, and given up by a weak map that lives, and goes before the key does to which the value belongs. */
-        m->rc += JS_REF_COUNT(p);
-        JS_REF_COUNT(p) = 0;
+        m->rc += js_gc_rc(p);
+        js_gc_rc_put(p, 0);
         return;
     }
-    JS_REF_COUNT(p) += m->rc + 1;
+    js_gc_rc_put(p, js_gc_rc(p) + m->rc + 1);
     JS_SET_GC_ENROLLED(p, 0);
     JS_SET_GC_MARK(p, 1);
     m->rc = (int32_t)rt->gcp.pend.n;
@@ -171,8 +179,8 @@ static void gcp_reach(JSRuntime *rt, JSGCObjectHeader *c)
 /* Give a count of `p` back, whatever `p` is. */
 static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    if (JS_REF_COUNT(p) > 1) {
-        JS_REF_COUNT(p)--;
+    if (js_gc_rc(p) > 1) {
+        js_gc_rc_down(p);
         return;
     }
     gcp_flush(rt, false);
@@ -191,7 +199,7 @@ static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
         /* fall through */
     case JS_GC_OBJ_TYPE_VAR_REF:
 #if QJS_REGVM
-        if (JS_REF_COUNT(p) == 1 && !JS_GC_ENROLLED(p)) {
+        if (js_gc_rc(p) == 1 && !JS_GC_ENROLLED(p)) {
             js_cell_listed(rt, (JSVarRef *)p);  /* function objects in the nursery may name it, which count nothing */
             break;
         }
@@ -209,7 +217,7 @@ static void gcp_unhold(JSRuntime *rt, JSGCObjectHeader *p)
 /* `p` may be named by something in the nursery that counts nothing: it keeps a count until the next reconcile. */
 static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p)
 {
-    JS_REF_COUNT(p)++;
+    js_gc_rc_up(p);
     if (unlikely(rt->gcp.hold_n == rt->gcp.hold_cap)) {
         uint32_t cap = rt->gcp.hold_cap ? rt->gcp.hold_cap * 2 : 1024;
         JSGCObjectHeader **t = js_table_realloc(rt, rt->gcp.hold, cap * sizeof(*t));
@@ -511,7 +519,7 @@ static no_inline void gcp_cancel(JSRuntime *rt)
             continue;
         for (; (p = gc_box_obj(&b, &cell)) != NULL; cell++) {
             if (JS_GC_ENROLLED(p)) {
-                JS_REF_COUNT(p) += gcp_member(rt, *b.base + cell)->rc;
+                js_gc_rc_put(p, js_gc_rc(p) + gcp_member(rt, *b.base + cell)->rc);
                 JS_SET_GC_ENROLLED(p, 0);
             } else if (JS_GC_MARK(p)) {
                 rt->gcp.hold_marked = true;
@@ -626,7 +634,7 @@ static inline bool gcp_is_member(JSRuntime *rt, const JSGCObjectHeader *p)
 {
     const unsigned int type = JS_GC_TYPE(p);
 
-    if (JS_GC_IN_ZCT(p) || JS_REF_COUNT(p) <= 0 || JS_GC_NOTRACE(p) || type == JS_GC_OBJ_TYPE_JS_CONTEXT || type == JS_GC_OBJ_TYPE_WASM)
+    if (JS_GC_IN_ZCT(p) || js_gc_rc(p) <= 0 || (type == JS_GC_OBJ_TYPE_JS_OBJECT && JS_RC_STAYS(p)) || JS_GC_NOTRACE(p) || type == JS_GC_OBJ_TYPE_JS_CONTEXT || type == JS_GC_OBJ_TYPE_WASM)
         return false;
     return rt->gcp.all || !gc_noted_kind(type) || gco_age(p) == GCO_AGES;
 }
@@ -659,8 +667,8 @@ static bool gcp_enrol(JSRuntime *rt)
         if (!gcp_is_member(rt, p))
             continue;
         m = gcp_member(rt, *b.base + rt->gcp.cell);
-        m->rc = m->ext = JS_REF_COUNT(p);
-        JS_REF_COUNT(p) = 0;
+        m->rc = m->ext = js_gc_rc(p);
+        js_gc_rc_put(p, 0);
         JS_SET_GC_ENROLLED(p, 1);
         rt->gcp.members++;
     }
@@ -687,7 +695,7 @@ static void gcp_check(JSRuntime *rt)
             GCMember *m = gcp_member(rt, gcp_index(p));
 
             m->ext = m->rc;
-        } else if (JS_REF_COUNT(p) != 0) {      /* else it is dead, and may be freed in part */
+        } else if (js_gc_rc(p) != 0) {      /* else it is dead, and may be freed in part */
             mark_children(rt, p, gcp_check_edge);
         }
     }
@@ -697,9 +705,9 @@ static void gcp_check(JSRuntime *rt)
     GCP_EACH(rt, p) {
         const GCMember *m = gcp_member(rt, gcp_index(p));
 
-        if ((m->ext != 0 || JS_REF_COUNT(p) != 0) && gcp_bad++ < 10)
+        if ((m->ext != 0 || js_gc_rc(p) != 0) && gcp_bad++ < 10)
             fprintf(stderr, "gc pieces: garbage %p (type %d class %d) has %d counts and %d of them from outside\n", (void *)p, JS_GC_TYPE(p),
-                    JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? JS_CLASS((JSObject *)p) : -1, m->rc, m->ext + JS_REF_COUNT(p));
+                    JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT ? JS_CLASS((JSObject *)p) : -1, m->rc, m->ext + js_gc_rc(p));
     }
     if (gcp_bad)
         abort();
@@ -896,7 +904,7 @@ static void gcp_step1(JSRuntime *rt)
                     GC_TRACE_LOOKED(1);
                     if (!JS_GC_ENROLLED(p))
                         continue;
-                    if (JS_REF_COUNT(p) != 0)
+                    if (js_gc_rc(p) != 0)
                         gcp_touch(rt, p);
                     else if (unlikely(gcp_is_big(p)))
                         gcp_big_begin(rt, (JSObject *)p, true, gcp_edge_out);
@@ -952,7 +960,7 @@ static void gcp_step1(JSRuntime *rt)
                     GC_TRACE_LOOKED(1);
                     if (!JS_GC_ENROLLED(p))
                         continue;
-                    if (gcp_member(rt, i)->ext > 0 || JS_REF_COUNT(p) != 0) {
+                    if (gcp_member(rt, i)->ext > 0 || js_gc_rc(p) != 0) {
                         gcp_touch(rt, p);
                         break;
                     }
@@ -985,7 +993,7 @@ static void gcp_step1(JSRuntime *rt)
                 GC_TRACE_LOOKED(1);
                 if (!JS_GC_ENROLLED(p))
                     continue;
-                JS_REF_COUNT(p) = gcp_member(rt, i)->rc;
+                js_gc_rc_put(p, gcp_member(rt, i)->rc);
                 JS_SET_GC_ENROLLED(p, 0);
                 JS_SET_GC_MARK(p, 1);
                 if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
@@ -1100,7 +1108,7 @@ static bool gcp_is_whole(JSObject *p)
             if (!JS_VALUE_HAS_REF_COUNT(v))
                 continue;
             c = JS_VALUE_GET_PTR(v);
-            if (JS_REF_COUNT(c) != 1 || JS_GC_ENROLLED(c) || JS_GC_IN_ZCT(c))
+            if (JS_RC(c) != 1 || JS_GC_ENROLLED(c) || JS_GC_IN_ZCT(c))
                 return false;
             if (JS_VALUE_GET_TAG(v) == JS_TAG_STRING) {
                 if (((JSString *)c)->kind != JS_STRING_KIND_NORMAL || ((JSString *)c)->atom_type != 0)
@@ -1181,7 +1189,7 @@ static void gcp_free_dead_value(JSRuntime *rt, JSValue v)
         JSString *s = JS_VALUE_GET_PTR(v);
 
         JS_SET_GC_ENROLLED(s, 0);
-        if (JS_REF_COUNT(s) != 0 || JS_GC_IN_ZCT(s))
+        if (JS_RC(s) != 0 || JS_GC_IN_ZCT(s))
             break;                      /* a name that was found again: it is in use, or parked for the next reconcile */
         js_free_string0(rt, s);
         break;

@@ -6,7 +6,15 @@
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+#if QJS_HEAD8
+#define SM_SIZE  ((size_t)1 << 27)
+#define SM_FIRST 0x08000000u            /* the only place: JS_HEAD_SHAPE */
+#define SM_END   0x10000000u
+#else
 #define SM_SIZE  ((size_t)1 << 30)
+#define SM_FIRST 0x10000000u
+#define SM_END   ((uint64_t)1 << 32)
+#endif
 #define SM_SMALL 2048
 #define SM_LISTS (SM_SMALL / 32 + 32)
 
@@ -22,12 +30,12 @@ static void js_shape_mem_init(void)
     uintptr_t at;
 
     js_mutex_init(&js_shape_mem.lock);
-    for (at = 0x10000000; at <= 0xc0000000; at += 0x10000000) {
+    for (at = SM_FIRST; at <= 0xc0000000; at += 0x10000000) {
         void *p = mmap((void *)at, SM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
 
         if (p == MAP_FAILED)
             continue;
-        if ((uintptr_t)p + SM_SIZE <= (uintptr_t)1 << 32) {
+        if ((uintptr_t)p + SM_SIZE <= SM_END) {
             js_shape_mem.base = js_shape_mem.next = p;
             js_shape_mem.end = js_shape_mem.base + SM_SIZE;
             return;

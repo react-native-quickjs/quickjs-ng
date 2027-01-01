@@ -350,6 +350,13 @@ void ja_cmpm64(JAsm *A, int a, int base, int32_t off)
     ja_cmp(A, 1, a, JR_S3);
 }
 
+void ja_cmpmi16(JAsm *A, int base, int32_t off, int32_t v)
+{
+    ja_ld(A, JSZ_16, JR_S3, base, off);
+    w4(A, 0x13003c00u | (uint32_t)JR_S3 << 5 | (uint32_t)JR_S3);        /* sxth */
+    ja_cmpi(A, 0, JR_S3, v);
+}
+
 void ja_cmpmi32(JAsm *A, int base, int32_t off, int32_t v)
 {
     ja_ld(A, JSZ_32, JR_S3, base, off);
@@ -382,7 +389,7 @@ void ja_testi(JAsm *A, int sz, int base, int32_t off, uint32_t mask)
 }
 
 static const uint8_t arm_cc[] = { [JCC_EQ] = 0, [JCC_NE] = 1, [JCC_LT] = 11, [JCC_LE] = 13, [JCC_GT] = 12, [JCC_GE] = 10, [JCC_B] = 3,
-                                  [JCC_BE] = 9, [JCC_A] = 8, [JCC_AE] = 2, [JCC_O] = 6, [JCC_NO] = 7 };
+                                  [JCC_BE] = 9, [JCC_A] = 8, [JCC_AE] = 2, [JCC_O] = 6, [JCC_NO] = 7, [JCC_S] = 4 };
 /* after a compare of doubles: "less" is false for NaN, the negated ones are true */
 static const uint8_t arm_fcc[] = { [JCC_EQ] = 0, [JCC_NE] = 1, [JCC_LT] = 4, [JCC_LE] = 9, [JCC_GT] = 12, [JCC_GE] = 10,
                                    [JCC_NLT] = 5, [JCC_NLE] = 8, [JCC_NGT] = 13, [JCC_NGE] = 11 };
@@ -458,6 +465,13 @@ void ja_addm32(JAsm *A, int base, int32_t off, int32_t v)
     ja_ld(A, JSZ_32, JR_S3, base, off);
     addsub_imm(A, 0, 1, 0, JR_S3, JR_S3, v);
     ja_st(A, JSZ_32, JR_S3, base, off);
+}
+
+void ja_addm16(JAsm *A, int base, int32_t off, int32_t v)
+{
+    ja_ld(A, JSZ_16, JR_S3, base, off);
+    addsub_imm(A, 0, 1, 0, JR_S3, JR_S3, v);
+    ja_st(A, JSZ_16, JR_S3, base, off);
 }
 
 /* ---- doubles ---- */

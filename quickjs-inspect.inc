@@ -2233,7 +2233,7 @@ JSValue JS_GetHeapObjectById(JSContext *ctx, uint64_t id)
 
     js_gc_settle(ctx->rt);
     GC_EACH_USED(ctx->rt, gp) {
-        if (hs_id(gp) == id && JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && !JO_T(((JSObject *)gp))->free_mark)
+        if (hs_id(gp) == id && JS_GC_TYPE(gp) == JS_GC_OBJ_TYPE_JS_OBJECT && !JS_FREE_MARK((JSObject *)gp))
             return js_dup(JS_MKPTR(JS_TAG_OBJECT, gp));
     }
     return JS_UNDEFINED;
@@ -2259,7 +2259,7 @@ JSValue JS_QueryObjects(JSContext *ctx, JSValueConst proto)
         if (JS_GC_TYPE(gp) != JS_GC_OBJ_TYPE_JS_OBJECT)
             continue;
         p = (JSObject *)gp;
-        if (JO_T(p)->free_mark)
+        if (JS_FREE_MARK(p))
             continue;
         for (o = JS_SHAPE(p)->proto; o != NULL && o != want; o = JS_SHAPE(o)->proto)
             ;

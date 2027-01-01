@@ -965,8 +965,8 @@ static void jw_drop(JSRuntime *rt, JSValue v)
 {
 #if QJS_WASM_GC
     /* Nothing but this gives up what refers to an object of wasm, so the last one that does it can see to that. */
-    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_WASM && JS_REF_COUNT(JS_VALUE_GET_PTR(v)) > 1) {
-        JS_REF_COUNT(JS_VALUE_GET_PTR(v))--;
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && JS_GC_TYPE(JS_VALUE_GET_PTR(v)) == JS_GC_OBJ_TYPE_WASM && JS_RC(JS_VALUE_GET_PTR(v)) > 1) {
+        (void)js_rc_drop(JS_VALUE_GET_PTR(v));
         return;
     }
 #endif
@@ -1091,7 +1091,7 @@ static void jw_sweep(JSRuntime *rt)
             void *p = JS_VALUE_GET_PTR(v);
 
             if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
-                if (--JS_REF_COUNT(p) == 0)
+                if (js_rc_drop(p))
                     js_wasm_obj_zero(rt, p);
                 continue;
             }
@@ -1103,7 +1103,7 @@ static void jw_sweep(JSRuntime *rt)
 
 #if QJS_WASM_GC
             if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_WASM) {
-                if (--JS_REF_COUNT(p) == 0)
+                if (js_rc_drop(p))
                     js_wasm_obj_zero(rt, p);
                 continue;
             }

@@ -411,6 +411,9 @@ typedef struct JJLayout {
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
     int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, off_fast_byte;
+    int32_t one_head;                           /* the shape's address is in one word with the flags, in front of the object, and the class is the shape's */
+    uint32_t shape_mask, arr_head;              /* the address in that word; the whole word of most arrays */
+    int32_t off_shape_dda, off_chunk_stride;    /* the size of the blocks in a chunk of the nursery */
     int32_t rc_noted;                           /* from this count on a value may gain one in place: a nursery cell with fewer has to be noted */
     uint8_t fast_mask;
     int32_t off_arr_values, off_arr_count, off_arr_kind, off_arr_size, off_opaque;
@@ -823,7 +826,7 @@ typedef struct JJOpInfo {
 } JJOpInfo;
 extern const JJOpInfo jj_ops[J_NOPS];
 
-enum { JCC_EQ, JCC_NE, JCC_LT, JCC_LE, JCC_GT, JCC_GE, JCC_B, JCC_BE, JCC_A, JCC_AE, JCC_O, JCC_NO,
+enum { JCC_EQ, JCC_NE, JCC_LT, JCC_LE, JCC_GT, JCC_GE, JCC_B, JCC_BE, JCC_A, JCC_AE, JCC_O, JCC_NO, JCC_S,
        JCC_NLT, JCC_NLE, JCC_NGT, JCC_NGE };  /* the last four: negated double compares, true for NaN */
 
 enum { NF_CHECK = 1, NF_HOISTED = 2, NF_USED = 4, NF_NONNEG = 8, NF_KNOWN = 16, NF_THROWS = 32, NF_TRUNC = 64, NF_EXACT = 128 };
@@ -1196,7 +1199,11 @@ enum { JSK_STORE_SLOT, JSK_STORE_ELEM, JSK_GROW, JSK_TRUTHY, JSK_SEQ, JSK_NOTE, 
        JSK_ARRAY, JSK_NEW, JSK_CELL, JSK_NATIVE, JSK_DIRECT, JSK_KINDS };
 #define JSK_KEY(kind, ranks, num, fp)   ((uint32_t)(kind) << 24 | (uint32_t)(ranks) | (uint32_t)(num) << 12 | (uint32_t)(fp) << 14)
 #define JJ_NO_ROOM      0x100           /* in the argument of J_CHECK_PLAIN: it must not have the room */
+#if QJS_HEAD8
+#define JJ_FLAG_EXOTIC  1
+#else
 #define JJ_FLAG_EXOTIC  8               /* in the word at off_flags: an object that answers by itself, or an array */
+#endif
 #define JJ_LOOK_BITS    11              /* js_look has 1 << this entries */
 #define JJ_LOOK_NAME    2654435761u     /* js_look_slot: the factor of the name */
 #define JJ_LOOK_GETTER  1               /* the kind between a value, 0, and no such property, 2 */
