@@ -117525,6 +117525,12 @@ static inline uint32_t js_other_room_class(uint32_t room)
            room <= 24 - JS_OTHER_ROOM_LESS ? 22 : room <= 31 - JS_OTHER_ROOM_LESS ? 23 : 0;
 }
 
+/* The shape of a new cell that only objects are sure to hold: none of them changes it where it stands while the cell may have it. */
+static inline void js_shape_of_cell(JSContext *ctx, JSShape *sh)
+{
+    sh->y_let_go = (uint16_t)ctx->rt->nursery->epoch;
+}
+
 /* js_young_other for a shape it has seen, whose properties and what is behind them take at most `room` words of 8 bytes, a constant. The object has `refs`
    references. NULL: js_young_other decides. */
 static inline __attribute__((always_inline)) JSObject *js_young_quick(JSContext *ctx, JSShape *sh, uint32_t room, JSClassID class_id, int refs)
@@ -143920,6 +143926,7 @@ static JSValue js_young_buffer(JSContext *ctx, uint32_t len, const uint8_t *buf)
     p = sh->room + words <= JS_OTHER_ROOM_MAX ? js_young_quick(ctx, sh, sh->room + words, JS_CLASS_ARRAY_BUFFER, 1) : NULL;
     if (p == NULL && (p = js_young_other(ctx, sh, words, JS_CLASS_ARRAY_BUFFER)) == NULL)
         return JS_UNINITIALIZED;
+    js_shape_of_cell(ctx, sh);
     abuf = js_object_record(p);
     memset(abuf, 0, sizeof(*abuf));
     abuf->byte_length = (int)len;
@@ -143952,6 +143959,7 @@ static JSValue js_young_view(JSContext *ctx, JSValueConst proto, JSClassID class
     p = likely(sh->room <= 2) ? js_young_quick(ctx, sh, 2 + (uint32_t)((sizeof(JSTypedArray) + sizeof(JSValue) - 1) / sizeof(JSValue)), class_id, 1) : NULL;
     if (p == NULL && (p = js_young_other(ctx, sh, (uint32_t)((sizeof(JSTypedArray) + sizeof(JSValue) - 1) / sizeof(JSValue)), class_id)) == NULL)
         return JS_UNINITIALIZED;
+    js_shape_of_cell(ctx, sh);
     JO_W(p)->is_exotic = JO_W(p)->fast_array = 1;
     ta = js_object_record(p);
     ta->link.next = ta->link.prev = NULL;
