@@ -15126,6 +15126,9 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     sh->y_waits = 0;
     sh->y_site = 0;
     sh->names = NULL;
+#if QJS_HEAD8
+    sh->is_dda = sh->is_uncatchable = 0;
+#endif
     return sh;
 }
 
