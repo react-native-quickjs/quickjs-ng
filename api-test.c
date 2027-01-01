@@ -4892,6 +4892,27 @@ static void large_blocks_counted(void)
     JS_FreeRuntime(rt);
 }
 
+/* What compiled code hands to the interpreter when it throws has a parameter that was set to undefined. */
+static void parameter_set_to_undefined(void)
+{
+    static const char code[] =
+        "(() => { const f = a => { a = undefined; try { throw 1 } catch { return a } };"
+        " for (let k = 0; k < 20000; k++) if (f(k) !== undefined) return k; return -1 })()";
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx;
+    JSValue v;
+    int32_t at;
+
+    JS_SetJITMode(rt, 2);
+    ctx = JS_NewContext(rt);
+    v = JS_Eval(ctx, code, strlen(code), "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(v));
+    assert(JS_ToInt32(ctx, &at, v) == 0);
+    assert(at == -1);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 int main(void)
 {
     native_fields();
@@ -4984,5 +5005,6 @@ int main(void)
     collection_bound();
     deferred_collection();
     leave_runtime();
+    parameter_set_to_undefined();
     return 0;
 }
