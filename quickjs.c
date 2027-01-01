@@ -1421,6 +1421,7 @@ struct JSRuntime {
     bool gc_need_full;
     size_t gc_last_at;      /* js_gc_last_chance says no until so much is in use */
     bool gc_last;           /* all is to be collected in one stop, as soon as the registers are free: js_gc_last_chance */
+    bool gc_drop_sites;     /* see JS_RunGCWithoutSiteCaches */
     /* Set while full collections free most of the heap they walk: a young collection then only finds part of what the next full one would. */
     bool gc_young_off;
     size_t gc_full_after;
@@ -15644,8 +15645,10 @@ static void js_fnbc_gc_update(JSRuntime *rt, JSFunctionBytecode *b)
 
 #if QJS_REGVM_RECORD
 static void js_field_tpl_mark(JSRuntime *rt, struct JSFieldTpl *tp, JS_MarkFunc *mark_func);
+static void js_field_tpl_forget(JSRuntime *rt, struct JSFieldTpl *tp);
 #else
 #define js_field_tpl_mark(rt, tp, mark_func) ((void)0)
+#define js_field_tpl_forget(rt, tp) ((void)0)
 #endif
 /* Used before anything that may give b a cyclic child. */
 static void js_fnbc_gc_force_trace(JSRuntime *rt, JSFunctionBytecode *b)
@@ -22259,6 +22262,64 @@ static void gc_stat_report(void)
 
 static void js_gc_passes(JSRuntime *rt, bool young, uint64_t t0, size_t sz0);
 
+static void js_site_caches_reset(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    int i;
+
+#if QJS_REGVM
+    if (b->regvm_pic) {
+        const uint32_t n = (uint32_t)REGVM_PIC_WAYS * b->regvm_pic_count;
+        for (uint32_t j = 0; j < n; j++) {
+            js_free_shape_null(rt, b->regvm_pic_holder[n + j]);
+            b->regvm_pic_holder[n + j] = NULL;
+            if (b->regvm_pic[j].kind != REG_PIC_EMPTY)
+                regvm_pic_entry_reset(rt, &b->regvm_pic[j], &b->regvm_pic_holder[j]);
+        }
+    }
+    js_field_tpl_forget(rt, b->field_tpl);
+#elif JS_ENABLE_IC
+    if (b->ic_table) {
+        for (uint32_t j = 0; j < (uint32_t)b->ic_count * JS_IC_ENTRIES; j++)
+            ic_entry_reset(rt, &b->ic_table[j]);
+    }
+#endif
+    if (b->ctor) {
+        js_free_shape_null(rt, b->ctor->fn_shape);
+        b->ctor->fn_shape = NULL;
+        for (i = 0; i < 4; i++) {
+            js_free_shape_null(rt, b->ctor->inst_shape[i]);
+            b->ctor->inst_shape[i] = NULL;
+        }
+    }
+}
+
+/* What the sites of all functions remember of the objects they met, which keeps the prototypes of those. */
+static void js_drop_site_caches(JSRuntime *rt)
+{
+    struct list_head *el;
+    JSFunctionBytecode **all;
+    size_t n = 0, i = 0;
+
+    gco_whole(rt);
+    list_for_each(el, &rt->gc_obj_list)
+        n += JS_GC_TYPE(list_entry(el, JSGCObjectHeader, link)) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE;
+    all = n ? js_malloc_rt(rt, n * sizeof(*all)) : NULL;
+    if (!all)
+        return;
+    list_for_each(el, &rt->gc_obj_list) {
+        JSFunctionBytecode *b = (JSFunctionBytecode *)list_entry(el, JSGCObjectHeader, link);
+        if (JS_GC_TYPE(&b->header) == JS_GC_OBJ_TYPE_FUNCTION_BYTECODE) {
+            JS_REF_COUNT(b)++;      /* what a shape lets go can be the last to have a function */
+            all[i++] = b;
+        }
+    }
+    for (i = 0; i < n; i++)
+        js_site_caches_reset(rt, all[i]);
+    for (i = 0; i < n; i++)
+        JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, all[i]));
+    js_free_rt(rt, all);
+}
+
 /* Before a full collection's cycle pass, with the registers pinned and the parked values drained: the shape references of the runtime's
    caches would keep dead prototypes alive, and with them the contexts they belong to, so they are dropped. A prototype that this leaves
    without a reference is parked, and the cycle pass must not meet a parked object, so the parked values are drained again. */
@@ -22266,6 +22327,10 @@ static void js_gc_drop_look(JSRuntime *rt)
 {
     int i;
 
+    if (rt->gc_drop_sites) {
+        rt->gc_drop_sites = false;
+        js_drop_site_caches(rt);
+    }
     js_putadd_release(rt);
     if (rt->forin_shape) {
         js_free_shape(rt, rt->forin_shape);
@@ -22532,6 +22597,13 @@ void JS_RunGC(JSRuntime *rt)
         rt->malloc_gc_threshold = due;
     if (unlikely(rt->mem.target != 0 || rt->mem.out))
         js_memory_look(rt, true);
+}
+
+void JS_RunGCWithoutSiteCaches(JSRuntime *rt)
+{
+    rt->gc_drop_sites = true;
+    JS_RunGC(rt);
+    rt->gc_drop_sites = false;  /* it did not come to it */
 }
 
 /* The collection an allocation threshold or a pending request asks for: a young one while the heap has not grown past what the last full one left,
@@ -48892,6 +48964,16 @@ static void js_field_tpl_free(JSRuntime *rt, JSFieldTpl *tp)
 }
 
 /* The template's shapes are counted edges to prototype objects, so the collector must see them from the function that owns the template. */
+static void js_field_tpl_forget(JSRuntime *rt, JSFieldTpl *tp)
+{
+    if (tp == NULL)
+        return;
+    while (tp->nc > 0) {
+        tp->nc--;
+        js_free_shape(rt, tp->from[tp->nc]);
+        js_free_shape(rt, tp->to[tp->nc]);
+    }
+}
 static void js_field_tpl_mark(JSRuntime *rt, JSFieldTpl *tp, JS_MarkFunc *mark_func)
 {
     int i;
