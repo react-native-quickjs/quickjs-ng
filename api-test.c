@@ -4865,6 +4865,79 @@ static void free_overwritten(JSRuntime *rt, void *opaque, const uint8_t *buf)
     *len = 0;
 }
 
+/* While compiled functions of a file were not read yet, its text stays for them. Those that were called point into it: a copy for each would only be more,
+   also once most of the others are gone. */
+static int64_t size_with_called_functions(int called)
+{
+    enum { COUNT = 400, TEXT = 8000 };
+    char *src = malloc(COUNT * (TEXT + 100) + 100), call[200];
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSMemoryUsage stats;
+    JSValue v;
+    size_t n, len;
+    uint8_t *buf, *own;
+    int32_t sum;
+    int i;
+
+    /* one function around the others: they share the text of the file */
+    n = sprintf(src, "!function () { globalThis.all = [];");
+    for (i = 0; i < COUNT; i++) {
+        /* the last ones are in parentheses, and so compiled at once */
+        n += sprintf(src + n, "all.push(%sfunction (a) { /*", i < COUNT - 3 ? "" : "(");
+        memset(src + n, '-', TEXT);
+        n += TEXT;
+        n += sprintf(src + n, "*/ return a + %d; }%s);", i, i < COUNT - 3 ? "" : ")");
+    }
+    n += sprintf(src + n, " }(); 0");
+    v = JS_Eval(ctx, src, n, "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(v));
+    buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+    assert(buf);
+    own = malloc(len);
+    memcpy(own, buf, len);
+    js_free(ctx, buf);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    v = JS_ReadObject(ctx, own, len, JS_READ_OBJ_BYTECODE | JS_READ_OBJ_LAZY);
+    assert(!JS_IsException(v));
+    v = JS_EvalFunction(ctx, v);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    snprintf(call, sizeof(call), "{ let sum = 0; for (let i = 0; i < %d; i++) sum += all[i](1); all.splice(%d, %d); sum }", called, called, COUNT - called - 3);
+    v = eval(ctx, call);
+    assert(!JS_ToInt32(ctx, &sum, v) && sum == called + called * (called - 1) / 2);
+    JS_FreeValue(ctx, v);
+    JS_RunGC(rt);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    v = eval(ctx, "String(all[3]).length - String(all[all.length - 2]).length + all[all.length - 2](1)");
+    assert(!JS_ToInt32(ctx, &sum, v) && sum == COUNT - 1 - 2);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(own);
+    free(src);
+    return stats.malloc_size;
+}
+
+static void waiting_functions_share_text(void)
+{
+#if defined(QJS_REGVM) && QJS_REGVM /* the stack VM gives each its own text */
+    int64_t few;
+
+    size_with_called_functions(40); /* the first runtime takes more than the others */
+    few = size_with_called_functions(40);
+    assert(size_with_called_functions(100) - few < 60 * 8000 / 2);
+#else
+    size_with_called_functions(100);
+#endif
+}
+
 /* The text of a function that waits is in the buffer of the file: that is given back after the last function that needs it, not before. */
 static void waiting_functions_keep_buffer(void)
 {
@@ -5920,6 +5993,7 @@ int main(void)
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     waiting_functions_from_bytecode();
     waiting_functions_keep_buffer();
+    waiting_functions_share_text();
     module_from_bytecode();
     lazy_function_bodies();
     owned_source();

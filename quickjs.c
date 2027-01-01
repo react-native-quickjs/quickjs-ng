@@ -4239,6 +4239,9 @@ static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
 static JSLazySource *js_lazy_source_dup(JSLazySource *src);
 static void js_lazy_source_free(JSRuntime *rt, JSLazySource *src, bool unread);
+#if QJS_REGVM
+static void js_lazy_text_free(JSRuntime *rt, void *opaque, const uint8_t *buf);
+#endif
 static int js_materialize_function_body(JSContext *ctx, JSFunctionBytecode *b);
 #if JS_ENABLE_DEBUGGER
 /* Says of the functions in `b` what JS_SetQuietFunction said of its code. They can be made as late as at its first call. */
@@ -22531,6 +22534,16 @@ static void js_free_source_text(JSRuntime *rt, JSSourceText *t)
     }
 }
 
+/* Does the text stay whatever becomes of the functions that point into it? It is that of a file of which others are still to be read. */
+static bool js_text_stays(const JSSourceText *t)
+{
+#if QJS_REGVM
+    return t->free_buf == js_lazy_text_free && ((const JSLazySource *)t->free_buf_opaque)->unread > 1;
+#else
+    return false;
+#endif
+}
+
 /* A few functions of a large source keep its whole text: once copies of what they need take less than half of it, they get these. Without memory for
    a copy the function stays as it is. */
 static void js_unshare_source_texts(JSRuntime *rt)
@@ -22547,7 +22560,7 @@ static void js_unshare_source_texts(JSRuntime *rt)
             continue;
         b = (JSFunctionBytecode *)h;
         t = b->source_text;
-        if (!t || !t->sparse || !(copy = js_malloc_rt(rt, b->source_len + 1)))
+        if (!t || !t->sparse || js_text_stays(t) || !(copy = js_malloc_rt(rt, b->source_len + 1)))
             continue;
         memcpy(copy, b->source, b->source_len);
         copy[b->source_len] = '\0';
@@ -114346,8 +114359,16 @@ static JSLazySource *js_lazy_source_dup(JSLazySource *src)
 /* One of those that hold the source has read all that it needs. */
 static void js_lazy_source_read(JSRuntime *rt, JSLazySource *src)
 {
-    if (--src->unread > 0)
+    if (--src->unread > 0) {
+#if QJS_REGVM
+        JSSourceText *t = src->file_text;
+
+        /* js_unshare_source_texts passed it over so far */
+        if (src->unread == 1 && t && t->used < t->len / 2)
+            t->sparse = rt->source_text_sparse = true;
+#endif
         return;
+    }
     js_free_rt(rt, src->atom_offset);
     src->atom_offset = NULL;
 #if QJS_REGVM
