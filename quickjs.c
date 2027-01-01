@@ -24027,6 +24027,12 @@ static inline bool js_hooks_on(JSRuntime *rt, JSObject *p)
     }
     return true;
 }
+/* The host is asked for a name that the global object doesn't have. */
+#define JS_ASKS_GLOBAL_NAME(ctx, p) (unlikely((ctx)->rt->embed.global_name != NULL) && (p) == JS_VALUE_GET_OBJ((ctx)->global_obj))
+static no_inline int js_ask_global_name(JSContext *ctx, JSAtom prop)
+{
+    return ctx->rt->embed.global_name(ctx, prop);
+}
 #define JS_HOOKED(rt, p) (unlikely((p)->class_id == JS_CLASS_HOST_EXOTIC || (p)->class_id == JS_CLASS_HOST_CALLABLE_EXOTIC) && js_hooks_on(rt, p))
 #define JS_GLOBAL_HOOKED(ctx) unlikely((ctx)->global_has_hooks)
 /* The answer of the host: 0 none, 1, -1 with an exception, 2 where that is a refusal */
@@ -24042,6 +24048,8 @@ static JSValue js_embed_new_global(JSContext *ctx);
 static int js_embed_set_global(JSContext *ctx, JSAtom prop, JSValue val, int strict);
 #else
 #define JS_HOOKED(rt, p) 0
+#define JS_ASKS_GLOBAL_NAME(ctx, p) 0
+#define js_ask_global_name(ctx, prop) 0
 #define JS_GLOBAL_HOOKED(ctx) 0
 #endif
 
@@ -24735,6 +24743,7 @@ static int JS_GetOwnPropertyInternal2(JSContext *ctx, JSPropertyDescriptor *desc
     JSShapeProperty *prs;
     JSProperty *pr;
     int flags_only = (desc == NULL && pflags != NULL);
+    bool asked = false;
 
 #if QJS_EMBED
     if (JS_HOOKED(ctx->rt, p)) {
@@ -24864,6 +24873,16 @@ retry:
                                             JS_MKPTR(JS_TAG_OBJECT, p), prop);
             }
         }
+    }
+    if (!asked && JS_ASKS_GLOBAL_NAME(ctx, p)) {
+        int made;
+
+        asked = true;
+        made = js_ask_global_name(ctx, prop);
+        if (made < 0)
+            return -1;
+        if (made)
+            goto retry;
     }
     return false;
 }
@@ -46509,6 +46528,8 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
     }
     if (!js_lean_ok(k, this_obj, na, argv, p))
         return 0;
+    if (k == JS_LEAN_OBJ && JS_ASKS_GLOBAL_NAME(ctx, JS_VALUE_GET_OBJ(this_obj)))
+        return 0;       /* the host may do anything then */
     len = p->u.cfunc.length;
     if (unlikely(na < len)) {
         if (k == JS_LEAN_MAP)
@@ -117314,14 +117335,16 @@ static inline int js_has_own_atom_key(JSContext *ctx, JSValueConst obj, JSValueC
     if ((p->is_exotic && !(p->class_id == JS_CLASS_ARRAY && p->fast_array)) || !js_key_atom_known(ctx->rt, key, &atom))
         return -1;
     if (atom == JS_ATOM_NULL)
-        return 0;
+        return JS_ASKS_GLOBAL_NAME(ctx, p) ? -1 : 0;
     if (p->is_exotic && __JS_AtomIsTaggedInt(atom)) {
         uint32_t idx = __JS_AtomToUInt32(atom);
 
         /* no other place has the indexes of such an array */
         return idx < p->u.array.count && !(p->holey && js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]));
     }
-    return find_own_property(&pr, p, atom) != NULL;
+    if (find_own_property(&pr, p, atom))
+        return 1;
+    return JS_ASKS_GLOBAL_NAME(ctx, p) ? -1 : 0;
 }
 
 static JSValue js_object_hasOwnProperty(JSContext *ctx, JSValueConst this_val,

@@ -848,6 +848,11 @@ void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook)
     rt->embed.zone_name = hook;
 }
 
+void JS_SetGlobalNameHook(JSRuntime *rt, QJSGlobalNameHook *hook)
+{
+    rt->embed.global_name = hook;
+}
+
 void JS_TimeZoneChanged(JSRuntime *rt)
 {
     memset(&rt->tz_cache, 0, sizeof(rt->tz_cache));

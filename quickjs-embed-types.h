@@ -129,6 +129,7 @@ typedef struct JSEmbedRT {
     QJSCollected collected;      /* the host has not heard of it yet: count is not 0 */
     bool has_gc_hooks, in_gc_hook, in_limit_hook, in_collected_hook, has_cells;
     QJSZoneNameHook *zone_name;
+    QJSGlobalNameHook *global_name;
     int64_t external;
     size_t external_taken; /* by how much external memory has brought the next collection forward */
     int64_t buffer_bytes; /* in the stores that the engine made; malloc_size has them too */
