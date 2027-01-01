@@ -437,6 +437,39 @@ static int gcs;
 static void on_gc(JSRuntime *r, void *opaque) { gcs++; }
 static size_t on_limit(JSRuntime *r, size_t limit, void *opaque) { ++*(int *)opaque; return limit; }
 
+/* Objects in cycles that each keep much outside of the engine. */
+static int holders, most_holders;
+static void holder_finalizer(JSRuntime *r, JSValueConst o) { holders--; JS_AdjustExternalMemory(r, -(1 << 20)); }
+static JSClassDef holder_class = { "Holder", .finalizer = holder_finalizer };
+static JSClassID holder_id;
+static JSValue js_holder(JSContext *c, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    if (++holders > most_holders)
+        most_holders = holders;
+    JS_AdjustExternalMemory(JS_GetRuntime(c), 1 << 20);
+    return JS_NewObjectClass(c, holder_id);
+}
+
+static void external_memory(void)
+{
+    JSValue g = JS_GetGlobalObject(ctx);
+
+    JS_NewClassID(rt, &holder_id);
+    JS_NewClass(rt, holder_id, &holder_class);
+    JS_SetPropertyStr(ctx, g, "holder", JS_NewCFunction(ctx, js_holder, "holder", 0));
+    JS_FreeValue(ctx, g);
+    /* much else is alive, so the heap hardly grows by these */
+    RUN("globalThis.live = Array.from({ length: 300000 }, (_, i) => ({ i }));"
+        "for (let i = 0; i < 8000; i++) { const o = holder(); o.self = o; } delete globalThis.live; delete globalThis.holder; 1", "1");
+    JS_RunGC(rt);
+    CHECK(holders == 0);
+    if (getenv("QJS_GC_PIECES"))
+        return;         /* a collection in pieces does not count this memory when it decides to begin */
+    if (most_holders >= 1000)
+        printf("%d of 8000 at once\n", most_holders);
+    CHECK(most_holders < 1000);
+}
+
 static void memory(void)
 {
     QJSWeakCell cell = { 0 }, cell2 = { 0 };
@@ -1021,7 +1054,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "objects", objects }, { "functions", functions }, { "interceptors", interceptors }, { "jobs", jobs }, { "contexts", contexts },
-        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
+        { "threads", threads }, { "memory", memory }, { "external memory", external_memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
     };
     const char *only = getenv("QJS_EMBED_TEST");
     int i;

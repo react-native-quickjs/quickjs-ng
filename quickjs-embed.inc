@@ -839,6 +839,9 @@ int64_t JS_AdjustExternalMemory(JSRuntime *rt, int64_t change)
 
         rt->embed.external_taken -= back;
         *t += back;
+        /* what a collection lets go of may go only after it */
+        if (rt->embed.external < rt->embed.external_then)
+            rt->embed.external_then = rt->embed.external;
     }
     return rt->embed.external;
 }
