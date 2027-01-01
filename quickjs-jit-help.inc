@@ -4861,6 +4861,9 @@ static uint64_t JJ_CC jh_grow(JSContext *ctx, JSValue o, uint64_t idx, uint64_t 
     if (((uint32_t)idx != p->u.array.count && (how != 2 || (int32_t)idx < 0)) || p->u.array.count >= INT32_MAX ||
         !(how == 1 ? js_array_end_in_place(ctx, p) : jit_array_end(ctx, p)))
         return 0;
+    /* whether a large one that grows fits under the memory target is found out by a collection if need be */
+    if (unlikely(ctx->rt->mem.target != 0) && (uint32_t)idx >= p->u.array.u1.size && p->u.array.count >= JS_LARGE_REQUEST / sizeof(JSValue) / 2)
+        return 0;
     ctx->rt->aot_gc_hold++;             /* the caller's registers are not published */
     if ((uint32_t)idx != p->u.array.count) {
         /* past the end: whether the array stays one with holes in it is for the engine to say. The store follows, here or in the interpreter. */
