@@ -151693,7 +151693,10 @@ static bool js_debug_is_held(JSRuntime *rt, const JSDebugHeld *h)
     js_debug_walk_init(rt, &w);
     return h->eval == rt->debug_eval && h->start.it.sf == w.it.sf && h->start.it.light == w.it.light
 #if QJS_JIT
-        && h->start.act == w.act && h->start.run == w.run
+        && h->start.act == w.act
+#endif
+#if QJS_WASM
+        && h->start.run == w.run
 #endif
         ;
 }
