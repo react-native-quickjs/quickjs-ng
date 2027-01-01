@@ -1175,49 +1175,71 @@ static inline int js_u16_find(const uint16_t *s, uint32_t c, int n)
     return -1;
 }
 
+/* The first place from `i` to `end` that has `c`, and `d` at `gap` behind it, or -1. */
+static __attribute__((noinline, unused)) int js_u8_find2(const uint8_t *s, uint32_t c, uint32_t d, int gap, int i, int end)
+{
+#ifdef JS_SIMD
+    if (end - i >= 15) {
+        js_u8x16 a = (js_u8x16){ 0 } + (uint8_t)c, b = (js_u8x16){ 0 } + (uint8_t)d;
+        int k;
+
+        for (; end - i >= 15; i += 16) {
+            k = js_u8x16_first((js_u8x16)(js_u8x16_load(s + i) == a) & (js_u8x16)(js_u8x16_load(s + i + gap) == b));
+            if (k < 16)
+                return i + k;
+        }
+        if (i > end)
+            return -1;
+        /* the rest, with some of what was looked at */
+        k = js_u8x16_first((js_u8x16)(js_u8x16_load(s + end - 15) == a) & (js_u8x16)(js_u8x16_load(s + end - 15 + gap) == b));
+        return k < 16 ? end - 15 + k : -1;
+    }
+#endif
+    for (; i <= end; i++)
+        if (s[i] == c && s[i + gap] == d)
+            return i;
+    return -1;
+}
+static __attribute__((noinline, unused)) int js_u16_find2(const uint16_t *s, uint32_t c, uint32_t d, int gap, int i, int end)
+{
+#ifdef JS_SIMD
+    if (end - i >= 7) {
+        js_u16x8 a = (js_u16x8){ 0 } + (uint16_t)c, b = (js_u16x8){ 0 } + (uint16_t)d;
+        int k;
+
+        for (; end - i >= 7; i += 8) {
+            k = js_u16x8_first((js_u16x8)(js_u16x8_load(s + i) == a) & (js_u16x8)(js_u16x8_load(s + i + gap) == b));
+            if (k < 8)
+                return i + k;
+        }
+        if (i > end)
+            return -1;
+        /* the rest, with some of what was looked at */
+        k = js_u16x8_first((js_u16x8)(js_u16x8_load(s + end - 7) == a) & (js_u16x8)(js_u16x8_load(s + end - 7 + gap) == b));
+        return k < 8 ? end - 7 + k : -1;
+    }
+#endif
+    for (; i <= end; i++)
+        if (s[i] == c && s[i + gap] == d)
+            return i;
+    return -1;
+}
+
 /* The first place at or behind `i` where the `m` bytes at `p` are found in the `n` at `s`, or -1; m >= 2. The first and the last byte are looked for
    together: a place where both are right seldom is a wrong one. */
 static inline int js_u8_search(const uint8_t *s, int n, const uint8_t *p, int m, int i)
 {
-    int end = n - m;
-
-#ifdef JS_SIMD
-    js_u8x16 a = (js_u8x16){ 0 } + p[0], b = (js_u8x16){ 0 } + p[m - 1];
-
-    for (; end - i >= 15; i += 16) {
-        int k = js_u8x16_first((js_u8x16)(js_u8x16_load(s + i) == a) & (js_u8x16)(js_u8x16_load(s + i + m - 1) == b));
-
-        for (; k < 16; k++)
-            if (s[i + k] == p[0] && s[i + k + m - 1] == p[m - 1] && memcmp(s + i + k + 1, p + 1, (size_t)(m - 2)) == 0)
-                return i + k;
-    }
-#endif
-    for (; i <= end; i++)
-        if (s[i] == p[0] && s[i + m - 1] == p[m - 1] && memcmp(s + i + 1, p + 1, (size_t)(m - 2)) == 0)
-            return i;
-    return -1;
+    while ((i = js_u8_find2(s, p[0], p[m - 1], m - 1, i, n - m)) >= 0 && m > 2 && memcmp(s + i + 1, p + 1, (size_t)(m - 2)) != 0)
+        i++;
+    return i;
 }
 
 /* The same for 16-bit characters. */
 static inline int js_u16_search(const uint16_t *s, int n, const uint16_t *p, int m, int i)
 {
-    int end = n - m;
-
-#ifdef JS_SIMD
-    js_u16x8 a = (js_u16x8){ 0 } + p[0], b = (js_u16x8){ 0 } + p[m - 1];
-
-    for (; end - i >= 7; i += 8) {
-        int k = js_u16x8_first((js_u16x8)(js_u16x8_load(s + i) == a) & (js_u16x8)(js_u16x8_load(s + i + m - 1) == b));
-
-        for (; k < 8; k++)
-            if (s[i + k] == p[0] && s[i + k + m - 1] == p[m - 1] && memcmp(s + i + k + 1, p + 1, (size_t)(m - 2) * 2) == 0)
-                return i + k;
-    }
-#endif
-    for (; i <= end; i++)
-        if (s[i] == p[0] && s[i + m - 1] == p[m - 1] && memcmp(s + i + 1, p + 1, (size_t)(m - 2) * 2) == 0)
-            return i;
-    return -1;
+    while ((i = js_u16_find2(s, p[0], p[m - 1], m - 1, i, n - m)) >= 0 && m > 2 && memcmp(s + i + 1, p + 1, (size_t)(m - 2) * 2) != 0)
+        i++;
+    return i;
 }
 
 /* Scan a UTF-8 encoded buffer for content type
