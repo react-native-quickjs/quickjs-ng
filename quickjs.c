@@ -1444,6 +1444,7 @@ struct JSRuntime {
     bool gc_bounded; /* see JS_SetGCBound; or near the memory target */
     struct {                    /* quickjs-mem-target.inc */
         size_t target;          /* JS_SetMemoryTarget; 0: none */
+        size_t host_step;       /* JS_SetGCMinStep */
         size_t step;            /* the least growth between two collections, */
         size_t slack;           /* what js_gc_bound allows at least, */
         uint32_t keep;          /* the empty arenas that are kept, */
@@ -5397,6 +5398,7 @@ static bool js_embed_limit_moves(JSRuntime *rt, size_t size);
 #endif
 static void js_memory_look(JSRuntime *rt, bool ended);
 static void js_memory_marks(JSRuntime *rt);
+static void js_memory_settings(JSRuntime *rt);
 static void js_memory_stopped(JSRuntime *rt);
 static void js_memory_reserve(JSRuntime *rt);
 static void js_memory_reserve_drop(JSRuntime *rt);
@@ -7355,7 +7357,7 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
     js_embed_init(rt);
 #endif
     js_arena_init(rt);
-    rt->malloc_gc_threshold = rt->mem.step = GC_MIN_STEP;
+    rt->malloc_gc_threshold = rt->mem.step = rt->mem.host_step = GC_MIN_STEP;
     rt->mem.slack = JS_GC_BOUND_SLACK;
     rt->mem.keep = JS_ARENA_KEEP_MAX;
     rt->gc_pace_streak_cap = JS_GC_PACE_STREAK_DEFAULT;
@@ -7583,6 +7585,16 @@ void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold)
 int JS_GetGCPacingCap(JSRuntime *rt)
 {
     return rt->gc_pace_streak_cap;
+}
+
+void JS_SetGCMinStep(JSRuntime *rt, size_t bytes)
+{
+    size_t due = rt->malloc_state.malloc_size + bytes;
+
+    rt->mem.host_step = bytes;
+    js_memory_settings(rt);
+    if (rt->malloc_gc_threshold > due && rt->malloc_gc_threshold < (SIZE_MAX >> 3))
+        rt->malloc_gc_threshold = due;
 }
 
 void JS_SetGCPacingCap(JSRuntime *rt, int cap)
@@ -10140,8 +10152,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     if (!list_empty(&rt->context_list))
         js_gc_promote_all_code(rt);
 #if QJS_DRC
-    else if (rt->nursery == NULL && !rt->nursery_off)
+    else if (rt->nursery == NULL && !rt->nursery_off) {
         y_nursery_new(rt);
+        js_memory_settings(rt);
+    }
 #endif
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
@@ -22601,6 +22615,8 @@ static bool js_gc_pick_young(JSRuntime *rt)
         js_gc_young_on = js_env("QJS_NOYOUNGGC") == NULL;
     /* near the memory limit only a full one will do: what a young one leaves behind may be all that stands between the program and its end */
     if (rt->malloc_state.malloc_limit != 0 && rt->malloc_state.malloc_size > rt->malloc_state.malloc_limit / 4 * 3)
+        return false;
+    if (rt->mem.host_step < GC_MIN_STEP)
         return false;
     return js_gc_young_on && !rt->gc_young_off && !rt->gc_need_full && rt->gc_young_streak < 7 && rt->gc_full_after != 0;
 }

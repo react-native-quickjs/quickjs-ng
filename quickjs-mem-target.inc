@@ -79,13 +79,13 @@ static void js_memory_settings(JSRuntime *rt)
     size_t t = rt->mem.target;
     int s = rt->mem.stage;
 
-    rt->mem.step = GC_MIN_STEP;
-    rt->mem.keep = JS_ARENA_KEEP_MAX;
+    rt->mem.step = rt->mem.host_step;
+    rt->mem.keep = min_int64(rt->mem.host_step / JS_ARENA_SIZE, JS_ARENA_KEEP_MAX);
     rt->mem.slack = JS_GC_BOUND_SLACK;
     rt->mem.room = 0;
     if (t != 0) {
-        rt->mem.step = min_int64(max_int64(t >> 5, JS_MEM_LEAST), GC_MIN_STEP);
-        rt->mem.keep = min_int64((t >> 6 >> s) / JS_ARENA_SIZE, JS_ARENA_KEEP_MAX);
+        rt->mem.step = min_int64(max_int64(t >> 5, JS_MEM_LEAST), rt->mem.host_step);
+        rt->mem.keep = min_int64((t >> 6 >> s) / JS_ARENA_SIZE, rt->mem.keep);
         rt->mem.slack = min_int64(t >> 3, JS_GC_BOUND_SLACK);
 #if QJS_DRC
         rt->mem.room = min_int64((t >> 4 >> s) / y_chunk_sz, UINT32_MAX);

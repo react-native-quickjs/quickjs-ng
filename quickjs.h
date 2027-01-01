@@ -797,6 +797,13 @@ JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);
 JS_EXTERN void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold);
+/* How much a small heap may grow, at least, before the garbage in circles is
+   looked for again: 4 MB unless this is called. A host whose objects hold
+   memory that the engine does not see, or that has many small runtimes, can ask
+   for less. Every collection then looks at the whole heap: one that looks at the
+   new objects alone leaves out those of the host's classes. No more freed memory
+   than this is kept for new objects. */
+JS_EXTERN void JS_SetGCMinStep(JSRuntime *rt, size_t bytes);
 /* Yield-aware collection pacing. `cap` is how many consecutive unproductive
    collections may widen the trigger: each doubles the growth step, bounded to
    a fraction of the live heap, and one productive collection resets it. 0
