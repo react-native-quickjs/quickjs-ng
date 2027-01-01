@@ -4747,6 +4747,69 @@ static void native_fields(void)
     JS_FreeRuntime(rt);
 }
 
+/* A function that waits keeps the names that the functions inside it use, and which of them they assign. Read into another runtime, each is still the
+   same name: before, those that are assigned became others, and freeing them took a reference that nobody had. */
+static void waiting_functions_that_assign(void)
+{
+    static const char names[] = "[RegExp, Math, Object, Array.prototype, String.prototype].map((o) => Object.getOwnPropertyNames(o).join()).join()";
+    /* a short function is read again instead of being kept */
+    static const char pad[] = "/* a comment that is only here to make the body of this function longer than the hundred and sixty bytes from which on a "
+        "skim keeps what it found out about it, and a few more */";
+    const size_t size = 1 << 20;
+    char *src = malloc(size);
+    size_t n = snprintf(src, size, "var all = {"), len;
+    JSRuntime *rt = JS_NewRuntime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue v;
+    uint8_t *buf, *copy;
+    const char *before, *after;
+    int32_t sum;
+    int i, k;
+
+    for (i = 0; i < 400; i++) {
+        n += snprintf(src + n, size - n, "f%d() { let own%d = 0;", i, i);
+        for (k = 0; k < 6; k++)
+            n += snprintf(src + n, size - n, "function add%d() { own%d = own%d + 1 %s } add%d();", k, i, i, pad, k);
+        n += snprintf(src + n, size - n, "return own%d },", i);
+        assert(n < size);
+    }
+    n += snprintf(src + n, size - n, "}; 0");
+    v = JS_Eval(ctx, src, n, "a", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(v));
+    buf = JS_WriteObject(ctx, &len, v, JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_WAITING);
+    assert(buf);
+    copy = malloc(len);
+    memcpy(copy, buf, len);
+    js_free(ctx, buf);
+    JS_FreeValue(ctx, v);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    rt = JS_NewRuntime();
+    ctx = JS_NewContext(rt);
+    v = eval(ctx, names);
+    before = JS_ToCString(ctx, v);
+    JS_FreeValue(ctx, v);
+    v = JS_ReadObject(ctx, copy, len, JS_READ_OBJ_BYTECODE);
+    assert(!JS_IsException(v));
+    v = JS_EvalFunction(ctx, v);
+    assert(!JS_IsException(v));
+    JS_FreeValue(ctx, v);
+    v = eval(ctx, "{ let sum = 0; for (const name in all) sum += all[name](); all = null; sum }");
+    assert(!JS_IsException(v) && !JS_ToInt32(ctx, &sum, v) && sum == 2400);
+    JS_RunGC(rt);
+    v = eval(ctx, names);
+    after = JS_ToCString(ctx, v);
+    JS_FreeValue(ctx, v);
+    assert(before && after && !strcmp(before, after));
+    JS_FreeCString(ctx, before);
+    JS_FreeCString(ctx, after);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(copy);
+    free(src);
+}
+
 /* JS_WRITE_OBJ_WAITING: the functions that were not called are places in the source text of the file, and their first call gives the results, the text and
    the errors that it gives where the source was compiled. */
 static void waiting_functions_from_bytecode(void)
@@ -5944,6 +6007,7 @@ int main(void)
     write_waiting_functions(0);
     write_waiting_functions(JS_EVAL_FLAG_FOR_WRITE);
     waiting_functions_from_bytecode();
+    waiting_functions_that_assign();
     waiting_functions_keep_buffer();
     module_from_bytecode();
     lazy_function_bodies();
