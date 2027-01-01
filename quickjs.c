@@ -6680,7 +6680,8 @@ static size_t js_arena_usable_size(JSRuntime *rt, const void *ptr)
             return js_shape_mem_size(ptr);
 #endif
         } else if (unlikely(b->block_size_idx == JS_GC_BLOCK_IDX)) {
-            return js_arena_usable_size(rt, gc_block_of(ptr)) - sizeof(JSGCBlock);
+            size_t size = js_arena_usable_size(rt, gc_block_of(ptr));
+            return size != 0 ? size - sizeof(JSGCBlock) : 0;
 #if JS_ARENA_REGIONS
         } else if (b->block_size_idx == JS_BIG_IDX) {
             return big_usable(b);
@@ -42593,8 +42594,10 @@ static no_inline __exception int regvm_arith_any(JSContext *ctx, int sub, JSValu
 static inline uint32_t regvm_accum_room(JSContext *ctx, JSString *p)
 {
     if (unlikely((int32_t)p->hash_next <= 0)) {
-        size_t n = js_malloc_usable_size(ctx, p) - sizeof(*p);
+        size_t n = js_malloc_usable_size(ctx, p), have = ((size_t)p->len << p->is_wide_char) + 1 - p->is_wide_char;
 
+        /* an allocator of the program's own need not know the size: then there is room for what is there */
+        n = n >= sizeof(*p) + have ? n - sizeof(*p) : have;
         p->hash_next = n > INT32_MAX ? INT32_MAX : (uint32_t)n;
     }
     return p->hash_next;

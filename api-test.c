@@ -5454,6 +5454,30 @@ static void large_store(void)
     assert(store.live == 0);
 }
 
+static void *plain_calloc(void *opaque, size_t count, size_t size) { (void)opaque; return calloc(count, size); }
+static void *plain_malloc(void *opaque, size_t size) { (void)opaque; return malloc(size); }
+static void plain_free(void *opaque, void *ptr) { (void)opaque; free(ptr); }
+static void *plain_realloc(void *opaque, void *ptr, size_t size) { (void)opaque; return realloc(ptr, size); }
+
+/* Texts that grow in place, and much else, with an allocator that does not say how large its blocks are */
+static void blocks_of_unknown_size(void)
+{
+    static const char code[] =
+        "function grow(n, c) { let s = ''; for (let i = 0; i < n; i++) s += c + i; return s }"
+        "let bad = 0; for (let k = 0; k < 40; k++) for (const c of ['ab', '\u0416']) { const s = grow(700 * k, c); let at = 0;"
+        "  for (let i = 0; i < 700 * k; i++) { const p = c + i; if (!s.startsWith(p, at)) { bad++; break } at += p.length } if (at !== s.length) bad++ }"
+        "const all = []; for (let i = 0; i < 5000; i++) all.push({ i, t: 't' + i, a: [i, i + 1] }); for (const o of all) if (o.a[1] !== o.i + 1 || o.t !== `t${o.i}`) bad++; bad";
+    static const JSMallocFunctions mf = { plain_calloc, plain_malloc, plain_free, plain_realloc, NULL };
+    JSRuntime *rt = JS_NewRuntime2(&mf, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue r = JS_Eval(ctx, code, strlen(code), "<texts>", JS_EVAL_TYPE_GLOBAL);
+    int32_t bad = -1;
+
+    assert(JS_ToInt32(ctx, &bad, r) == 0 && bad == 0);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* Small parts of large texts, which with a memory target must not keep these */
 static void small_parts_of_texts(void)
 {
@@ -5856,6 +5880,7 @@ int main(void)
     large_objects_growing();
     large_store();
     small_parts_of_texts();
+    blocks_of_unknown_size();
     external_strings();
     names_like_using();
     native_fields();
