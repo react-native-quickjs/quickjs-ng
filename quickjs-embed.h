@@ -268,7 +268,7 @@ JS_EXTERN int JS_SetIndexSloppy(JSContext *ctx, JSValueConst obj, uint32_t index
 
 /* What the callback gets, on the C stack. */
 typedef struct QJSHostCall {
-    JSValue *implicit;     /* two slots: [0] the result, [1] new.target */
+    JSValue *implicit;     /* two slots, without counts as all: [0] the result, [1] new.target */
     JSValue *argv;         /* argv[-1] is `this` */
     uint64_t argc;
     void *host_state;      /* the QJSHostState */
