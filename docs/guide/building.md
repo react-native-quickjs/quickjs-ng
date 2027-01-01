@@ -135,7 +135,7 @@ Pass options as `-DOPTION=VALUE`. Most `ON`/`OFF` options can also be set with a
 
 | Option | Default | Description |
 |---|---|---|
-| `QJS_EMBED` | `OFF` | Enable the deep embedding interface in `quickjs-embed.h` (requires Clang and a 64-bit target; turns on `QJS_REGVM` and `QJS_NAN_BOXING64`). |
+| `QJS_EMBED` | `OFF` | Enable the deep embedding interface in `quickjs-embed.h` (requires Clang; turns on `QJS_REGVM` and `QJS_NAN_BOXING64` on 64-bit targets unless `QJS_REGVM` is `OFF`). |
 | `BUILD_SHARED_LIBS` | `OFF` | Build `libqjs` as a shared library instead of a static archive. |
 | `QJS_BUILD_LIBC` | `OFF` | Compile `quickjs-libc.c` (`qjs:std`, `qjs:os`, `qjs:bjson`) directly into `libqjs` rather than as a separate `qjs-libc` target. |
 | `QJS_DISABLE_PARSER` | `OFF` | Compile out the JS source parser for minimal bytecode-only embeddings. |

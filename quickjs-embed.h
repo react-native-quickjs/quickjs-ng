@@ -24,8 +24,9 @@
  * counting them, objects whose memory it lays out itself, functions that are called without a wrapper, property hooks, scripts and modules known
  * by identity, queues of jobs, weak references with a notice, and the state of the collector.
  *
- * The functions are there in builds with QJS_EMBED (CMake: -DQJS_EMBED=ON), which needs the register VM (QJS_REGVM) and NaN boxed values
- * (QJS_NAN_BOXING64). Without it nothing of this is compiled.
+ * The functions are there in builds with QJS_EMBED (CMake: -DQJS_EMBED=ON). Without it nothing of this is compiled. It is made for the register VM
+ * (QJS_REGVM) and NaN boxed values (QJS_NAN_BOXING64); with the stack VM, also of 32 bits, a CallSite does not know `this`, interceptors
+ * are not asked for a property that the object has itself, and a JSValue may be larger than a word.
  *
  * Ownership is that of quickjs.h: a JSValue parameter is consumed, a JSValueConst is borrowed, a returned JSValue belongs to the caller. "Out"
  * pointers of type JSValue * receive owned values. Unless it says otherwise, a function may allocate, and so is a safepoint, where the engine may
@@ -49,7 +50,11 @@ extern "C" {
 /* True for values behind which there is counted memory. */
 static inline bool qjs_is_counted(JSValueConst v)
 {
+#if QJS_NAN_BOXING64
     return (uint32_t)((uint64_t)v >> 48) < 7;
+#else
+    return JS_VALUE_HAS_REF_COUNT(v);
+#endif
 }
 /* Parks a value whose count just reached zero as far as its word says. Not a safepoint. */
 JS_EXTERN void JS_CountReachedZero(JSRuntime *rt, JSValue v);
@@ -68,8 +73,10 @@ static inline void qjs_uncount(JSRuntime *rt, JSValue v)
         /* the count is the word before the block */
 #if defined(QJS_HEAD8) && QJS_HEAD8
         int16_t *count = (int16_t *)(uintptr_t)((uint64_t)v & 0xffffffffffffULL) - 2;
-#else
+#elif QJS_NAN_BOXING64
         int32_t *count = (int32_t *)(uintptr_t)((uint64_t)v & 0xffffffffffffULL) - 1;
+#else
+        int32_t *count = (int32_t *)JS_VALUE_GET_PTR(v) - 1;
 #endif
 
         if (--*count == 0)
@@ -122,6 +129,10 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
 #define QJS_SHAPE_CLASS_ID_OFFSET 34
 #define QJS_OBJECT_DATA_OFFSET 0
 #define QJS_OBJECT_SIZE 24
+#elif UINTPTR_MAX > UINT32_MAX
+#define QJS_OBJECT_CLASS_ID_OFFSET 2
+#define QJS_OBJECT_DATA_OFFSET 16
+#define QJS_OBJECT_SIZE 40
 #else
 #define QJS_OBJECT_CLASS_ID_OFFSET 2
 #define QJS_OBJECT_DATA_OFFSET 16
@@ -130,7 +141,11 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
 
 static inline bool qjs_is_object(JSValueConst v)
 {
+#if QJS_NAN_BOXING64
     return ((uint64_t)v >> 48) == 0;
+#else
+    return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT;
+#endif
 }
 static inline unsigned qjs_class_id(JSValueConst obj)
 {
@@ -139,7 +154,7 @@ static inline unsigned qjs_class_id(JSValueConst obj)
 
     return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
 #else
-    return *(const uint16_t *)((const char *)(uintptr_t)obj + QJS_OBJECT_CLASS_ID_OFFSET);
+    return *(const uint16_t *)((const char *)JS_VALUE_GET_PTR(obj) + QJS_OBJECT_CLASS_ID_OFFSET);
 #endif
 }
 /* An object with internal fields. */
@@ -177,6 +192,7 @@ typedef struct QJSHostTemplate {
      + 24 ...                     fields 2 and up
      then                         const QJSHostTemplate *
      then, with n_fields > 8      value bits of all fields, one word per 64
+   A field takes as much as a JSValue: the offsets are those of one word.
    All fields start as undefined with their value bit clear. A field whose bit
    is set holds a counted value that the collector marks. At most 255 fields.
    The object is never in the nursery, so its address does not change. */
@@ -189,9 +205,9 @@ JS_EXTERN void JS_SetHostFieldPointer(JSContext *ctx, JSValueConst obj, int i,
                                       void *p);
 static inline const QJSHostTemplate *qjs_host_template(JSValueConst obj)
 {
-    const char *data = (const char *)(uintptr_t)obj + QJS_OBJECT_DATA_OFFSET;
+    const char *data = (const char *)JS_VALUE_GET_PTR(obj) + QJS_OBJECT_DATA_OFFSET;
     unsigned n = (unsigned)(*(const uint64_t *)data & 0xff);
-    return *(const QJSHostTemplate *const *)(data + 24 + 8 * (n > 2 ? n - 2 : 0));
+    return *(const QJSHostTemplate *const *)(data + 8 + sizeof(JSValue) * (n > 2 ? n : 2));
 }
 
 /* A QJS_CLASS_HOST_DATA object: data word 0 is `payload`, words 1 and 2 are the
@@ -421,10 +437,10 @@ JS_EXTERN JSValue JS_InternString(JSContext *ctx, JSValue str);
 /* The atom that a string or a symbol is, borrowed, or 0 if it is none. */
 static inline JSAtom qjs_atom_of(JSValueConst v)
 {
-    const uint32_t *w = (const uint32_t *)(uintptr_t)((uint64_t)v & 0xffffffffffffULL);
-    unsigned tag = (unsigned)((uint64_t)v >> 48);
+    const uint32_t *w = (const uint32_t *)JS_VALUE_GET_PTR(v);
+    int tag = JS_VALUE_GET_TAG(v);
 
-    if (tag != 4 && tag != 5)
+    if (tag != JS_TAG_STRING && tag != JS_TAG_SYMBOL)
         return 0;
     switch (w[1] >> 30) {
     case 0: return 0;

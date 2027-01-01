@@ -742,6 +742,8 @@ function addItem() { \
     ret_test = eval(ctx, test_code);
     assert(!JS_IsException(ret_test));
     /* in a build for hosts, what the last call left can wait for a second collection */
+    /* twice: what the last call left can wait for the second collection */
+    JS_RunGC(rt);
     JS_RunGC(rt);
     if (QJS_EMBED)
         JS_RunGC(rt);
@@ -754,6 +756,7 @@ function addItem() { \
         JS_RunGC(rt);
         if (QJS_EMBED)
             JS_RunGC(rt);
+        JS_RunGC(rt);
         JSMemoryUsage memory_usage2;
         JS_ComputeMemoryUsage(rt, &memory_usage2);
 

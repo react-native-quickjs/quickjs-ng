@@ -1342,7 +1342,7 @@ static int table_kind(W *w, uint32_t tab, uint32_t ty)
     if (!m->seen || !LIVE(w) || tab < m->nimpt || t->shared || t->changed || t->filled)
         return TK_ANY;
     if (tab == 0 && w->c->known == NULL)
-        w->c->known = calloc(m->ntypes, 1);
+        w->c->known = jw_calloc(m->ntypes, 1);
     if (tab == 0 && w->c->known != NULL && w->c->known[ty] != 0)
         return w->c->known[ty] - 1;
     for (i = 0; i < m->nelems && r != TK_ANY; i++) {

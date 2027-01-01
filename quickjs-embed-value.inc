@@ -492,8 +492,11 @@ static int js_native_data_flags(JSObject *getter)
 static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int writable)
 {
     JSValue vals[JS_ND_COUNT], getter, setter = JS_UNDEFINED;
+#if QJS_NAN_BOXING64
     JSGetSet *gs = NULL;
+#endif
     JSProperty *pr;
+    bool made = false;
 
     find_own_property(&pr, p, prop);
     memcpy(vals, JS_PR_GS(pr).getter->u.c_function_data_record->data, sizeof(vals));
@@ -502,10 +505,12 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
     if (!JS_IsException(getter) && writable)
         setter = JS_NewCFunctionData(ctx, js_native_data_set, 1, 0, JS_ND_COUNT, vc(vals));
     if (!JS_IsException(getter) && !JS_IsException(setter))
-        gs = js_getset_new(ctx);
-    if (gs) {
-        gs->getter = JS_VALUE_GET_OBJ(js_dup(getter));
-        gs->setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
+#if QJS_NAN_BOXING64
+        made = (gs = js_getset_new(ctx)) != NULL;
+#else
+        made = true;
+#endif
+    if (made) {
         /* the shape stays as it is, so whoever recorded one of the functions is told here */
         if (JO_W(p)->gv_watched) {
             js_gv_obj_changes(ctx->rt, p, prop);
@@ -513,14 +518,18 @@ static int js_native_data_writable(JSContext *ctx, JSObject *p, JSAtom prop, int
         }
         find_own_property(&pr, p, prop);
         js_prop_free_getset(ctx->rt, pr);
+#if QJS_NAN_BOXING64
         pr->u.getset = gs;
+#endif
+        JS_PR_GS(pr).getter = JS_VALUE_GET_OBJ(js_dup(getter));
+        JS_PR_GS(pr).setter = writable ? JS_VALUE_GET_OBJ(js_dup(setter)) : NULL;
         if (JO_W(p)->is_prototype) {
             ic_watchpoint_bump(ctx->rt);
         }
     }
     JS_FreeValue(ctx, getter);
     JS_FreeValue(ctx, setter);
-    return gs ? 0 : -1;
+    return made ? 0 : -1;
 }
 
 /* A definition of `prop`, which JS_DefineNativeDataProperty made. To a program it is data whose value the host keeps: what the definition leaves out

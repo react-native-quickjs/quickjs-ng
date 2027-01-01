@@ -22,7 +22,7 @@ The register VM, the JIT, ahead-of-time compilation and WebAssembly run on 64-bi
 - **Register VM & JIT (`-DQJS_JIT=ON`):** Clang with the attributes `musttail` and `preserve_none`, for **x86-64** or **arm64**. That is Clang 19.1 or later, the Android NDK r29 or later, or a recent Xcode.
   - On **Windows**, use Clang with the GNU-style driver (`-DCMAKE_C_COMPILER=clang`). `clang-cl` and `cl.exe` are not supported for JIT builds.
   - On **Apple device targets (iOS/tvOS/watchOS/visionOS)**, combine `-DQJS_JIT=ON` with `-DQJS_JIT_AHEAD=ON`; apps cannot map writable+executable pages on-device.
-- **Deep embedding (`-DQJS_EMBED=ON`):** The same Clang, on a **64-bit** target.
+- **Deep embedding (`-DQJS_EMBED=ON`):** The same Clang. On a **32-bit** target, or with `-DQJS_REGVM=OFF`, it runs on the stack VM.
 - **Optional modules:** `QJS_INTL` needs a **C++20** compiler, and **Node.js** while building. `QJS_BUILD_TEXT_ENCODING` needs C++17. `modules/cdp` and `modules/napi` are plain C; only their tests are C++.
 
 ## Feature notes by platform

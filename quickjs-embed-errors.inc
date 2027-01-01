@@ -218,6 +218,16 @@ static void js_drop_thrown_sites(JSRuntime *rt)
 
 /* ---- the walk ---- */
 
+/* The size of the instruction at `pc` */
+static int js_code_step(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
+{
+#if QJS_REGVM
+    return regvm_rop_wsize(rt->regvm_rop_info, b->regvm_code[pc]);
+#else
+    return short_opcode_info(b->byte_code_buf[pc]).size;
+#endif
+}
+
 /* The bytecode that the frame runs, and where in it */
 static JSFunctionBytecode *js_frame_code(const JSRegBtFrame *f, int *pc)
 {
@@ -507,7 +517,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
         b = js_frame_code(&wait[i], &pc);
         /* it stands at the call, and waits at the `await` behind that */
         if (b && pc >= 0)
-            pc += regvm_rop_wsize(rt->regvm_rop_info, b->regvm_code[pc]);
+            pc += js_code_step(rt, b, pc);
         if (count < limit)
             js_site_waits(ctx, js_site_async(&esd->sites[count++], -1, NULL), wait[i].func, wait[i].receiver, b, pc);
         promise = b ? js_frame_promise(wait[i].sf, b) : NULL;
@@ -524,7 +534,7 @@ static JSErrorStackData *js_capture_sites(JSContext *ctx, int limit, JSValueCons
             const JSStackFrame *sf = &w.state->frame;
 
             b = js_code_of(sf->cur_func);
-            pc = b && sf->cur_pc && sf->cur_pc >= b->regvm_code && sf->cur_pc < b->regvm_code + b->regvm_len ? (int)(sf->cur_pc - b->regvm_code) : -1;
+            pc = b ? js_code_offset(b, sf->cur_pc) : -1;
             js_site_waits(ctx, s, sf->cur_func, w.state->this_val, b, pc);
         }
     }
@@ -1783,7 +1793,7 @@ static bool js_is_throw_at(JSRuntime *rt, const JSFunctionBytecode *b, int at);
 /* The same as the text says, for code that has none: not the end of a `finally` */
 static bool js_place_of_throw(JSRuntime *rt, const JSFunctionBytecode *b, int pc)
 {
-#if JS_ENABLE_DEBUGGER
+#if JS_ENABLE_DEBUGGER && QJS_REGVM
     return b->regvm_code != NULL && pc < b->regvm_len && js_is_throw_at(rt, b, pc);
 #else
     return false;

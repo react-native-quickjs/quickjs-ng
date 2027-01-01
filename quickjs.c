@@ -23514,7 +23514,7 @@ static bool js_has_error_stack(JSObject *p)
     JSShapeProperty *prs = find_own_property(&pr, p, JS_ATOM_stack);
     JSObject *f;
 
-    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || !(f = pr->u.getset->getter))
+    if (!prs || (prs->flags & JS_PROP_TMASK) != JS_PROP_GETSET || !(f = JS_PR_GS(pr).getter))
         return false;
     return JS_CLASS(f) == JS_CLASS_C_FUNCTION && f->u.cfunc.c_function.getter == js_error_get_stack;
 }
@@ -23879,9 +23879,13 @@ static int js_bt_fill(JSRuntime *rt, JSRegBtFrame *bt, int max, bool wasm)
         bt[nb].bc = NULL;
         bt[nb].func = sf->cur_func;
         bt[nb].cur_pc = sf->cur_pc;
-        bt[nb].rpc = fb ? regvm_frame_pc(rt, sf, fb) : -1;
+        bt[nb].rpc = fb && sf->cur_pc ? (int)(sf->cur_pc - fb->byte_code_buf - 1) : -1;
         bt[nb].sf = sf;
         bt[nb].is_constructor = sf->is_constructor;
+#if QJS_EMBED
+        bt[nb].receiver = JS_UNINITIALIZED;
+        bt[nb].receiver_shape = NULL;
+#endif
         nb++;
     }
     return nb;
@@ -106548,6 +106552,26 @@ static bool js_eval_scope_has_lexical(const JSFunctionDef *fd, JSAtom name)
 
 /* func_name must be JS_ATOM_NULL for JS_PARSE_FUNC_STATEMENT and
    JS_PARSE_FUNC_EXPR, JS_PARSE_FUNC_ARROW and JS_PARSE_FUNC_VAR */
+#if (QJS_REGVM || QJS_EMBED) && !defined(QJS_DISABLE_PARSER)
+/* A function that is called where it stands, `(function () {...})()` or `!function () {...}()`, is parsed at once. */
+static bool js_called_at_once(const JSParseState *s, const uint8_t *p)
+{
+    int c;
+
+    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
+        p--;
+    if (p == s->buf_start)
+        return false;
+    c = *--p;
+    if (c != '(')
+        return c == '!' || c == '~' || c == '+' || c == '-';
+    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
+        p--;
+    /* else it is an argument */
+    return p == s->buf_start || !(lre_js_is_ident_next(p[-1]) || p[-1] == ')' || p[-1] == ']' || p[-1] >= 0x80);
+}
+#endif
+
 #if QJS_REGVM && !defined(QJS_DISABLE_PARSER)
 #include "quickjs-skim.inc"
 
@@ -106605,24 +106629,6 @@ static void js_drop_params_code(JSContext *ctx, JSFunctionDef *fd)
     fd->has_parameter_expressions = false;
     for (i = 0; i < fd->tdz_name_count; i++)
         fd->tdz_names[i].scope = 0; /* none is of the function itself */
-}
-
-/* A function that is called where it stands, `(function () {...})()` or `!function () {...}()`, is parsed at once. */
-static bool js_called_at_once(const JSParseState *s, const uint8_t *p)
-{
-    int c;
-
-    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
-        p--;
-    if (p == s->buf_start)
-        return false;
-    c = *--p;
-    if (c != '(')
-        return c == '!' || c == '~' || c == '+' || c == '-';
-    while (p > s->buf_start && (p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t' || p[-1] == '\r'))
-        p--;
-    /* else it is an argument */
-    return p == s->buf_start || !(lre_js_is_ident_next(p[-1]) || p[-1] == ')' || p[-1] == ']' || p[-1] >= 0x80);
 }
 
 /* Skims the function if it can wait: returns 1 with the token at its last '}', 0 if it has to be parsed. */

@@ -45,7 +45,7 @@ static uint32_t rnd(uint32_t n)
 }
 
 /* Field 0 of a host object, read as the host does it: from the memory. */
-static uintptr_t field0(JSValueConst o) { return *(uintptr_t *)((char *)(uintptr_t)o + QJS_OBJECT_DATA_OFFSET + 8); }
+static uintptr_t field0(JSValueConst o) { return *(uintptr_t *)((char *)JS_VALUE_GET_PTR(o) + QJS_OBJECT_DATA_OFFSET + 8); }
 static uintptr_t mark_of(int id) { return ((uintptr_t)id + 1) << 4; }
 
 /* ---- the memory of cells ---- */
@@ -529,7 +529,11 @@ int main(int argc, char **argv)
         { "reads", reads }, { "reads with hooks", reads_with_hooks }, { "takes back", takes_back }, { "hook drops", hook_drops },
         { "hook takes", hook_takes }, { "nothing found", nothing_found },
     };
+#if QJS_REGVM
     static const int ways[] = { 0, 1000, 100, 20 };
+#else
+    static const int ways[] = { 0 };    /* the stack VM has no pieces */
+#endif
     size_t i, w;
 
     setvbuf(stdout, NULL, _IOLBF, 0);   /* what was found is printed before a crash */

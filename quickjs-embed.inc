@@ -10,9 +10,9 @@ _Static_assert(offsetof(JSObject, class_id_) == QJS_OBJECT_CLASS_ID_OFFSET, "qui
 #endif
 _Static_assert(offsetof(JSObject, u) == QJS_OBJECT_DATA_OFFSET &&
                sizeof(JSObject) == QJS_OBJECT_SIZE, "quickjs-embed.h says where the parts of an object are");
-_Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == 4 && JS_TAG_OBJECT == 0 && JS_TAG_STRING == 4 &&
-               JS_TAG_SYMBOL == 5 && JS_TAG_INT == 7, "quickjs-embed.h reads values and their counts");
-_Static_assert(offsetof(JSString, hash_next) == 8 && offsetof(JSString, atom_index) == 16 && JS_ATOM_TYPE_SYMBOL == 3, "quickjs-embed.h reads the atom of a string");
+_Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == 4 && (!QJS_NAN_BOXING64 || (JS_TAG_OBJECT == 0 && JS_TAG_INT == 7)),
+               "quickjs-embed.h reads values and their counts");
+_Static_assert(offsetof(JSString, hash_next) == 8 && offsetof(JSString, atom_index) == 12 + 4 * (sizeof(void *) == 8) && JS_ATOM_TYPE_SYMBOL == 3, "quickjs-embed.h reads the atom of a string");
 
 /* ---- the state that host and engine share ---- */
 
@@ -167,7 +167,8 @@ static inline const QJSHostTemplate **js_host_template_slot(JSObject *p)
 
 static inline uint64_t *js_host_value_bits(JSObject *p)
 {
-    return (uint64_t *)(js_host_template_slot(p) + 1);
+    /* a word behind the start of the template, which can be shorter than one */
+    return (uint64_t *)js_host_template_slot(p) + 1;
 }
 
 static inline bool js_host_field_counted(JSObject *p, unsigned i)
@@ -225,6 +226,12 @@ void JS_SetHostHooks(JSRuntime *rt, const QJSHostHooks *hooks)
     rt->embed.hooks = hooks;
 }
 
+/* The words of a host object with `n` fields: the info, at least two fields, the template and, for many, the value bits */
+static inline unsigned js_host_words(unsigned n)
+{
+    return 2 + (n > 2 ? n : 2) * (sizeof(JSValue) / sizeof(uint64_t)) + (n > 8 ? (n + 63) / 64 : 0);
+}
+
 /* An object of a class of the host with `words` words of class data and room for the first properties in one block. */
 static JSObject *js_new_host_block(JSContext *ctx, JSClassID class_id, unsigned words, JSValueConst proto, bool own_shape)
 {
@@ -268,7 +275,7 @@ JSValue JS_NewHostObject(JSContext *ctx, const QJSHostTemplate *t, JSValueConst 
     if (t->n_fields < 0 || n > 255)
         return JS_ThrowRangeError(ctx, "too many internal fields");
     p = js_new_host_block(ctx, t->call != NULL ? exotic ? JS_CLASS_HOST_CALLABLE_EXOTIC : JS_CLASS_HOST_CALLABLE : exotic ? JS_CLASS_HOST_EXOTIC : JS_CLASS_HOST,
-                          4 + more + (n > 8 ? (n + 63) / 64 : 0), proto, exotic);
+                          js_host_words(n), proto, exotic);
     if (!p)
         return JS_EXCEPTION;
     JO_W(p)->is_exotic = exotic;
@@ -313,7 +320,11 @@ void JS_SetHostFieldValue(JSContext *ctx, JSValueConst obj, int i, JSValue v)
 
 void JS_SetHostFieldPointer(JSContext *ctx, JSValueConst obj, int i, void *ptr)
 {
+    #if QJS_NAN_BOXING64
     js_host_put_field(ctx, obj, i, (JSValue)(uintptr_t)ptr, false);
+#else
+    js_host_put_field(ctx, obj, i, JS_MKPTR(JS_TAG_UNDEFINED, ptr), false);
+#endif
 }
 
 /* Whether the host object `p` was made from the template `t` or one that inherits from it. */

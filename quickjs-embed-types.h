@@ -3,10 +3,6 @@
  */
 #include "quickjs-embed.h"
 
-#if !QJS_REGVM || !QJS_NAN_BOXING64
-#error QJS_EMBED needs the register VM and NaN boxed values
-#endif
-
 /* Where something is in the code. The line and column are looked up in `bc` when they are needed, or are here. */
 typedef struct JSThrowPlace {
     struct JSFunctionBytecode *bc; /* counted, or NULL */
