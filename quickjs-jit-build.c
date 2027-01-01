@@ -1823,8 +1823,8 @@ static uint32_t snap_level(JB *jb, Inst *in, uint32_t pc, uint32_t cur_pc, int s
         /* the call's result replaces it, unless the call throws and a handler looks at the old value */
         if ((int)i == skip && !(sc->hlive != NULL && (sc->hlive[i >> 6] >> (i & 63) & 1)))
             continue;
-        /* a new frame starts with undefined everywhere; the one the code runs on has old values */
-        if (env_is_undef(jb, in->env[i]) && (in->parent != NULL || jb->run == JN_NONE))
+        /* a new frame starts with undefined everywhere, but for the arguments of the function itself; the one the code runs on has old values */
+        if (env_is_undef(jb, in->env[i]) && (in->parent != NULL || (jb->run == JN_NONE && i < nrv)))
             continue;
         if (!in->bare && i >= in->fn->nregs && i < nrv && in->fn->varmem != NULL && in->fn->varmem[i - in->fn->nregs])
             continue;                       /* already in the frame */
