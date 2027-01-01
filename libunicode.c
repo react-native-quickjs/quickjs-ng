@@ -1034,7 +1034,7 @@ static bool sort_cc(int *buf, int len, NormStop *ns)
     int i, j, k, cc, cc1, start, ch1;
 
     for(i = 0; i < len; i++) {
-        if (norm_stop(ns, 1))
+        if ((i & 4095) == 4095 && norm_stop(ns, 4096))
             return true;
         cc = unicode_get_cc(buf[i]);
         if (cc != 0) {
@@ -1183,7 +1183,7 @@ int unicode_normalize(uint32_t **pdst, const uint32_t *src, int src_len,
             last_cc = 256;
             starter_pos--;
         }
-        if (norm_stop(&ns, out_len - starter_pos))
+        if (out_len - starter_pos > 16 && norm_stop(&ns, out_len - starter_pos))
             goto stopped;
         if (starter_pos >= 0 &&
             (p = compose_pair(buf[starter_pos], buf[i])) != 0) {

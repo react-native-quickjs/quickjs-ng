@@ -7085,9 +7085,10 @@ static inline __exception int js_work(JSContext *ctx, size_t n)
 }
 
 /* For a loop whose turns have a number, which has to be in a register anyway: most of them cost no access to memory. */
+static no_inline __exception int js_work_turns(JSContext *ctx) { return js_work(ctx, 1024); }
 static inline __exception int js_work_turn(JSContext *ctx, uint64_t i)
 {
-    return unlikely((i & 1023) == 1023) ? js_work(ctx, 1024) : 0;
+    return unlikely((i & 1023) == 1023) ? js_work_turns(ctx) : 0;
 }
 
 /* For a loop over a text whose turns are too short to count each: `k` is where it is, `*next` where to count again, 0 at first. */
@@ -8170,16 +8171,27 @@ static no_inline void js_throw_no_memory(JSContext *ctx, size_t size)
         JS_ThrowRangeError(ctx, "out of memory");
 }
 
-static JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
+/* A long one: its bytes are counted as work. */
+static no_inline JSString *js_alloc_string_long(JSContext *ctx, int max_len, int is_wide_char)
 {
     JSString *p;
-    if (unlikely(max_len >= 1 << 13))
-        js_worked_block(ctx, (size_t)max_len << is_wide_char);
+
+    js_worked_block(ctx, (size_t)max_len << is_wide_char);
     p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
-    if (unlikely(!p)) {
+    if (unlikely(!p))
         js_throw_no_memory(ctx, (size_t)max_len << is_wide_char);
-        return NULL;
-    }
+    return p;
+}
+
+static inline JSString *js_alloc_string(JSContext *ctx, int max_len, int is_wide_char)
+{
+    JSString *p;
+
+    if (unlikely(max_len >= 1 << 13))
+        return js_alloc_string_long(ctx, max_len, is_wide_char);
+    p = js_alloc_string_rt(ctx->rt, max_len, is_wide_char);
+    if (unlikely(!p))
+        js_throw_no_memory(ctx, (size_t)max_len << is_wide_char);
     return p;
 }
 
@@ -124781,17 +124793,13 @@ static int string_indexof_char(JSString *p, int c, int from)
     return -1;
 }
 
-/* -1: it is not there. -2: there is an exception, the program is to stop: with a long text to find, each place can take as long as the text is. */
-static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
+/* string_indexof for a long text to find, where each place can take as long as that is, and for texts of two kinds. */
+static no_inline int string_indexof_slow(JSContext *ctx, JSString *p1, JSString *p2, int from)
 {
-    /* assuming 0 <= from <= p1->len */
     int c, i, j, len1 = p1->len, len2 = p2->len, places, n;
-    if (len2 == 0)
-        return from;
-    if (len2 >= 2 && p1->is_wide_char == p2->is_wide_char) {
-        if (likely(len2 < 64))
-            return p1->is_wide_char ? js_u16_search(str16(p1), len1, str16(p2), len2, from) : js_u8_search(str8(p1), len1, str8(p2), len2, from);
-        places = max_int(64, (1 << 24) / len2);
+
+    if (p1->is_wide_char == p2->is_wide_char && len2 >= 2) {
+        places = max_int(4096, (1 << 24) / len2);
         for (i = from; i + len2 <= len1; i += places) {
             n = len1 - len2 - i < places ? len1 : i + places + len2 - 1;
             j = p1->is_wide_char ? js_u16_search(str16(p1), n, str16(p2), len2, i) : js_u8_search(str8(p1), n, str8(p2), len2, i);
@@ -124806,12 +124814,28 @@ static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
         j = string_indexof_char(p1, c, i);
         if (j < 0 || j + len2 > len1)
             break;
-        if (len2 > 64 && js_work(ctx, len2 >> 4))
+        if (len2 > 64 && len1 >= 1 << 12 && js_work(ctx, len2 >> 4))
             return -2;
         if (!string_cmp(p1, p2, j + 1, 1, len2 - 1))
             return j;
     }
     return -1;
+}
+
+/* -1: it is not there. -2: there is an exception, the program is to stop; not with less than JS_SHORT_FIND characters to find, nor in less than 4096. */
+#define JS_SHORT_FIND 64
+static int string_indexof(JSContext *ctx, JSString *p1, JSString *p2, int from)
+{
+    /* assuming 0 <= from <= p1->len */
+    int len1 = p1->len, len2 = p2->len;
+
+    if (len2 == 0)
+        return from;
+    if (likely(len2 >= 2 && len2 < JS_SHORT_FIND && p1->is_wide_char == p2->is_wide_char))
+        return p1->is_wide_char ? js_u16_search(str16(p1), len1, str16(p2), len2, from) : js_u8_search(str8(p1), len1, str8(p2), len2, from);
+    if (len2 == 1)
+        return string_indexof_char(p1, string_get(p2, 0), from);
+    return string_indexof_slow(ctx, p1, p2, from);
 }
 
 static int64_t string_advance_index(JSString *p, int64_t index, bool unicode)
@@ -124919,9 +124943,11 @@ static JSValue js_string_indexOf(JSContext *ctx, JSValueConst this_val,
             ret = string_indexof_char(p, string_get(p1, 0), pos);
         else
             ret = p1->len <= p->len - pos ? string_indexof(ctx, p, p1, pos) : -1;
-        if (ret < -1)
-            return JS_EXCEPTION;
-        js_worked_pass(ctx, ((ret < 0 ? p->len : ret) - pos) >> 3);
+        if (unlikely(p->len >= 1 << 12)) {      /* a shorter one is no work to speak of, and has no exception of a search */
+            if (ret < -1)
+                return JS_EXCEPTION;
+            js_worked_pass(ctx, ((ret < 0 ? p->len : ret) - pos) >> 3);
+        }
         return js_int32(ret);
     }
     if (!lastIndexOf && js_large_away(this_val))
