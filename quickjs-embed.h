@@ -815,6 +815,11 @@ JS_EXTERN size_t JS_GetBufferBytes(JSRuntime *rt);
    `out` and returns its length, 0 for none. */
 typedef size_t QJSZoneNameHook(double ms, char *out, size_t size);
 JS_EXTERN void JS_SetZoneNameHook(JSRuntime *rt, QJSZoneNameHook *hook);
+/* For a host that makes some of the global object's properties only when they are needed: called when a program asks whether the global object has an
+   own property (hasOwnProperty, getOwnPropertyDescriptor and the like) that it doesn't have. It may define that one and return 1; else 0, or -1 with an
+   exception. Lists of all properties don't ask. */
+typedef int QJSGlobalNameHook(JSContext *ctx, JSAtom name);
+JS_EXTERN void JS_SetGlobalNameHook(JSRuntime *rt, QJSGlobalNameHook *hook);
 /* The local time zone is another one now. */
 JS_EXTERN void JS_TimeZoneChanged(JSRuntime *rt);
 /* Gives spare nursery chunks and free pages back. Empty JS stack. The program pays for each page again when it uses it the next time: call this when the

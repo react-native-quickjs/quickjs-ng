@@ -1024,11 +1024,42 @@ static void awaited(void)
     RUN("one.find((x) => x.includes('later') && x.includes('nested'))", "Error: later\n    at " STACK_VM("Object.throwsLater", "throwsLater") " (<anonymous>)\n    at async nested (<anonymous>)\n    at async Array.way (<anonymous>)");
 }
 
+static int names_asked;
+static int name_hook(JSContext *c, JSAtom name)
+{
+    const char *s = JS_AtomToCString(c, name);
+    bool late = s && !strcmp(s, "Late");
+
+    names_asked++;
+    JS_FreeCString(c, s);
+    if (s && !late)
+        return 0;
+    JSValue global = JS_GetGlobalObject(c);
+    int r = s ? JS_DefinePropertyValueStr(c, global, "Late", JS_NewInt32(c, 7), JS_PROP_C_W_E) : -1;
+    JS_FreeValue(c, global);
+    return r;
+}
+static void global_names(void)
+{
+    JS_SetGlobalNameHook(rt, name_hook);
+    RUN("var g = globalThis, r = []; for (let i = 0; i < 300; i++) r.push(g.hasOwnProperty('Never')); String(r.includes(true))", "false");
+    CHECK(names_asked == 300);
+    RUN("({}).hasOwnProperty('Late')", "false");
+    CHECK(names_asked == 300);
+    RUN("g.hasOwnProperty('Late')", "true");
+    RUN("delete g.Late; Object.hasOwn(g, 'Late')", "true");
+    RUN("delete g.Late; Object.getOwnPropertyDescriptor(g, 'Late').value", "7");
+    RUN("delete g.Late; g.propertyIsEnumerable('Late')", "true");
+    RUN("g.Late", "7");
+    JS_SetGlobalNameHook(rt, NULL);
+    RUN("delete g.Late; g.hasOwnProperty('Late')", "false");
+}
+
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } parts[] = {
         { "objects", objects }, { "functions", functions }, { "interceptors", interceptors }, { "jobs", jobs }, { "contexts", contexts },
-        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited },
+        { "threads", threads }, { "memory", memory }, { "scripts", scripts }, { "modules", modules }, { "errors", errors }, { "values", values }, { "host-data", host_data }, { "awaited", awaited }, { "global names", global_names },
     };
     const char *only = getenv("QJS_EMBED_TEST");
     int i;
