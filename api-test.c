@@ -2698,6 +2698,7 @@ static void sites_of_a_freed_context(void)
         while (JS_IsJobPending(rt))
             JS_ExecutePendingJob(rt, &two);
         JS_RunGCWithoutSiteCaches(rt);
+        JS_RunGCWithoutSiteCaches(rt);      /* what was still in the nursery goes with the second */
         v = JS_Eval(one, look, strlen(look), "a", 0);
         if (JS_VALUE_GET_TAG(v) != JS_TAG_BOOL || !JS_VALUE_GET_BOOL(v))
             printf("kept by: %s\n", uses[i]);
