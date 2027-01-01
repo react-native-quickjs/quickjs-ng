@@ -3471,7 +3471,7 @@ static JSValue JJ_CC jh_new_object(JSContext *ctx, uint64_t place)
     int young = 1;
 
     if (unlikely(yn == NULL))
-        return js_new_plain_object_ex(ctx, js_dup_shape(sh), 0, 0);
+        return jit_out(ctx, js_new_plain_object_ex(ctx, js_dup_shape(sh), 0, 0));
     if (unlikely(*slot == 0) && yn->site_n < countof(yn->site))
         *slot = (uint16_t)yn->site_n++;
     ys = &yn->site[*slot];

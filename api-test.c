@@ -3840,6 +3840,27 @@ static void own_field_without_nursery(void)
     JS_FreeRuntime(rt);
 }
 
+/* An object that compiled code makes without fields goes when nothing names it, in a runtime without a nursery as well. */
+static void empty_objects_without_nursery(void)
+{
+    static const char code[] = "for (let i = 0; i < 50000; i++) { const o = {}; o.a = i; o.b = i }";
+    JSRuntime *rt = JS_NewRuntime();
+    JSMemoryUsage before, after;
+    JSContext *ctx;
+
+    assert(JS_SetNursery(rt, false) == 0);
+    ctx = JS_NewContext(rt);
+    JS_FreeValue(ctx, eval(ctx, "1"));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &before);
+    JS_FreeValue(ctx, eval(ctx, code));
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &after);
+    assert(after.obj_count < before.obj_count + 1000);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 /* Two runtimes in turn on one thread: each has its own cells, and the one that ends takes none of the other's. */
 static void nursery_in_turn(void)
 {
@@ -5298,6 +5319,7 @@ int main(void)
     loop_constant_kept();
     nursery_switch();
     own_field_without_nursery();
+    empty_objects_without_nursery();
     nursery_in_turn();
     nursery_first_ends();
 #if JS_HAVE_THREADS
