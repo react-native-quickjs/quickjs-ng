@@ -948,7 +948,7 @@ static int im_put_value(JSImSave *K, uint64_t v, uint32_t kind)
             return 0;
         return im_u(&K->rec, (uint64_t)e << 2 | IV_ENT);
     }
-    if (v <= 0xffffffffu)
+    if (v <= 0xffffffffu && kind != JLK_RAW)
         return im_u(&K->rec, v << 2 | IV_NUM);
     if (kind == JLK_RAW || v >> 48 == JJ_TAG_OBJECT) {
         e = im_ent(K, (const void *)(uintptr_t)(v & 0xffffffffffffull));

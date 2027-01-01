@@ -49,7 +49,7 @@ static void ob_shape_is(L *l, int o, const void *sh)
             return;
         }
 #endif
-        cmp_const(l, JR_S0, (uint64_t)(uintptr_t)sh);
+        cmp_shape(l, JR_S0, sh);
         return;
     }
 #if JJ_X64
@@ -57,14 +57,14 @@ static void ob_shape_is(L *l, int o, const void *sh)
         ja_cmpmi32(A, o, lay->off_shape, (int32_t)(uint32_t)(uintptr_t)sh);
         return;
     }
-    load_const(l, JR_S1, (uint64_t)(uintptr_t)sh, 0);
+    load_const(l, JR_S1, (uint64_t)(uintptr_t)sh, l->A.link);
     if (lay->shape32)
         ja_cmpm32(A, JR_S1, o, lay->off_shape);
     else
         ja_cmpm64(A, JR_S1, o, lay->off_shape);
 #else
     ja_ld(A, OB_SHAPE_SIZE, JR_S0, o, lay->off_shape);
-    cmp_const(l, JR_S0, (uint64_t)(uintptr_t)sh);
+    cmp_shape(l, JR_S0, sh);
 #endif
 }
 
