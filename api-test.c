@@ -5055,6 +5055,33 @@ static void jit_memory_of_the_host(void)
         assert(h.reserved == 0 && h.held == 0 && h.in_use == 0);
     }
 }
+
+/* What compiles work with is given back when it is over the limit with the code: no more than that stays once they are done. */
+static void jit_compiles_within_the_limit(void)
+{
+    static const JSMallocFunctions mf = { jit_host_calloc, jit_host_malloc, jit_host_free, jit_host_realloc, NULL };
+    static const char large[] =
+        "let fs = []; for (let k = 0; k < 60; k++) { let b = 'let s = 0, j = 1;';"
+        " for (let j = 0; j < 40; j++) b += 'for (let i = 0; i < n; i++) s = (s + i * ' + (j + k) + ' + [i, j].length) % 1009;'; fs.push(new Function('n', b + 'return s')) }"
+        " for (let r = 0; r < 150; r++) for (const f of fs) f(40);";
+    static const char more[] = "for (let i = 0; i < 300000; i++); for (const f of fs) f(40)";
+    const size_t limit = 1 << 20;
+    JITHost h = { 0 };
+    const JSJITMemoryFunctions from = { &h, jit_host_reserve, jit_host_release, jit_host_used };
+    JSRuntime *rt = JS_NewRuntime3(&mf, NULL, &from);
+    JSContext *ctx;
+    int i;
+
+    JS_SetJITMemoryLimit(rt, limit);
+    ctx = JS_NewContext(rt);
+    JS_FreeValue(ctx, JS_Eval(ctx, large, strlen(large), "<input>", JS_EVAL_TYPE_GLOBAL));
+    for (i = 0; i < 1000 && (i < 5 || h.in_use > 2 * limit); i++) /* until the last of them is done */
+        JS_FreeValue(ctx, JS_Eval(ctx, more, strlen(more), "<input>", JS_EVAL_TYPE_GLOBAL));
+    assert(h.in_use != 0 && h.in_use <= 2 * limit);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    assert(h.reserved == 0 && h.held == 0 && h.in_use == 0);
+}
 #endif
 
 int main(void)
@@ -5154,6 +5181,7 @@ int main(void)
 #endif
 #if defined(QJS_JIT) && QJS_JIT && !(defined(QJS_JIT_AHEAD) && QJS_JIT_AHEAD) && !defined(_WIN32)
     jit_memory_of_the_host();
+    jit_compiles_within_the_limit();
 #endif
     return 0;
 }
