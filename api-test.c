@@ -9,6 +9,11 @@
 #include <sys/mman.h>
 #endif
 #include <string.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <errno.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "quickjs.h"
 #include "quickjs-libc.h"
 #include "cutils.h"
@@ -4336,6 +4341,38 @@ static void debugger_eval_in_frame(void)
 }
 #endif
 
+/* Runs `test` for each of the parts of its work, side by side where processes can be: thousands of runtimes take minutes with an address checker. */
+#define PARTS 4
+static void in_parts(void (*test)(int part))
+{
+    int i;
+#if defined(__linux__) || defined(__APPLE__)
+    pid_t child[PARTS];
+    int status;
+
+    fflush(NULL);
+    for (i = 0; i < PARTS; i++) {
+        child[i] = fork();
+        assert(child[i] >= 0);
+        if (child[i] == 0) {
+            test(i);
+            exit(0);
+        }
+    }
+    for (i = 0; i < PARTS; i++) {
+        pid_t r;
+
+        do
+            r = waitpid(child[i], &status, 0);
+        while (r < 0 && errno == EINTR);
+        assert(r == child[i] && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#else
+    for (i = 0; i < PARTS; i++)
+        test(i);
+#endif
+}
+
 static long alloc_count, alloc_fail_at;
 
 static bool alloc_fails(void)
@@ -4364,7 +4401,7 @@ static void *failing_realloc(void *opaque, void *ptr, size_t size)
 }
 
 /* An allocation that fails while a program is parsed is no syntax error, and what was made of the code is not written to. */
-static void parse_out_of_memory(void)
+static void parse_out_of_memory(int part)
 {
     static const JSMallocFunctions mf = { failing_calloc, failing_malloc, failing_free, failing_realloc, NULL };
     static const char warm[] = "(function () { return [1, 2].map((x) => { switch (x) { case 1: return `${x}`; default: return { x, y: [x] }; } }); })()";
@@ -4378,7 +4415,7 @@ static void parse_out_of_memory(void)
     long n, runs = 0;
 
     /* a buffer that grows is what fails, so the code before moves that along */
-    for (pad = 0; pad < 48; pad++) {
+    for (pad = part; pad < 48; pad += PARTS) {
         len = snprintf(code, sizeof(code), "(function (p) { ");
         for (k = 0; k < pad * 3; k++)
             len += snprintf(code + len, sizeof(code) - len, "p.a = p; ");
@@ -4418,7 +4455,7 @@ static void parse_out_of_memory(void)
 
 /* `this` and the home object are variables that a function gets when its names are resolved. If the table cannot grow then, there is no program,
    not one without them. */
-static void resolve_out_of_memory(void)
+static void resolve_out_of_memory(int part)
 {
     static const JSMallocFunctions mf = { failing_calloc, failing_malloc, failing_free, failing_realloc, NULL };
     char code[4096];
@@ -4426,7 +4463,7 @@ static void resolve_out_of_memory(void)
     bool failed;
     long n;
 
-    for (vars = 0; vars < 100; vars++) {
+    for (vars = part; vars < 100; vars += PARTS) {
         len = snprintf(code, sizeof(code), "({ __proto__: { h: 2 }, k: 40, f() { var a");
         for (k = 0; k < vars; k++)
             len += snprintf(code + len, sizeof(code) - len, ", v%d", k);
@@ -6145,8 +6182,8 @@ int main(void)
 #if JS_ENABLE_DEBUGGER
     debugger_eval_in_frame();
 #endif
-    parse_out_of_memory();
-    resolve_out_of_memory();
+    in_parts(parse_out_of_memory);
+    in_parts(resolve_out_of_memory);
     async_call();
     async_call_stack_overflow();
     raw_context_global_var();
