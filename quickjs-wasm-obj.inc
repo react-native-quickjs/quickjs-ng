@@ -269,7 +269,7 @@ static JSValue jw_wrapped(JSContext *ctx, JWObj *o)
 /* Is `p` what JavaScript has for a struct or an array? */
 static bool js_is_wasm_object(JSRuntime *rt, const JSObject *p)
 {
-    return rt->wasm != NULL && p->class_id == rt->wasm->cls[JO_OBJECT];
+    return rt->wasm != NULL && JS_CLASS(p) == rt->wasm->cls[JO_OBJECT];
 }
 
 /* JavaScript sees nothing of what is in the object, and says so also where it is silent about other objects that take no properties. */
