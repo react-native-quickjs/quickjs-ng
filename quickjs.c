@@ -1182,6 +1182,7 @@ struct JSRuntime {
     uint8_t aot_gc_hold;
 #if QJS_WASM
     struct JWStore *wasm;           /* NULL until a context has WebAssembly */
+    JSWasmMemoryFunctions wasm_memory;  /* the program's, see JS_SetWasmMemoryFunctions */
 #endif
 #if QJS_REGVM
     /* Captured variables that nothing counts, but function objects in the nursery or compiled code may name: a reference is held for each. The first
@@ -1438,7 +1439,6 @@ struct JSRuntime {
 #if QJS_REGVM
     const JSRegRopInfo *regvm_rop_info; /* js_regvm_rop_info */
 #endif
-    bool nursery_off; /* see JS_SetNursery */
     /* JS_COMPILE_FAST or JS_COMPILE_OPTIMIZE: see JS_SetCompileMode. */
     uint8_t compile_mode;
     bool gc_bounded; /* see JS_SetGCBound; or near the memory target */
@@ -10129,8 +10129,10 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     int i;
 
 #if QJS_DRC
-    if (rt->nursery == NULL && !rt->nursery_off)
+    if (rt->nursery == NULL && !rt->nursery_off) {
         y_nursery_new(rt);
+        js_memory_settings(rt);
+    }
 #endif
     ctx = js_gc_mallocz_rt(rt, sizeof(JSContext));
     if (!ctx)
@@ -10151,12 +10153,6 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->regvm_ta_len_epoch = UINT32_MAX;
     if (!list_empty(&rt->context_list))
         js_gc_promote_all_code(rt);
-#if QJS_DRC
-    else if (rt->nursery == NULL && !rt->nursery_off) {
-        y_nursery_new(rt);
-        js_memory_settings(rt);
-    }
-#endif
     list_add_tail(&ctx->link, &rt->context_list);
     for(i = 0; i < rt->class_count; i++)
         ctx->class_proto[i] = JS_NULL;

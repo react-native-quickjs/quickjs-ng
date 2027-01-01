@@ -47,7 +47,7 @@ static SS_NO_ASAN bool js_wasm_prof_step(JSRuntime *rt, JSDebugWalk *w, JSDebugF
         }
         if (o->in == NULL && o->fp != NULL) {
             uint32_t i;
-            const JWModule *m = jw_code_at(rt->wasm, w->wasm_pc, &i, NULL, NULL);
+            const JWModule *m = jw_code_at(rt, w->wasm_pc, &i, NULL, NULL);
 
             if (m != NULL) {
                 memset(out, 0, sizeof(*out));

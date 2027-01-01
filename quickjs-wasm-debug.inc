@@ -684,7 +684,7 @@ static int jd_probe(JSContext *ctx, const JSDebugFrame *f, int level, JWProbe *p
     }
     jw_ifn_free(jw_translate(m, (uint32_t)func, probe));
     if (!probe->found) {
-        free(probe->v);
+        jw_free(probe->v);
         probe->v = NULL;
         JS_ThrowOutOfMemory(ctx);
         return -1;
@@ -837,7 +837,7 @@ static int js_wasm_debug_scopes(JSContext *ctx, const JSDebugFrame *f, int level
         return -1;
     s = js_mallocz(ctx, 3 * sizeof(*s));
     if (s == NULL) {
-        free(probe.v);
+        jw_free(probe.v);
         return -1;
     }
     for (i = 0; i < 3; i++) {
@@ -848,7 +848,7 @@ static int js_wasm_debug_scopes(JSContext *ctx, const JSDebugFrame *f, int level
     }
     s[1].object = jd_frame_view(ctx, f, &probe, (uint32_t)func, JWN_LOCALS);
     v = JS_IsException(s[1].object) ? JS_EXCEPTION : jd_frame_view(ctx, f, &probe, (uint32_t)func, JWN_STACK);
-    free(probe.v);
+    jw_free(probe.v);
     if (JS_IsException(v))
         goto fail;
     s[0].object = JS_NewObjectProto(ctx, JS_NULL);
@@ -925,7 +925,7 @@ static JSValue js_wasm_debug_eval(JSContext *ctx, const JSDebugFrame *f, int lev
     st->eval = e.prev;
     JS_FreeValue(ctx, fn);
 done:
-    free(probe.v);
+    jw_free(probe.v);
     JS_FreeValue(ctx, arg[0]);
     JS_FreeValue(ctx, arg[1]);
     return r;

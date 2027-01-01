@@ -15,14 +15,14 @@ void jw_comp_guard(JWComp *c, int on) { c->guard = on; }
 
 JWComp *jw_comp_new(const JWModule *m)
 {
-    JWComp *c = calloc(1, sizeof(*c));
+    JWComp *c = jw_calloc(1, sizeof(*c));
 
     if (c == NULL)
         return NULL;
     c->m = m;
-    c->in = calloc(1, sizeof(*c->in));
+    c->in = jw_calloc(1, sizeof(*c->in));
     if (c->in == NULL) {
-        free(c);
+        jw_free(c);
         return NULL;
     }
     c->guard = QJS_WASM_GUARD;
@@ -36,10 +36,10 @@ void jw_comp_free(JWComp *c)
     if (c == NULL)
         return;
     jj_arena_free(&c->a);
-    free(c->calls);
-    free(c->known);
-    free(c->in);
-    free(c);
+    jw_free(c->calls);
+    jw_free(c->known);
+    jw_free(c->in);
+    jw_free(c);
 }
 
 /* Empty memory for a body of `len` bytes. */
@@ -145,7 +145,7 @@ int jw_compile(JWComp *c, uint32_t i, int direct, JWCode *out, char *err, size_t
             continue;               /* once more, in the way that takes less of everything */
         }
         if (o->nrelocs > c->callcap) {
-            JWCall *v = realloc(c->calls, o->nrelocs * sizeof(*v));
+            JWCall *v = jw_realloc(c->calls, o->nrelocs * sizeof(*v));
 
             if (v == NULL)
                 break;
@@ -180,7 +180,7 @@ JWPlaces *jw_places_of(JWComp *c, uint32_t i, int direct, uint32_t len)
         const JGraph *g = c->g;
 
         n = c->o->nmarks;
-        p = malloc(sizeof(*p) + n * sizeof(*p->v) + g->places.n * sizeof(*p->places));
+        p = jw_malloc(sizeof(*p) + n * sizeof(*p->v) + g->places.n * sizeof(*p->places));
         if (p != NULL) {
             p->bare = c->o->bare;
             p->n = n;
@@ -243,7 +243,7 @@ uint8_t *jw_compile_all(JWComp *c, uint32_t *offs, uint32_t *size, char *err, si
             uint8_t *p;
 
             cap = (at + o.len) * 2;
-            p = realloc(buf, cap);
+            p = jw_realloc(buf, cap);
             if (p == NULL)
                 goto oom;
             buf = p;
@@ -256,7 +256,7 @@ uint8_t *jw_compile_all(JWComp *c, uint32_t *offs, uint32_t *size, char *err, si
             JWCall *p;
 
             capcalls = (ncalls + o.ncalls) * 2;
-            p = realloc(calls, capcalls * sizeof(*p));
+            p = jw_realloc(calls, capcalls * sizeof(*p));
             if (p == NULL)
                 goto oom;
             calls = p;
@@ -275,14 +275,14 @@ uint8_t *jw_compile_all(JWComp *c, uint32_t *offs, uint32_t *size, char *err, si
             snprintf(err, nerr, "the code of the module is too large");
             goto fail;
         }
-    free(calls);
+    jw_free(calls);
     *size = (uint32_t)len;
-    return buf != NULL ? buf : malloc(1);
+    return buf != NULL ? buf : jw_malloc(1);
 oom:
     snprintf(err, nerr, "out of memory");
 fail:
-    free(calls);
-    free(buf);
+    jw_free(calls);
+    jw_free(buf);
     return NULL;
 }
 #endif /* !QJS_JIT_AHEAD */

@@ -568,8 +568,10 @@ static void js_wasm_module_gone(JWModule *m)
     __atomic_store_n(&s->rt, NULL, __ATOMIC_RELEASE);
     s->m = NULL;
     m->shared = NULL;
+#if !QJS_JIT_AHEAD
     m->bytes = NULL; /* they are those of `s` */
     m->consts = NULL;
+#endif
     JS_WasmModuleUnref(s);
 }
 #endif
@@ -590,10 +592,25 @@ QJSWasmModule *JS_GetWasmModule(JSContext *ctx, JSValueConst obj)
         s->refs = 1;
         s->m = m;
         s->rt = ctx->rt;
+#if QJS_JIT_AHEAD
+        /* those of the module end with the runtime */
+        s->bytes = malloc(m->len != 0 ? m->len : 1);
+        s->consts = m->consts != NULL ? malloc(m->nconsts + 1) : NULL;
+        if (s->bytes == NULL || (m->consts != NULL && s->consts == NULL)) {
+            free(s->bytes);
+            free(s->consts);
+            free(s);
+            return NULL;
+        }
+        memcpy(s->bytes, m->bytes, m->len);
+        if (m->consts != NULL)
+            memcpy(s->consts, m->consts, m->nconsts + 1);
+#else
         s->bytes = m->bytes;
+        s->consts = m->consts;
+#endif
         s->len = m->len;
         s->js_string = m->js_string;
-        s->consts = m->consts;
         s->nconsts = m->nconsts;
         m->shared = s;
     }
@@ -618,7 +635,10 @@ JSValue JS_NewWasmModuleObject(JSContext *ctx, QJSWasmModule *s)
         m = s->m;
         m->refs++;
     } else {
-        uint8_t *p = malloc(s->len != 0 ? s->len : 1);
+        uint8_t *p;
+
+        jw_memory_of(ctx->rt);
+        p = jw_malloc(s->len != 0 ? s->len : 1);
 
         if (p == NULL)
             return JS_ThrowOutOfMemory(ctx);
@@ -628,7 +648,8 @@ JSValue JS_NewWasmModuleObject(JSContext *ctx, QJSWasmModule *s)
             return JS_EXCEPTION;
         m->js_string = s->js_string;
         if (s->consts != NULL) {
-            m->consts = malloc(s->nconsts + 1);
+            jw_memory_of(ctx->rt);
+            m->consts = jw_malloc(s->nconsts + 1);
             if (m->consts == NULL) {
                 jw_module_put(ctx->rt, m);
                 return JS_ThrowOutOfMemory(ctx);
