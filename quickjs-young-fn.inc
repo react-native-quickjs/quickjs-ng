@@ -141,8 +141,8 @@ static inline __attribute__((always_inline)) JSObject *js_young_fn_fill(JSContex
 #if QJS_NAN_BOXING64
         JS_PROPS(p)[2].u.init = (uintptr_t)ctx;
 #else
-        p->prop[2].u.init.realm_and_id = (uintptr_t)ctx;
-        p->prop[2].u.init.opaque = NULL;
+        JS_PROPS(p)[2].u.init.realm_and_id = (uintptr_t)ctx;
+        JS_PROPS(p)[2].u.init.opaque = NULL;
 #endif
     }
     p->u.func.function_bytecode = c;
