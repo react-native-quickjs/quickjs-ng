@@ -71,6 +71,8 @@ build() { # CONFIGURATION
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
         # with the interface for hosts such as a browser or a server (quickjs-embed.h)
         embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
+        # the interface for hosts without the debugger or the compilers
+        embed-minimal) flags="$regvm -DJS_ENABLE_DEBUGGER=0"; set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON;;
         embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
@@ -100,9 +102,9 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead embed embed-asan collector collector-asan android android-32 modules modules-asan modules-android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead embed embed-asan embed-minimal collector collector-asan android android-32 modules modules-asan modules-android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
-        Darwin-*) set -- stack register jit jit-checks collector ios modules;;
+        Darwin-*) set -- stack register jit jit-checks embed-minimal collector ios modules;;
         MINGW*-x86_64|MSYS*-x86_64) set -- stack register jit jit-checks;;
         *) set -- stack register;;
     esac

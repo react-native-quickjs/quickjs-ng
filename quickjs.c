@@ -24609,8 +24609,10 @@ static JSValue JS_ThrowReferenceErrorUninitialized(JSContext *ctx, JSAtom name)
 #if QJS_EMBED
     if (name == JS_ATOM_this)
         return JS_ThrowReferenceError(ctx, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+#if JS_ENABLE_DEBUGGER
     if (ctx->rt->debug_eval_frame && name != JS_ATOM_NULL)
         return JS_ThrowReferenceErrorNotDefined(ctx, name); /* as V8 tells the debugger */
+#endif
     if (name != JS_ATOM_NULL)
         return JS_ThrowReferenceError(ctx, "Cannot access '%s' before initialization", JS_AtomGetStr(ctx, buf, sizeof(buf), name));
 #endif
@@ -66310,15 +66312,20 @@ typedef struct JSONShapeCache {
 /* Internal flag of JS_EvalObject: the text is what the Function constructor made of its arguments, scope_idx the place of the body's '{'. */
 #define JS_EVAL_FUNCTION_TEXT (1 << 16)
 
+/* Whether the code has the places that V8 gives: for the errors and the stacks of a host, and for a debugger. */
+#define JS_POSITIONS (QJS_EMBED || JS_ENABLE_DEBUGGER)
+
 typedef struct JSParseState {
     JSContext *ctx;
     int last_line_num;  /* line number of last token */
     int last_col_num;   /* column number of last token */
+#if JS_POSITIONS
+    int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
+    bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
+#endif
 #if JS_ENABLE_DEBUGGER
     int last_end_line, last_end_col; /* where it ends */
     bool keep_ends;     /* somebody debugs: the two are kept */
-    int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
-    bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
     bool pattern_stops; /* the pattern that is parsed next is a declaration of its own: its value is a place to stop */
     int return_stop;    /* the stop of the return that was written last */
 #endif
@@ -69182,7 +69189,6 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
 }
 
 /* The next instruction is at the place that V8 gives for it. */
-#define JS_POSITIONS (QJS_EMBED || JS_ENABLE_DEBUGGER)
 #if JS_POSITIONS
 static inline void emit_at(JSParseState *s, int line, int col)
 {
@@ -69191,11 +69197,9 @@ static inline void emit_at(JSParseState *s, int line, int col)
         return;
 #endif
     emit_source_loc_at(s, line, col);
-#if JS_ENABLE_DEBUGGER
     s->expr_line = line;
     s->expr_col = col;
     s->expr_comma = false;
-#endif
 }
 #define JS_EMIT_AT(s, line, col) emit_at(s, line, col)
 
@@ -69279,7 +69283,6 @@ static void js_emit_load_at(JSParseState *s, int line, int col)
 /* The expression ends that js_first_load_from was called for: its place is that of its last operation. */
 static void js_first_load_at_expr(JSParseState *s)
 {
-#if JS_ENABLE_DEBUGGER
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
@@ -69288,7 +69291,6 @@ static void js_first_load_at_expr(JSParseState *s)
         put_u32(bc->buf + fd->first_load + 5, s->expr_col);
     }
     fd->first_at = fd->first_load = -1;
-#endif
 }
 #define JS_STATEMENT_AT(s, line, col) js_first_load_from(s, line, col)
 #define JS_STATEMENT_HERE(s) js_first_load_from(s, (s)->token.line_num, (s)->token.col_num)
@@ -69305,6 +69307,15 @@ static void js_first_load_at_expr(JSParseState *s)
 #if !QJS_EMBED
 #define JS_ITERATED(s) ((void)0)
 #define JS_EMIT_ITERATED(s) ((void)0)
+#endif
+
+#if JS_POSITIONS
+#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
+/* the expression that ends here has its place at its start, whatever was parsed inside */
+#define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
+#else
+#define JS_EMIT_AT_EXPR(s) ((void)0)
+#define JS_EXPR_AT(s, line, col) ((void)0)
 #endif
 
 /* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
@@ -69499,9 +69510,6 @@ static void drop_loop_stop(JSParseState *s, int at)
 /* the same at the variable of a loop, which is reached in each turn */
 #define JS_STOP_TURN(s) emit_stop(s, JS_MARK_TURN, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
-#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
-/* the expression that ends here has its place at its start, whatever was parsed inside */
-#define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
 #define JS_STOP_AT_END(s, at) move_stop(s, at, (s)->last_end_line, (s)->last_end_col)
 #define JS_DROP_STOP(s, at, from) drop_stop(s, at, from)
 #define JS_DROP_STOP_AT(s, at) drop_stop_at(s, at)
@@ -69521,9 +69529,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define JS_STOP_HERE(s) (-1)
 #define JS_STOP_TURN(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
-#define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
-#define JS_EXPR_AT(s, line, col) ((void)0)
 #define JS_DROP_STOP(s, at, from) ((void)(at), (void)(from))
 #define JS_DROP_STOP_AT(s, at) ((void)(at))
 #define JS_STOP_LOOP(s, line, col) (-1)
@@ -74813,11 +74819,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 #if QJS_EMBED
     const uint8_t *expr_start = s->token.ptr;
 #endif
-#if JS_ENABLE_DEBUGGER
     s->expr_line = at_line;
     s->expr_col = at_col;
     s->expr_comma = false;
-#endif
 #endif
     FuncCallType call_type;
     int optional_chaining_label;
@@ -76049,7 +76053,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
                                             int parse_flags)
 {
     int opcode, prec, min_prec;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int first_line = 0, first_col = 0, last = 0; /* the first operand of the same operator */
 #endif
 
@@ -76088,8 +76092,6 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         min_prec = prec;
 #if JS_POSITIONS
         const int at_line = s->token.line_num, at_col = s->token.col_num;
-#endif
-#if JS_ENABLE_DEBUGGER
         const int tok = s->token.val;
         const bool longer = tok == last;
         if (!longer) {
@@ -76105,7 +76107,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             return -1;
         JS_EMIT_AT(s, at_line, at_col);
         emit_op(s, opcode);
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         if (longer)
             JS_EXPR_AT(s, first_line, first_col); /* V8 has one expression for them all */
 #endif
@@ -76118,7 +76120,7 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                                              int parse_flags)
 {
     int label1;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int line = s->expr_line, col = s->expr_col, n = 0; /* of the first operand, which V8 has for more than one operator */
     const int at_line = s->token.line_num, at_col = s->token.col_num;
 #endif
@@ -76147,7 +76149,7 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                 return js_parse_error(s, "cannot mix ?? with && or ||");
             break;
         }
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         n++;
 #endif
     }
@@ -76172,7 +76174,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
             return -1;
     }
     if (s->token.val == TOK_DOUBLE_QUESTION_MARK) {
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         int line = s->expr_line, col = s->expr_col, at_line = 0, at_col = 0, n = 0;
 #endif
         label1 = new_label(s);
@@ -76181,7 +76183,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 
             if (next_token(s))
                 return -1;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
             at_line = s->token.line_num;
             at_col = s->token.col_num;
             n++;
@@ -76209,7 +76211,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
 {
     int label1, label2;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     const int first_line = s->token.line_num, first_col = s->token.col_num;
 #endif
 
@@ -76651,7 +76653,7 @@ static __exception int js_parse_assign_expr(JSParseState *s)
 static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
 {
     bool comma = false;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int first_line = 0, first_col = 0;
 #endif
     for(;;) {
@@ -76660,7 +76662,7 @@ static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
         if (js_parse_assign_expr2(s, parse_flags))
             return -1;
         JS_STOP_AT_EXPR(s, stop);
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         if (!comma) {
             first_line = s->expr_line;
             first_col = s->expr_col;
@@ -76681,7 +76683,7 @@ static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
             return -1;
         emit_op(s, OP_drop);
     }
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     if (comma) {
         s->expr_line = first_line;
         s->expr_col = first_col;
