@@ -9,6 +9,7 @@ TurboJS is built with [CMake](https://cmake.org) 3.10 or later. On Linux and mac
 | Full speed on Linux, macOS, Android or Windows x86-64 | `-DQJS_JIT=ON -DQJS_WASM=ON` | Clang |
 | Full speed on iOS, or where code cannot be generated at run time | `-DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON` | Clang |
 | `quickjs-embed.h`, for a browser-like or server host | add `-DQJS_EMBED=ON` | Clang |
+| WebAssembly without generated code, and JavaScript as in a build without the JIT | `-DQJS_JIT_AHEAD=ON -DQJS_WASM=ON` | Clang |
 | The interpreter only | none | Clang for the register VM, any C11 compiler for the stack VM |
 
 Without `CMAKE_BUILD_TYPE`, CMake makes a `Release` build.
@@ -123,7 +124,7 @@ Pass options as `-DOPTION=VALUE`. Most `ON`/`OFF` options can also be set with a
 | `QJS_JIT_AHEAD` | `OFF` | Omit the runtime JIT compiler and execute only ahead-of-time compiled code plus the register interpreter. |
 | `QJS_JIT_BUILD_ID` | *(auto hash)* | Explicit build identifier embedded into the engine to match AOT units across training and `QJS_JIT_AHEAD` builds. |
 | `QJS_JIT_DEBUG` | `OFF` | Enable JIT IR verifiers, dumps, and test helpers ([`JS_JITTestFunction`](../api/jit#JS_JITTestFunction)). |
-| `QJS_WASM` | `OFF` | Enable WebAssembly support (requires `QJS_JIT=ON`, with or without `QJS_JIT_AHEAD=ON`). |
+| `QJS_WASM` | `OFF` | Enable WebAssembly support. Requires `QJS_JIT=ON`, or only `QJS_JIT_AHEAD=ON`: then the engine has no JIT, and all modules are interpreted. |
 | `QJS_WASM_SIMD` | `ON` | Enable 128-bit SIMD instructions in WebAssembly. |
 | `QJS_WASM_GC` | `OFF` | Enable WasmGC (structs, arrays, and reference casts). |
 | `QJS_WASM_GUARD` | `ON` on Linux, Android, macOS, Windows; `OFF` elsewhere | Use virtual memory guard pages and signal/exception handlers for WebAssembly bounds checks instead of explicit bounds comparisons. |

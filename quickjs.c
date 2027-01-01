@@ -1605,6 +1605,8 @@ typedef struct JSDebugWalk {
     uint32_t pos, vals;
     bool in_act, in_frame, after_js;
     JSDebugFrame under;             /* of the interpreter's frame that comes next */
+#endif
+#if QJS_WASM
     const struct JWRun *run;        /* of WebAssembly: the run to look at next; in one, the next frame */
     bool in_run;
     const void *wasm, *wasm_pc;
@@ -1691,6 +1693,7 @@ static void js_jit_gone(JSRuntime *rt, struct JSFunctionBytecode *b);
 static int js_jit_on_poll(JSContext *ctx);
 static JSValue js_jit_call_entry(JSContext *ctx, JSObject *co, JSValue this_obj, JSValue *argv, int argc, int js);
 static void js_jit_invalidate(JSRuntime *rt, void *code);
+static void js_jit_lone_lost(struct JSFunctionBytecode *b);
 static void js_jit_flipped(JSRuntime *rt, JSObject *p, JSAtom atom);
 #if QJS_JIT_DEBUG
 static void js_jit_why(JSRuntime *rt, const char *why);
@@ -1713,6 +1716,19 @@ static void js_jit_set_limit(JSRuntime *rt);
 static void js_jit_never(JSRuntime *rt, JSValueConst func);
 #endif
 static void js_jit_new(JSRuntime *rt);
+struct JSJitRx;
+static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
+static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
+static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
+#define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
+#define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
+/* A function with optimized code is called through it, not through a light frame of the interpreter. */
+#define REGVM_LIGHT_OPEN(b, v) ((b)->jit_opt == NULL && !(b)->jit_first && (v))
+static void js_jit_first(JSContext *ctx, struct JSFunctionBytecode *b);
+#else
+#define JS_JIT_BUSY(rt) 0
+#define REGVM_LIGHT_OPEN(b, v) (v)
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
 /* The engine's side of WebAssembly (quickjs-wasm-rt.inc). */
 #define JS_WASM_OBJS QJS_WASM_GC
@@ -1729,19 +1745,6 @@ static void js_wasm_set_limit(JSRuntime *rt);
 static void js_wasm_set_trap(JSValueConst err);
 static void *jw_buffer_release(JSRuntime *rt, void *opaque, void *ptr, size_t size);
 static JSValue js_wasm_clone_module(JSContext *ctx, JSValueConst v);
-#endif
-struct JSJitRx;
-static void js_jit_regexp(JSContext *ctx, struct JSReReq *e, const JSString *str, int start);
-static void js_jit_regexp_free(JSRuntime *rt, struct JSJitRx *r);
-static void js_jit_free_fn(JSRuntime *rt, struct JSFunctionBytecode *b);
-#define JS_JIT_BUSY(rt) ((rt)->jit_act != NULL)
-#define JS_JIT_ACT_WORDS 16     /* room for a JSJitAct */
-/* A function with optimized code is called through it, not through a light frame of the interpreter. */
-#define REGVM_LIGHT_OPEN(b, v) ((b)->jit_opt == NULL && !(b)->jit_first && (v))
-static void js_jit_first(JSContext *ctx, struct JSFunctionBytecode *b);
-#else
-#define JS_JIT_BUSY(rt) 0
-#define REGVM_LIGHT_OPEN(b, v) (v)
 #endif
 
 #if QJS_DRC || QJS_DRC_VALIDATE
@@ -2703,6 +2706,7 @@ typedef struct JSFunctionBytecode {
     struct JSJitCode *jit_opt; /* optimized code that needs no interpreter frame, or NULL */
     uint8_t jit_light;      /* whether compiled code may put it on a light frame (js_jit_light): 0 not asked yet, 1 no, 2 yes, 3 yes, and it counts its arguments */
     uint8_t jit_clos;       /* function objects made of it so far: 0, 1, or 2 for more */
+    uint8_t jit_lone;       /* 1: compiled code that may be compiled again holds jit_self because there was no other */
     uint8_t jit_first;      /* 1: it may have code there that is not in place yet, which is looked for before a call */
     uint32_t jit_no;        /* its number, from 1, in a file of code made beforehand (quickjs-jit-image.inc), or 0 */
     JSObject *jit_self;     /* the only one, not counted; NULL when it is gone or there were more: compiled code takes what it captured for constant */
@@ -17266,6 +17270,8 @@ static inline void js_jit_closure_made(JSFunctionBytecode *b, JSObject *p)
     if (b->jit_clos < 2) {
         b->jit_self = b->jit_clos == 0 ? p : NULL;
         b->jit_clos++;
+        if (unlikely(b->jit_clos == 2 && b->jit_lone))
+            js_jit_lone_lost(b);
     }
 }
 #endif
@@ -23246,8 +23252,10 @@ static JSValue JS_ThrowReferenceErrorUninitialized(JSContext *ctx, JSAtom name)
 #if QJS_EMBED
     if (name == JS_ATOM_this)
         return JS_ThrowReferenceError(ctx, "Must call super constructor in derived class before accessing 'this' or returning from derived constructor");
+#if JS_ENABLE_DEBUGGER
     if (ctx->rt->debug_eval_frame && name != JS_ATOM_NULL)
         return JS_ThrowReferenceErrorNotDefined(ctx, name); /* as V8 tells the debugger */
+#endif
     if (name != JS_ATOM_NULL)
         return JS_ThrowReferenceError(ctx, "Cannot access '%s' before initialization", JS_AtomGetStr(ctx, buf, sizeof(buf), name));
 #endif
@@ -66112,15 +66120,20 @@ typedef struct JSONShapeCache {
 /* Internal flag of JS_EvalObject: the text is what the Function constructor made of its arguments, scope_idx the place of the body's '{'. */
 #define JS_EVAL_FUNCTION_TEXT (1 << 16)
 
+/* Whether the code has the places that V8 gives: for the errors and the stacks of a host, and for a debugger. */
+#define JS_POSITIONS (QJS_EMBED || JS_ENABLE_DEBUGGER)
+
 typedef struct JSParseState {
     JSContext *ctx;
     int last_line_num;  /* line number of last token */
     int last_col_num;   /* column number of last token */
+#if JS_POSITIONS
+    int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
+    bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
+#endif
 #if JS_ENABLE_DEBUGGER
     int last_end_line, last_end_col; /* where it ends */
     bool keep_ends;     /* somebody debugs: the two are kept */
-    int expr_line, expr_col; /* what V8 calls the position of the expression that was parsed last */
-    bool expr_comma; /* that one is a list with commas: each part is a place to stop, and the whole is none */
     bool pattern_stops; /* the pattern that is parsed next is a declaration of its own: its value is a place to stop */
     int return_stop;    /* the stop of the return that was written last */
 #endif
@@ -69076,7 +69089,6 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
 }
 
 /* The next instruction is at the place that V8 gives for it. */
-#define JS_POSITIONS (QJS_EMBED || JS_ENABLE_DEBUGGER)
 #if JS_POSITIONS
 static inline void emit_at(JSParseState *s, int line, int col)
 {
@@ -69085,11 +69097,9 @@ static inline void emit_at(JSParseState *s, int line, int col)
         return;
 #endif
     emit_source_loc_at(s, line, col);
-#if JS_ENABLE_DEBUGGER
     s->expr_line = line;
     s->expr_col = col;
     s->expr_comma = false;
-#endif
 }
 #define JS_EMIT_AT(s, line, col) emit_at(s, line, col)
 
@@ -69173,7 +69183,6 @@ static void js_emit_load_at(JSParseState *s, int line, int col)
 /* The expression ends that js_first_load_from was called for: its place is that of its last operation. */
 static void js_first_load_at_expr(JSParseState *s)
 {
-#if JS_ENABLE_DEBUGGER
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
@@ -69182,7 +69191,6 @@ static void js_first_load_at_expr(JSParseState *s)
         put_u32(bc->buf + fd->first_load + 5, s->expr_col);
     }
     fd->first_at = fd->first_load = -1;
-#endif
 }
 #define JS_STATEMENT_AT(s, line, col) js_first_load_from(s, line, col)
 #define JS_STATEMENT_HERE(s) js_first_load_from(s, (s)->token.line_num, (s)->token.col_num)
@@ -69199,6 +69207,15 @@ static void js_first_load_at_expr(JSParseState *s)
 #if !QJS_EMBED
 #define JS_ITERATED(s) ((void)0)
 #define JS_EMIT_ITERATED(s) ((void)0)
+#endif
+
+#if JS_POSITIONS
+#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
+/* the expression that ends here has its place at its start, whatever was parsed inside */
+#define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
+#else
+#define JS_EMIT_AT_EXPR(s) ((void)0)
+#define JS_EXPR_AT(s, line, col) ((void)0)
 #endif
 
 /* Is it a text that a debugger evaluates, where private names mean those of any object? (JS_SetDebugPrivateNames) */
@@ -69393,9 +69410,6 @@ static void drop_loop_stop(JSParseState *s, int at)
 /* the same at the variable of a loop, which is reached in each turn */
 #define JS_STOP_TURN(s) emit_stop(s, JS_MARK_TURN, (s)->token.line_num, (s)->token.col_num)
 #define JS_STOP_AT_EXPR(s, at) move_stop(s, at, (s)->expr_line, (s)->expr_col)
-#define JS_EMIT_AT_EXPR(s) JS_EMIT_AT(s, (s)->expr_line, (s)->expr_col)
-/* the expression that ends here has its place at its start, whatever was parsed inside */
-#define JS_EXPR_AT(s, line, col) ((void)((s)->expr_line = (line), (s)->expr_col = (col), (s)->expr_comma = false))
 #define JS_STOP_AT_END(s, at) move_stop(s, at, (s)->last_end_line, (s)->last_end_col)
 #define JS_DROP_STOP(s, at, from) drop_stop(s, at, from)
 #define JS_DROP_STOP_AT(s, at) drop_stop_at(s, at)
@@ -69415,9 +69429,7 @@ static void drop_loop_stop(JSParseState *s, int at)
 #define JS_STOP_HERE(s) (-1)
 #define JS_STOP_TURN(s) (-1)
 #define JS_STOP_AT_EXPR(s, at) ((void)(at))
-#define JS_EMIT_AT_EXPR(s) ((void)0)
 #define JS_STOP_AT_END(s, at) ((void)(at))
-#define JS_EXPR_AT(s, line, col) ((void)0)
 #define JS_DROP_STOP(s, at, from) ((void)(at), (void)(from))
 #define JS_DROP_STOP_AT(s, at) ((void)(at))
 #define JS_STOP_LOOP(s, line, col) (-1)
@@ -74707,11 +74719,9 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
 #if QJS_EMBED
     const uint8_t *expr_start = s->token.ptr;
 #endif
-#if JS_ENABLE_DEBUGGER
     s->expr_line = at_line;
     s->expr_col = at_col;
     s->expr_comma = false;
-#endif
 #endif
     FuncCallType call_type;
     int optional_chaining_label;
@@ -75943,7 +75953,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
                                             int parse_flags)
 {
     int opcode, prec, min_prec;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int first_line = 0, first_col = 0, last = 0; /* the first operand of the same operator */
 #endif
 
@@ -75982,8 +75992,6 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
         min_prec = prec;
 #if JS_POSITIONS
         const int at_line = s->token.line_num, at_col = s->token.col_num;
-#endif
-#if JS_ENABLE_DEBUGGER
         const int tok = s->token.val;
         const bool longer = tok == last;
         if (!longer) {
@@ -75999,7 +76007,7 @@ static __exception int js_parse_expr_binary(JSParseState *s, int level,
             return -1;
         JS_EMIT_AT(s, at_line, at_col);
         emit_op(s, opcode);
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         if (longer)
             JS_EXPR_AT(s, first_line, first_col); /* V8 has one expression for them all */
 #endif
@@ -76012,7 +76020,7 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                                              int parse_flags)
 {
     int label1;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int line = s->expr_line, col = s->expr_col, n = 0; /* of the first operand, which V8 has for more than one operator */
     const int at_line = s->token.line_num, at_col = s->token.col_num;
 #endif
@@ -76041,7 +76049,7 @@ static __exception int js_parse_logical_rest(JSParseState *s, int op,
                 return js_parse_error(s, "cannot mix ?? with && or ||");
             break;
         }
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         n++;
 #endif
     }
@@ -76066,7 +76074,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
             return -1;
     }
     if (s->token.val == TOK_DOUBLE_QUESTION_MARK) {
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         int line = s->expr_line, col = s->expr_col, at_line = 0, at_col = 0, n = 0;
 #endif
         label1 = new_label(s);
@@ -76075,7 +76083,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 
             if (next_token(s))
                 return -1;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
             at_line = s->token.line_num;
             at_col = s->token.col_num;
             n++;
@@ -76103,7 +76111,7 @@ static __exception int js_parse_coalesce_expr(JSParseState *s, int parse_flags)
 static __exception int js_parse_cond_expr(JSParseState *s, int parse_flags)
 {
     int label1, label2;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     const int first_line = s->token.line_num, first_col = s->token.col_num;
 #endif
 
@@ -76545,7 +76553,7 @@ static __exception int js_parse_assign_expr(JSParseState *s)
 static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
 {
     bool comma = false;
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     int first_line = 0, first_col = 0;
 #endif
     for(;;) {
@@ -76554,7 +76562,7 @@ static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
         if (js_parse_assign_expr2(s, parse_flags))
             return -1;
         JS_STOP_AT_EXPR(s, stop);
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
         if (!comma) {
             first_line = s->expr_line;
             first_col = s->expr_col;
@@ -76575,7 +76583,7 @@ static __exception int js_parse_expr2(JSParseState *s, int parse_flags)
             return -1;
         emit_op(s, OP_drop);
     }
-#if JS_ENABLE_DEBUGGER
+#if JS_POSITIONS
     if (comma) {
         s->expr_line = first_line;
         s->expr_col = first_col;
@@ -152100,6 +152108,12 @@ uintptr_t js_std_cmd(int cmd, ...) {
 
 #if QJS_JIT
 static bool js_jit_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
+static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
+static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
+static JSValue js_jit_debug_callee(const JSDebugFrame *f);
+static int js_jit_debug_pc(const JSDebugFrame *f);
+static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
 static const struct JWRun *js_wasm_debug_runs(JSRuntime *rt);
 static bool js_wasm_debug_step(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out);
@@ -152116,12 +152130,6 @@ static const struct JWOut *js_wasm_prof_outs(JSRuntime *rt);
 static bool js_wasm_prof_info(const JSDebugFrame *f, char *name, size_t size, uint32_t *script, int *col);
 static bool js_wasm_is_func(JSRuntime *rt, const JSObject *p);
 #endif
-static bool js_jit_debug_builtin(const JSFunctionBytecode *b);
-static void js_jit_debug_values(JSRuntime *rt, const JSDebugFrame *f, const JSFunctionBytecode *b, const JSValue *args, const JSValue *vars, int nvars, JSValue *out);
-static JSValue js_jit_debug_callee(const JSDebugFrame *f);
-static int js_jit_debug_pc(const JSDebugFrame *f);
-static bool js_jit_debug_catches(const JSDebugFrame *f, const JSFunctionBytecode *b);
-#endif
 
 static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
 {
@@ -152129,9 +152137,9 @@ static void js_debug_walk_init(JSRuntime *rt, JSDebugWalk *w)
     regvm_debug_iter_init(rt, &w->it);
 #if QJS_JIT
     w->act = rt->jit_act;
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
     w->run = js_wasm_debug_runs(rt);
-#endif
 #endif
 }
 
@@ -152142,10 +152150,10 @@ static bool js_debug_walk_any(JSRuntime *rt, JSDebugWalk *w, JSDebugFrame *out)
         /* the frames of compiled code that was entered from an interpreter's frame are further in than that */
         if (js_jit_debug_step(rt, w, out))
             return true;
+#endif
 #if QJS_WASM && !QJS_JIT_TPL
         if (js_wasm_debug_step(rt, w, out))
             return true;
-#endif
 #endif
         memset(out, 0, sizeof(*out));
         out->pos = out->vals = UINT32_MAX;
@@ -152737,7 +152745,7 @@ static bool js_debug_caught(JSContext *ctx, JSObject *promise, bool *prejects)
                 continue;
             return js_debug_promise_caught(ctx, promise, 0);
         }
-#if QJS_WASM && QJS_JIT && !QJS_JIT_TPL
+#if QJS_WASM && !QJS_JIT_TPL
         if (f.wasm != NULL && !rejection && js_wasm_debug_catches(rt, &f, rt->debug_thrown)) {
             *prejects = false;
             return true;

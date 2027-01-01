@@ -58,9 +58,13 @@ build() { # CONFIGURATION
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
         # with the interface for hosts such as a browser or a server (quickjs-embed.h)
         embed) set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON;;
+        # the interface for hosts without the debugger or the compilers
+        embed-minimal) flags="$regvm -DJS_ENABLE_DEBUGGER=0"; set -- -DQJS_ENV_VARS=ON -DQJS_EMBED=ON;;
         embed-asan) flags="$regvm -O1 -g1"; set -- $asan -DQJS_EMBED=ON;;
         # only code compiled beforehand, as an app has it where the system allows no other
         ahead) set -- -DQJS_JIT=ON -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON;;
+        # all modules interpreted, by an engine without the JIT
+        wasm-only) set -- -DQJS_JIT_AHEAD=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         # with the statistics and the switches that the collector's own tests need, and with compiled code, which holds and stores objects too
         collector) target="all gc-run"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_ENV_VARS=ON -DQJS_EMBED=ON -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_GC_TRACE=ON;;
         # the arenas stay, so a small block that is used after it was freed is not seen here
@@ -87,9 +91,9 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead embed embed-asan collector collector-asan android android-32 modules modules-asan modules-android;;
+        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead wasm-only embed embed-asan embed-minimal collector collector-asan android android-32 modules modules-asan modules-android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
-        Darwin-*) set -- stack register jit jit-checks collector ios modules;;
+        Darwin-*) set -- stack register jit jit-checks embed-minimal collector ios modules;;
         MINGW*-x86_64|MSYS*-x86_64) set -- stack register jit jit-checks;;
         *) set -- stack register;;
     esac
@@ -134,6 +138,9 @@ for name in "$@"; do
             run "texts of errors" "$b/embed-texts-test$exe"
             run "weak cells and hooks of hosts" "$b/embed-gc-test$exe"
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
+        wasm-only)
+            basic
+            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
         *) basic;;
     esac
     if [ "$name-$sys" = jit-Linux ]; then run "code linked into a program" linked; fi

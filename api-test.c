@@ -741,7 +741,10 @@ function addItem() { \
     JS_FreeValue(ctx, ret_test);
     ret_test = eval(ctx, test_code);
     assert(!JS_IsException(ret_test));
+    /* in a build for hosts, what the last call left can wait for a second collection */
     JS_RunGC(rt);
+    if (QJS_EMBED)
+        JS_RunGC(rt);
     JSMemoryUsage memory_usage;
     JS_ComputeMemoryUsage(rt, &memory_usage);
 
@@ -749,6 +752,8 @@ function addItem() { \
         JSValue ret_test2 = eval(ctx, test_code);
         assert(!JS_IsException(ret_test2));
         JS_RunGC(rt);
+        if (QJS_EMBED)
+            JS_RunGC(rt);
         JSMemoryUsage memory_usage2;
         JS_ComputeMemoryUsage(rt, &memory_usage2);
 

@@ -893,6 +893,14 @@ static int32_t take_shape(JSContext *ctx, JSJitJob *job, JSShape *sh)
     return (int32_t)in->nshapes++;
 }
 
+/* The only function object of `b`, which the code being made will hold. Code that cannot be made again keeps it when there are more. */
+static JSObject *jit_take_lone(const JSJit *J, JSFunctionBytecode *b)
+{
+    if (!im_only(J))
+        b->jit_lone = 1;
+    return b->jit_self;
+}
+
 /* Direct calls go through the callee's own entry: give it one that works before there is code. */
 static int jit_direct(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
 {
@@ -908,11 +916,12 @@ static int jit_direct(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
    `new` gives. Plus 4: it looks at new.target, which its code takes for the function itself. */
 static int jit_makes(JSJit *J, JSFunctionBytecode *b, JSContext *realm)
 {
-    const uint8_t *p = b->regvm_code, *end = p + b->regvm_len, *size = J->lay.opsize;
+    const uint8_t *p = b->regvm_code, *end, *size = J->lay.opsize;
     int cls, r = 2;
 
-    if (b->is_derived_class_constructor || b->regvm_code == NULL || b->regvm_len > 4096 || jit_fn(realm->rt, b) == NULL)
+    if (b->is_derived_class_constructor || p == NULL || b->regvm_len > 4096 || jit_fn(realm->rt, b) == NULL)
         return 0;
+    end = p + b->regvm_len;
     cls = b->jit->ctor;
     if (!cls && !jit_direct(J, b, realm))
         return 0;
@@ -1829,7 +1838,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
         c->direct = (uint8_t)jit_direct(J, t->bc, ctx);
         c->tpl = take_tpl(ctx, job, t->bc);
         if (js_jit_only(ctx->rt, t->bc) != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->bc->jit_self)))
-            c->only = t->bc->jit_self;
+            c->only = jit_take_lone(J, t->bc);
         if (!jit_ref(ctx->rt, &job->co->refs, JIT_BCVAL(t->bc)))
             return 0;
         if (ctor && t->fobj != NULL && jit_ref(ctx->rt, &job->co->refs, JIT_OBJVAL(t->fobj))) {
@@ -2505,7 +2514,7 @@ static int js_jit_take(JSJitJob *job, JSFunctionBytecode *b, uint32_t pc, int fr
             job->lay.fn_apply = JS_VALUE_GET_OBJ(q->u.value);
     }
     if (js_jit_only(rt, b) != NULL && jit_ref(rt, &co->refs, JIT_OBJVAL(b->jit_self)))
-        in->self_obj = b->jit_self;
+        in->self_obj = jit_take_lone(rt->jit, b);
     if (take_fn(ctx, job, b, 0) != 0)
         return 0;
     in->this_shape = b->func_kind == JS_FUNC_NORMAL && b->ctor != NULL && b->ctor->inst_shape[0] != NULL && b->ctor->inst_shape[1] == NULL && b->ctor->inst_shape[0]->prop_count == 0 ?
