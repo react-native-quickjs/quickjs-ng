@@ -8908,6 +8908,13 @@ static void y_pool_rest(JSRuntime *rt)
             madvise((uint8_t *)c + page, y_chunk_sz - page, MADV_DONTNEED);
 #endif
 }
+static void y_tail_clear(YChunk *c)
+{
+    uint8_t *p;
+
+    for (p = c->bump; p + c->stride <= (uint8_t *)c + y_chunk_sz; p += c->stride)
+        memset(p, 0, 16);
+}
 static void y_chunk_release(YChunk *c) {
     YNursery *yn = c->nur;
     if (c->rec == 1) {                      /* any kind of object may have it now */
@@ -19578,6 +19585,8 @@ static inline int ss_young_word(const YNursery *yn, uintptr_t v)
     if (k < yn->nurs_n && v >= (uintptr_t)c + 64) {
         off = v - ((uintptr_t)c + 64); idx = off / c->stride;
         p = (uintptr_t)c + 64 + idx * c->stride + 8;
+        if (c->rec == 0 && !c->stayed && p > (uintptr_t)(yn->cls[c->bsi].cur == c ? yn->cls[c->bsi].bump : c->bump))
+            return 0;                   /* nothing was made there yet: what it holds is older */
         if (idx * c->stride + c->stride <= 65536 - 64 && Y_KIND((void *)p) == 0x80 && Y_IS_NOW(yn, (void *)p)) {
             ss_stat[1]++;
             y_note((void *)p);       /* before it is counted, which can make it old */
@@ -20308,6 +20317,11 @@ static void y_collect(JSRuntime *rt)
     for (i = j = 0; i < yn->nurs_n; i++) {
         YChunk *c = yn->nurs[i];
         bool waits = c->rec == 1;       /* on the list of those with room already */
+
+        /* Cells that were never written hold what an earlier use of the chunk left, maybe with cells of another size. From now on a cell is known by
+           its first words. Few chunks have such cells: those that were being filled. */
+        if (c->rec == 0 && !c->stayed && Y_SIDE_OF(c)->live != 0)
+            y_tail_clear(c);
         c->ymode = 0; c->rec = waits;
         c->listed = false;
         if (Y_SIDE_OF(c)->live == 0) { yn->cnt[5]++; y_chunk_release(c); }
