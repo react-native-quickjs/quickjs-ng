@@ -29,7 +29,7 @@ Runs a full collection of cycles now.
 void JS_RunGCWithoutSiteCaches(JSRuntime *rt);
 ```
 
-The same, and every place in the code forgets the shapes of the objects it met. Those keep prototypes, and with them the whole context of an object that is gone, for as long as the function lives. Call it after freeing a context whose objects others used. The code learns the shapes again when it runs. Compiled code keeps what it was made for.
+The same, and every place in the code forgets the shapes of the objects it met. Those keep prototypes, and with them the whole context of an object that is gone, for as long as the function lives. Call it after freeing a context whose objects others used. The code learns the shapes again when it runs. Compiled code that knows such an object is thrown away.
 
 | Parameter | Description |
 |---|---|

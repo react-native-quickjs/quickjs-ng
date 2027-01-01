@@ -1710,6 +1710,9 @@ static void js_jit_free_context(JSContext *ctx);
 static void js_jit_no_ta_stores(JSRuntime *rt);
 static void js_jit_here(JSRuntime *rt);
 static void js_jit_set_limit(JSRuntime *rt);
+static void js_jit_forget_met(JSRuntime *rt, struct JSFunctionBytecode *b);
+static void js_jit_forget(JSRuntime *rt);
+static void jit_sweep(JSRuntime *rt);
 #if QJS_EMBED
 static void js_jit_never(JSRuntime *rt, JSValueConst func);
 #endif
@@ -4425,6 +4428,7 @@ static inline void js_aot_mark_prototype(JSRuntime *rt, JSObject *p);
 enum { JS_AOT_EV_ADD = 1, JS_AOT_EV_STORE, JS_AOT_EV_EDIT, JS_AOT_EV_PROTO, JS_AOT_EV_CONSTRUCT };
 static void js_aot_obj_event(JSRuntime *rt, JSObject *p, int ev, JSAtom atom, JSValueConst val);
 static void js_aot_facts_free(JSRuntime *rt);
+static void js_aot_facts_sweep(JSRuntime *rt);
 static void js_aot_layout_facts_break(JSRuntime *rt, uint32_t layout_id);
 static void js_aot_layouts_check_chain(JSRuntime *rt, JSObject *p, JSAtom atom, bool adding);
 static inline void js_aot_proto_changed(JSRuntime *rt, JSObject *p, JSAtom atom, bool adding)
@@ -20918,8 +20922,21 @@ static void js_drop_site_caches(JSRuntime *rt)
             all[i++] = b;
         }
     }
-    for (i = 0; i < n; i++)
+#if QJS_JIT
+    if (rt->jit != NULL)
+        js_jit_forget(rt);
+#endif
+    for (i = 0; i < n; i++) {
         js_site_caches_reset(rt, all[i]);
+#if QJS_JIT
+        if (all[i]->jit != NULL)
+            js_jit_forget_met(rt, all[i]);
+#endif
+    }
+#if QJS_JIT
+    if (rt->jit != NULL)
+        jit_sweep(rt);          /* what forgot, as far as no frame is in it */
+#endif
     for (i = 0; i < n; i++)
         JS_FreeValueRT(rt, JS_MKPTR(JS_TAG_FUNCTION_BYTECODE, all[i]));
     js_free_rt(rt, all);
@@ -20936,6 +20953,7 @@ static void js_gc_drop_look(JSRuntime *rt)
         rt->gc_drop_sites = false;
         js_drop_site_caches(rt);
     }
+    js_aot_facts_sweep(rt);     /* the objects of those that broke */
     js_putadd_release(rt);
     if (rt->forin_shape) {
         js_free_shape(rt, rt->forin_shape);

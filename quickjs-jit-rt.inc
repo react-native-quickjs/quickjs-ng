@@ -416,6 +416,7 @@ static void js_jit_start(JSJit *J);
 static void js_jit_base_make(JSJit *J, JSFunctionBytecode *b);
 static void js_jit_base_free(JSJit *J, struct JSJitBase *base);
 static void js_jit_prof_start(JSRuntime *rt, JSFunctionBytecode *b, int again);
+static void jit_target_free(JSRuntime *rt, JSJitTarget *t);
 static int jit_fb_make(JSRuntime *rt, JSFunctionBytecode *b);
 static JSJitFn *jit_fn(JSRuntime *rt, JSFunctionBytecode *b);
 static void js_jit_cancel(struct JSJitJob *job);
@@ -3459,7 +3460,7 @@ static void jit_sweep(JSRuntime *rt)
         JSJitCode *co = list_entry(el, JSJitCode, link), **p;
 
         /* objects of the nursery may still have shapes that only this code holds */
-        if (co->job != NULL || co->died == rt->jit->ncollect || jit_live(rt, co))
+        if (co->job != NULL || (co->died == rt->jit->ncollect && rt->nursery != NULL) || jit_live(rt, co))
             continue;
         for (p = &co->b->jit->code; *p != NULL && *p != co; p = &(*p)->next)
             ;
@@ -4024,6 +4025,47 @@ static void js_jit_free_fn(JSRuntime *rt, JSFunctionBytecode *b)
     for (k = 0; k < jf->nloop; k++)
         js_free_rt(rt, jf->ltypes[k]);
     js_free_rt(rt, jf);
+}
+
+/* The function forgets the objects it met, and the code made for them: see JS_RunGCWithoutSiteCaches. That says nothing against it, so it is watched again
+   at once. Code that a frame is still in, and its references, go later (jit_sweep). */
+static void js_jit_forget_met(JSRuntime *rt, JSFunctionBytecode *b)
+{
+    JSJitFn *jf = b->jit;
+    JSJitCode *co;
+    uint32_t i, n;
+    int k, killed = 0;
+
+    for (co = jf->code; co != NULL; co = co->next)
+        if (!co->dead && (co->refs.nv != 0 || co->refs.nsh != 0)) {
+            jit_kill(rt, co);
+            killed = 1;
+        }
+    for (i = 0; i < jf->ncalls; i++)
+        if (jf->calls[i].n != JC_MANY) {
+            for (k = 0; k < jf->calls[i].n; k++)
+                jit_target_free(rt, &jf->calls[i].t[k]);
+            jf->calls[i].n = 0;
+        }
+    n = jf->ngets;
+    jf->ngets = 0;
+    for (i = 0; i < n; i++) {
+        if (jf->gets[i].shape) js_free_shape(rt, jf->gets[i].shape);
+        if (jf->gets[i].holder) JS_FreeValueRT(rt, JIT_OBJVAL(jf->gets[i].holder));
+        if (jf->gets[i].getter) JS_FreeValueRT(rt, JIT_OBJVAL(jf->gets[i].getter));
+    }
+    n = jf->naccs;
+    jf->naccs = 0;
+    for (i = 0; i < n; i++) {
+        JS_FreeValueRT(rt, jf->accs[i].key);
+        for (k = 0; k < jf->accs[i].n; k++) {
+            js_free_shape(rt, jf->accs[i].w[k].sh);
+            if (jf->accs[i].w[k].to) js_free_shape(rt, jf->accs[i].w[k].to);
+        }
+    }
+    if (killed && jf->state == JIT_READY)
+        js_jit_prof_start(rt, b, 1);
+    js_jit_set_tab(rt, b);
 }
 
 static void js_jit_mark_fn(JSRuntime *rt, JSFunctionBytecode *b, JS_MarkFunc *mark_func)
