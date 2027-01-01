@@ -432,7 +432,7 @@ typedef struct JJLayout {
     /* a C function, and the frame the engine wants to find while it runs */
     int32_t off_cfn, off_cfn_magic, off_rt_classes, class_size, off_class_call, off_rt_frame, off_rt_cur, off_rt_forin_shape, off_rt_forin_key, off_rt_forin_idx,
             off_rt_forin_atom, off_rt_atoms, off_forin, off_forin_obj, off_forin_idx, off_forin_pin, off_mapit, off_mapit_kind, off_mapit_cur, off_rec_count,
-            off_rec_empty, off_rec_map, off_rec_link, off_rec_next, off_rec_key, off_rec_value, off_map_records, off_shape_table, off_shape_mask, off_shape_count, off_shape_ysite,
+            off_rec_empty, off_rec_map, off_rec_link, off_rec_next, off_rec_key, off_rec_value, off_map_records, off_shape_table, off_shape_prop, off_shape_mask, off_shape_count, off_shape_ysite,
             off_str_kind;
     int32_t frame_size, off_frame_prev, off_frame_func, off_frame_argv, off_frame_counts, off_frame_regs, off_frame_light, off_frame_rec;
     int32_t off_ctx_rt, off_rt_onechar;         /* the strings of one character below 256, where they were asked for before */

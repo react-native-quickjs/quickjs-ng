@@ -702,7 +702,7 @@ typedef struct JSMallocBlockHeader {
 #endif
 
 #if QJS_HEAD8
-/* What an object has in place of a JSMallocBlockHeader. `word` is the address of its shape, a multiple of 32 in the 128 MB from 0x08000000 on (quickjs-shapemem.inc), with the flags that
+/* What an object has in place of a JSMallocBlockHeader. `word` is the address of its shape, a multiple of 32 below 0x10000000 (quickjs-shapemem.inc), with the flags that
    are tested often or that few objects have in the bits this leaves; its highest bit is JSMallocBlockHeader.is_object of any other block. Most objects have none of
    the flags, so one comparison of the word tells their shape.
    The count has 16 bits. `more`: js_rc_more has the references that do not fit. In a cell of the nursery the sign is set (Y_RCB).
@@ -3732,6 +3732,9 @@ struct JSShape {
     JSShape *parent; /* strong reference to the shape this one was derived from */
     JSObject *proto;
     JSShapeNames *names; /* what for-in and Object.keys found out, or NULL: few shapes are ever asked */
+#if QJS_HEAD8
+    JSShapeProperty *prop; /* behind the hash table, which is in another block when the two are large: there is little room for shapes */
+#endif
     uint32_t hash_table[]; /* prop_hash_mask + 1 elements, then prop[prop_size] */
 };
 
@@ -14885,21 +14888,10 @@ static JSValue JS_ConcatString(JSContext *ctx, JSValue op1, JSValue op2)
 
 /* Shape support */
 
-static void *js_shape_malloc(JSContext *ctx, size_t size)
-{
-#if QJS_SHAPE32
-    void *p = js_shape_malloc_rt(ctx->rt, size);
-
-    if (unlikely(p == NULL))
-        JS_ThrowOutOfMemory(ctx);
-    return p;
-#else
-    return js_gc_malloc(ctx, size);
-#endif
-}
 #if !QJS_SHAPE32
 #define js_shape_malloc_rt js_gc_malloc_rt
 #endif
+#define JS_SHAPE_NEAR 1024      /* a larger shape has its names in a block of their own */
 
 static inline size_t get_shape_size(size_t hash_size, size_t prop_size)
 {
@@ -14907,16 +14899,14 @@ static inline size_t get_shape_size(size_t hash_size, size_t prop_size)
         prop_size * sizeof(JSShapeProperty);
 }
 
-static inline JSShape *get_shape_from_alloc(void *sh_alloc, size_t hash_size)
-{
-    (void)hash_size;
-    return (JSShape *)sh_alloc; /* shape sits at the allocation start */
-}
 
 /* one-past-the-end of the hash bucket array; buckets are addressed as
    prop_hash_end(sh)[-h - 1] for h in [0, prop_hash_mask], in BOTH layouts. */
 static inline uint32_t *prop_hash_end(JSShape *sh)
 {
+#if QJS_HEAD8
+    return (uint32_t *)(void *)sh->prop;
+#else
     return sh->hash_table + sh->prop_hash_mask + 1;
 #endif
 }
@@ -14924,13 +14914,60 @@ static inline uint32_t *prop_hash_end(JSShape *sh)
 /* the JSShapeProperty array */
 static inline JSShapeProperty *get_shape_prop(JSShape *sh)
 {
+#if QJS_HEAD8
+    return sh->prop;
+#else
     return (JSShapeProperty *)(void *)(sh->hash_table + sh->prop_hash_mask + 1);
 #endif
 }
 
-static inline void *get_alloc_from_shape(JSShape *sh)
+/* Memory for a shape with so many buckets and properties; js_shape_body is to be called when what is before the hash table was written. */
+typedef struct JSShapeBlock { JSShape *sh; JSShapeProperty *prop; } JSShapeBlock;
+static bool js_shape_block_rt(JSRuntime *rt, JSShapeBlock *b, uint32_t hash_size, uint32_t prop_size)
 {
-    return sh; /* shape sits at the allocation start */
+    const size_t size = get_shape_size(hash_size, prop_size);
+
+#if QJS_HEAD8
+    if (size > JS_SHAPE_NEAR) {
+        uint32_t *t = js_malloc_rt(rt, size - sizeof(JSShape));
+
+        if (t == NULL)
+            return false;
+        b->prop = (JSShapeProperty *)(void *)(t + hash_size);
+        b->sh = js_shape_malloc_rt(rt, sizeof(JSShape));
+        if (b->sh == NULL)
+            js_free_rt(rt, t);
+        return b->sh != NULL;
+    }
+#endif
+    b->sh = js_shape_malloc_rt(rt, size);
+    b->prop = b->sh != NULL ? (JSShapeProperty *)(void *)(b->sh->hash_table + hash_size) : NULL;
+    return b->sh != NULL;
+}
+static inline bool js_shape_block(JSContext *ctx, JSShapeBlock *b, uint32_t hash_size, uint32_t prop_size)
+{
+    if (likely(js_shape_block_rt(ctx->rt, b, hash_size, prop_size)))
+        return true;
+    JS_ThrowOutOfMemory(ctx);
+    return false;
+}
+static inline void js_shape_body(const JSShapeBlock *b)
+{
+#if QJS_HEAD8
+    b->sh->prop = b->prop;
+#else
+    (void)b;
+#endif
+}
+static void js_shape_block_free(JSRuntime *rt, JSShape *sh)
+{
+#if QJS_HEAD8
+    uint32_t *t = prop_hash_end(sh) - (sh->prop_hash_mask + 1);
+
+    if (unlikely(t != sh->hash_table))
+        js_free_rt(rt, t);
+#endif
+    js_free_rt(rt, sh);
 }
 
 static int init_shape_hash(JSRuntime *rt)
@@ -15048,13 +15085,13 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
                                          int hash_size, int prop_size, JSClassID class_id, size_t body)
 {
     JSRuntime *rt = ctx->rt;
-    void *sh_alloc;
+    JSShapeBlock b;
     JSShape *sh;
 
-    sh_alloc = js_shape_malloc(ctx, get_shape_size(hash_size, prop_size));
-    if (!sh_alloc)
+    if (!js_shape_block(ctx, &b, hash_size, prop_size))
         return NULL;
-    sh = get_shape_from_alloc(sh_alloc, hash_size);
+    sh = b.sh;
+    js_shape_body(&b);
     JS_REF_COUNT(sh) = 1;
     add_gc_object(rt, GC_HDR(sh), JS_GC_OBJ_TYPE_SHAPE);
     if (proto) {
@@ -15170,19 +15207,17 @@ static int js_new_shape_with(JSContext *ctx, JSShape **psh, JSValueConst proto, 
 static JSShape *js_clone_shape(JSContext *ctx, JSShape *sh1)
 {
     JSShape *sh;
-    void *sh_alloc, *sh_alloc1;
-    size_t size;
+    JSShapeBlock b;
     JSShapeProperty *pr;
     uint32_t i, hash_size;
 
     hash_size = sh1->prop_hash_mask + 1;
-    size = get_shape_size(hash_size, sh1->prop_size);
-    sh_alloc = js_shape_malloc(ctx, size);
-    if (!sh_alloc)
+    if (!js_shape_block(ctx, &b, hash_size, sh1->prop_size))
         return NULL;
-    sh_alloc1 = get_alloc_from_shape(sh1);
-    memcpy(sh_alloc, sh_alloc1, size);
-    sh = get_shape_from_alloc(sh_alloc, hash_size);
+    sh = b.sh;
+    memcpy(sh, sh1, sizeof(JSShape));
+    js_shape_body(&b);
+    memcpy(prop_hash_end(sh) - hash_size, prop_hash_end(sh1) - hash_size, get_shape_size(hash_size, sh1->prop_size) - sizeof(JSShape));
     JS_REF_COUNT(sh) = 1;
     add_gc_object(ctx->rt, GC_HDR(sh), JS_GC_OBJ_TYPE_SHAPE);
     sh->is_hashed = false;
@@ -15431,7 +15466,7 @@ static void js_free_shape0(JSRuntime *rt, JSShape *sh)
             js_free_shape(rt, parent);
     }
     js_free_rt(rt, sh->names);
-    js_free_rt(rt, get_alloc_from_shape(sh));
+    js_shape_block_free(rt, sh);
 }
 
 static void js_free_shape(JSRuntime *rt, JSShape *sh)
@@ -16270,7 +16305,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
     uint32_t new_size, new_hash_size, new_hash_mask, i;
     JSShapeProperty *pr;
     JSProperty *moved = NULL;
-    void *sh_alloc;
+    JSShapeBlock b;
     intptr_t h;
 
     sh = *psh;
@@ -16303,16 +16338,16 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         JSShape *old_sh;
         /* resize the hash table and the properties */
         old_sh = sh;
-        sh_alloc = js_shape_malloc(ctx, get_shape_size(new_hash_size, new_size));
-        if (!sh_alloc) {
+        if (!js_shape_block(ctx, &b, new_hash_size, new_size)) {
             js_free(ctx, moved);
             return -1;
         }
-        sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+        sh = b.sh;
         gcp_leave(ctx->rt, old_sh);
         /* copy the shape header, then the properties. Their location relative
            to the struct differs by layout, so copy via get_shape_prop(). */
         memcpy(sh, old_sh, sizeof(JSShape));
+        js_shape_body(&b);
         gcb_has_objects(ctx->rt, sh);
         /* the GC/refcount fields live in the block header, not the struct, so
            the memcpy above did not carry them: transfer them explicitly */
@@ -16335,7 +16370,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
                 prop_hash_end(sh)[-h - 1] = i + 1;
             }
         }
-        js_free(ctx, get_alloc_from_shape(old_sh));
+        js_shape_block_free(ctx->rt, old_sh);
         /* A shape allocation was released outside js_free_shape0, so advance
            shape_free_epoch too, or a stub cache entry keyed on this address
            could alias the next shape allocated here. */
@@ -16345,20 +16380,21 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
         JSShape *old_sh = sh;
         size_t old_size = get_shape_size(new_hash_size, old_sh->prop_size), size = get_shape_size(new_hash_size, new_size);
 
-        sh_alloc = js_shape_malloc(ctx, size);
-        if (unlikely(!sh_alloc)) {
+        if (unlikely(!js_shape_block(ctx, &b, new_hash_size, new_size))) {
             js_free(ctx, moved);
             return -1;
         }
         gcp_leave(ctx->rt, old_sh);
-        memcpy(sh_alloc, get_alloc_from_shape(old_sh), old_size < size ? old_size : size);
-        sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+        sh = b.sh;
+        memcpy(sh, old_sh, sizeof(JSShape));
+        js_shape_body(&b);
+        memcpy(prop_hash_end(sh) - new_hash_size, prop_hash_end(old_sh) - new_hash_size, (old_size < size ? old_size : size) - sizeof(JSShape));
         JS_REF_COUNT(sh) = JS_REF_COUNT(old_sh);
         JS_SET_GC_TYPE(sh, JS_GC_TYPE(old_sh));
         JS_SET_GC_MARK(sh, JS_GC_MARK(old_sh));
         JS_SET_GC_NOTRACE(sh, 0);
         gcb_has_objects(ctx->rt, sh);
-        js_free(ctx, get_alloc_from_shape(old_sh));
+        js_shape_block_free(ctx->rt, old_sh);
         /* the shape is at another address now */
         ctx->rt->shape_free_epoch++;
     }
@@ -16378,7 +16414,7 @@ static no_inline int resize_properties(JSContext *ctx, JSShape **psh,
 static int compact_properties(JSContext *ctx, JSObject *p)
 {
     JSShape *sh, *old_sh;
-    void *sh_alloc;
+    JSShapeBlock b;
     intptr_t h;
     uint32_t new_hash_size, i, j, new_hash_mask, new_size;
     JSShapeProperty *old_pr, *pr;
@@ -16398,12 +16434,12 @@ static int compact_properties(JSContext *ctx, JSObject *p)
 
     /* resize the hash table and the properties */
     old_sh = sh;
-    sh_alloc = js_shape_malloc_rt(ctx->rt, get_shape_size(new_hash_size, new_size));
-    if (!sh_alloc)
+    if (!js_shape_block_rt(ctx->rt, &b, new_hash_size, new_size))
         return -1; /* no exception: the object stays as it is */
-    sh = get_shape_from_alloc(sh_alloc, new_hash_size);
+    sh = b.sh;
     gcp_leave(ctx->rt, old_sh);
     memcpy(sh, old_sh, sizeof(JSShape));
+    js_shape_body(&b);
     gcb_has_objects(ctx->rt, sh);
     /* the GC/refcount fields live in the block header, not the struct, so the
        memcpy above did not carry them: transfer them explicitly */
@@ -16446,7 +16482,7 @@ static int compact_properties(JSContext *ctx, JSObject *p)
     sh->prop_count = j;
 
     JS_SET_SHAPE(p, sh);
-    js_free(ctx, get_alloc_from_shape(old_sh));
+    js_shape_block_free(ctx->rt, old_sh);
     /* see resize_properties above */
     ctx->rt->shape_free_epoch++;
 

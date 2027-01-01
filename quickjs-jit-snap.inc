@@ -277,6 +277,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     l->off_map_records = offsetof(JSMapState, records);
     l->off_shape_table = offsetof(JSShape, hash_table);
     l->off_shape_mask = offsetof(JSShape, prop_hash_mask);
+#if QJS_HEAD8
+    l->off_shape_prop = offsetof(JSShape, prop);
+#endif
     l->off_shape_count = offsetof(JSShape, prop_count);
     l->off_shape_ysite = offsetof(JSShape, y_site);
     l->off_str_hash = offsetof(JSString, hash_next) - 4;

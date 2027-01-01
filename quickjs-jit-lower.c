@@ -2168,8 +2168,12 @@ static void forin_step(L *l, uint32_t slow, uint32_t done)
     ja_cmp(A, 0, i, JR_S0);
     ja_jcc(A, JCC_AE, over);
     /* the fields follow the hash table */
-    sh_ld(l, JSZ_32, JR_S0, pin, l->lay->off_shape_mask);
-    ja_lea(A, JR_S1, pin, JR_S0, 2, lay->off_shape_table + 4);
+    if (lay->one_head) {
+        ja_ld(A, JSZ_64, JR_S1, pin, lay->off_shape_prop);
+    } else {
+        sh_ld(l, JSZ_32, JR_S0, pin, l->lay->off_shape_mask);
+        ja_lea(A, JR_S1, pin, JR_S0, 2, lay->off_shape_table + 4);
+    }
     ja_lea(A, JR_S1, JR_S1, i, 3, 0);
     ja_ld(A, JSZ_32, JR_S0, JR_S1, 0);
     ja_ld(A, JSZ_32, JR_S1, JR_S1, 4);
