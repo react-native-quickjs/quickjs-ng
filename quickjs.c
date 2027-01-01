@@ -41751,7 +41751,8 @@ regvm_pic_install(rt, &pic[s2], &REGVM_PIC_HOLDERS(b)[s2],
    pre-add shape, extensible and non-exotic, and no prototype interceptor has
    appeared. Grow the property array if needed, install the new shape, and
    write the slot with a duplicated value. Returns 1 on a hit, 0 on a miss, -1
-   after an allocation threw. */
+   after an allocation threw. Without `b` the caller has looked whether the object
+   gets that very shape (JS_LEADS). */
 static inline __attribute__((always_inline)) int regvm_put_add_apply_i(JSContext *ctx, JSFunctionBytecode *b, JSObject *p, JSValue v,
                                                                        int site, int yok, JSShape *nsh, uint32_t off)
 {
@@ -48744,7 +48745,7 @@ static int regvm_define_value(JSContext *ctx, JSFunctionBytecode *b, JSValue ov,
             JSShapeProperty *prs;
             if (likely(JS_EXTENSIBLE(po) && !JO_W(po)->is_prototype && JS_SHAPE(po)->is_hashed)) {
                 JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, JS_SHAPE(po), atom);
-                if (pe != NULL) {
+                if (pe != NULL && likely(JS_LEADS(po, pe->to_shape))) {
                     int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
                     if (likely(ah > 0))
                         return 0;
@@ -51682,7 +51683,7 @@ static int regvm_define_private_value(JSContext *ctx, JSFunctionBytecode *b, JSV
         if (likely(!JO_W(po)->is_exotic && JS_EXTENSIBLE(po) && !JO_W(po)->is_prototype && JS_SHAPE(po)->is_hashed)) {
             JSAtom atom = js_symbol_to_atom(ctx, kv);
             JSPutAddEntry *pe = js_putadd_probe_def(ctx->rt, JS_SHAPE(po), atom);
-            if (pe != NULL) {
+            if (pe != NULL && likely(JS_LEADS(po, pe->to_shape))) {
                 /* the shape has no such property, so the definition cannot already exist */
                 int ah = regvm_put_add_apply_i(ctx, b, po, val, -1, 1, pe->to_shape, pe->off);
                 if (likely(ah > 0))
