@@ -51,7 +51,7 @@ static inline bool qjs_is_counted(JSValueConst v)
 {
     return (uint32_t)((uint64_t)v >> 48) < 7;
 }
-/* Parks a value whose count just reached zero. Not a safepoint. */
+/* Parks a value whose count just reached zero as far as its word says. Not a safepoint. */
 JS_EXTERN void JS_CountReachedZero(JSRuntime *rt, JSValue v);
 
 /* Takes a count. This is the only right way to do it: an object of the nursery has to be recorded. */
@@ -66,7 +66,11 @@ static inline void qjs_uncount(JSRuntime *rt, JSValue v)
 {
     if (qjs_is_counted(v)) {
         /* the count is the word before the block */
+#if defined(QJS_HEAD8) && QJS_HEAD8
+        int16_t *count = (int16_t *)(uintptr_t)((uint64_t)v & 0xffffffffffffULL) - 2;
+#else
         int32_t *count = (int32_t *)(uintptr_t)((uint64_t)v & 0xffffffffffffULL) - 1;
+#endif
 
         if (--*count == 0)
             JS_CountReachedZero(rt, v);
@@ -112,10 +116,17 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
 
 /* Where the class id (uint16_t) of an object is, where its class data starts,
    and how large it is without fields and properties, in bytes from the address
-   that is the value of the object. */
+   that is the value of the object. With QJS_HEAD8, which is to be defined as it
+   was for the engine, the class id is that of the object's shape. */
+#if defined(QJS_HEAD8) && QJS_HEAD8
+#define QJS_SHAPE_CLASS_ID_OFFSET 34
+#define QJS_OBJECT_DATA_OFFSET 0
+#define QJS_OBJECT_SIZE 24
+#else
 #define QJS_OBJECT_CLASS_ID_OFFSET 2
 #define QJS_OBJECT_DATA_OFFSET 16
 #define QJS_OBJECT_SIZE 40
+#endif
 
 static inline bool qjs_is_object(JSValueConst v)
 {
@@ -123,7 +134,13 @@ static inline bool qjs_is_object(JSValueConst v)
 }
 static inline unsigned qjs_class_id(JSValueConst obj)
 {
+#if defined(QJS_HEAD8) && QJS_HEAD8
+    const uintptr_t shape = ((const uint32_t *)(uintptr_t)obj)[-2] & 0x0fffffe0u;
+
+    return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
+#else
     return *(const uint16_t *)((const char *)(uintptr_t)obj + QJS_OBJECT_CLASS_ID_OFFSET);
+#endif
 }
 /* An object with internal fields. */
 static inline bool qjs_is_host_object(JSValueConst v)

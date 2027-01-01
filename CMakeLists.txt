@@ -348,6 +348,10 @@ if(QJS_EMBED)
     # the register VM and values of one word, which quickjs-embed.h describes
     target_compile_definitions(qjs PUBLIC QJS_EMBED=1 QJS_REGVM=1 QJS_NAN_BOXING64=1)
 endif()
+xoption(QJS_HEAD8 "Objects with a header of 8 bytes: less memory, a little slower (64-bit Linux and Android)" OFF)
+if(QJS_HEAD8)
+    target_compile_definitions(qjs PUBLIC QJS_HEAD8=1)
+endif()
 target_compile_definitions(qjs PRIVATE ${qjs_defines})
 # The interpreter: the register VM with values of one word, which is the fastest, wherever the compiler and the processor can have it, and the stack VM
 # elsewhere. What CMAKE_C_FLAGS says of QJS_REGVM is kept as it is, and then nothing is chosen here.

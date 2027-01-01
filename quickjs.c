@@ -581,8 +581,13 @@ typedef struct JSMallocState {
    it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
    of its shape, and the room for properties follows from the size of its block. There is no place then for the kind of a packed array, hosts of QJS_EMBED know
    the other layout, and with AddressSanitizer a block does not know its size. */
+#ifndef QJS_HEAD8
+#define QJS_HEAD8 0
+#endif
 #ifndef QJS_SHAPE32
-#if defined(__linux__) && UINTPTR_MAX > UINT32_MAX && !QJS_PACKED_ARRAYS && !QJS_EMBED && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC)
+#if QJS_HEAD8
+#define QJS_SHAPE32 1
+#elif defined(__linux__) && UINTPTR_MAX > UINT32_MAX && !QJS_PACKED_ARRAYS && !QJS_EMBED && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC)
 #define QJS_SHAPE32 1
 #else
 #define QJS_SHAPE32 0
@@ -591,16 +596,13 @@ typedef struct JSMallocState {
 #ifndef QJS_SMALL_HEAD
 #define QJS_SMALL_HEAD QJS_SHAPE32
 #endif
-#if QJS_SMALL_HEAD && (!QJS_SHAPE32 || QJS_PACKED_ARRAYS || QJS_EMBED)
+#if QJS_SMALL_HEAD && !QJS_HEAD8 && (!QJS_SHAPE32 || QJS_PACKED_ARRAYS || QJS_EMBED)
 #error "QJS_SMALL_HEAD needs QJS_SHAPE32, and goes with neither QJS_PACKED_ARRAYS nor QJS_EMBED"
 #endif
 /* QJS_HEAD8: what an object has besides its properties are the 8 bytes in front of it, which other blocks have from the allocator: its shape with the flags, its
    reference count in 16 bits, and what the collector notes (JSObjHead). */
-#ifndef QJS_HEAD8
-#define QJS_HEAD8 0
-#endif
-#if QJS_HEAD8 && !QJS_SMALL_HEAD
-#error "QJS_HEAD8 needs QJS_SMALL_HEAD"
+#if QJS_HEAD8 && (!QJS_SMALL_HEAD || QJS_PACKED_ARRAYS || !defined(__linux__) || UINTPTR_MAX <= UINT32_MAX)
+#error "QJS_HEAD8 needs QJS_SMALL_HEAD and a 64-bit Linux, and does not go with QJS_PACKED_ARRAYS"
 #endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
@@ -24831,7 +24833,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (sh->proto == proto)
         return true;
 #if QJS_EMBED
-    if (unlikely(JO_T(p)->is_uncatchable_error && JS_CLASS(p) != JS_CLASS_ERROR)) {
+    if (unlikely(JS_IS_UNCATCHABLE(p) && JS_CLASS(p) != JS_CLASS_ERROR)) {
         if (throw_flag) {
             JS_ThrowTypeError(ctx, "Immutable prototype object cannot have its prototype set");
             return -1;

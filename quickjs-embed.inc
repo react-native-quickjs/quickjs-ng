@@ -3,7 +3,12 @@
  * there under QJS_EMBED.
  */
 
-_Static_assert(offsetof(JSObject, class_id_) == QJS_OBJECT_CLASS_ID_OFFSET && offsetof(JSObject, u) == QJS_OBJECT_DATA_OFFSET &&
+#if QJS_HEAD8
+_Static_assert(offsetof(JSShape, class_id) == QJS_SHAPE_CLASS_ID_OFFSET && JS_HEAD_SHAPE == 0x0fffffe0u && offsetof(JSObjHead, rc) == 4, "and of its shape");
+#else
+_Static_assert(offsetof(JSObject, class_id_) == QJS_OBJECT_CLASS_ID_OFFSET, "quickjs-embed.h says where the class is");
+#endif
+_Static_assert(offsetof(JSObject, u) == QJS_OBJECT_DATA_OFFSET &&
                sizeof(JSObject) == QJS_OBJECT_SIZE, "quickjs-embed.h says where the parts of an object are");
 _Static_assert(offsetof(JSMallocBlockHeader, user_data) - offsetof(JSMallocBlockHeader, ref_count) == 4 && JS_TAG_OBJECT == 0 && JS_TAG_STRING == 4 &&
                JS_TAG_SYMBOL == 5 && JS_TAG_INT == 7, "quickjs-embed.h reads values and their counts");
@@ -63,6 +68,10 @@ void JS_SetContextHostValue(JSContext *ctx, JSValue v)
 
 void JS_CountReachedZero(JSRuntime *rt, JSValue v)
 {
+#if QJS_HEAD8
+    if (js_rc_left(JS_VALUE_GET_PTR(v)))
+        return;
+#endif
     js_free_value_rt(rt, v);
 }
 
@@ -380,7 +389,7 @@ static JSValue js_host_call(JSContext *ctx, JSContext *realm, const QJSHostFn *f
     REGVM_SET_ROOT(sf, NULL, 0);
     rt->current_stack_frame = sf;
     sf->is_strict_mode = false;
-    JO_T(sf)->is_constructor = !JS_IsUndefined(new_target);
+    sf->is_constructor = !JS_IsUndefined(new_target);
     sf->cur_func = unsafe_unconst(func_obj);
     sf->arg_count = argc;
     sf->arg_buf = (JSValue *)argv;

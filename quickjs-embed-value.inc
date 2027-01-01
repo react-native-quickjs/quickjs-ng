@@ -855,7 +855,13 @@ int JS_SetImmutablePrototype(JSContext *ctx, JSValueConst obj)
         JS_ThrowTypeError(ctx, "the prototype of this value cannot be made immutable");
         return -1;
     }
+#if QJS_HEAD8
+    if (js_shape_prepare_update(ctx, p, NULL))
+        return -1;
+    JS_SHAPE(p)->is_uncatchable = 1;
+#else
     JO_T(p)->is_uncatchable_error = 1;
+#endif
     return 0;
 }
 
