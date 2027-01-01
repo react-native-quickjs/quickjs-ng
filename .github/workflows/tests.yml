@@ -1,6 +1,6 @@
 name: tests
 
-# One runner for each system, and three for Linux on x64, which has the most to do. Each builds the engine in several configurations and tests them:
+# One runner for each system, and several for Linux on x64, which has the most to do. Each builds the engine in several configurations and tests them:
 # .github/ci/check.sh, which has the list for each system and can be run by hand. Linux builds for Android too, and macOS for iOS.
 on:
   push:
@@ -28,10 +28,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux x64 interpreters and Android, runner: ubuntu-24.04, cc: clang-19, only: stack stack-asan register-asan ahead embed embed-asan embed-minimal android android-32 modules-android }
+          - { name: Linux x64 interpreters and Android, runner: ubuntu-24.04, cc: clang-19, only: stack stack-asan register-asan ahead android android-32 modules-android }
+          - { name: Linux x64 in a host, runner: ubuntu-24.04, cc: clang-19, only: embed embed-asan embed-minimal }
           - { name: Linux x64 compilers, runner: ubuntu-24.04, cc: clang-19, only: jit jit-asan jit-checks }
           - { name: Linux x64 modules, runner: ubuntu-24.04, cc: clang-19, only: modules modules-asan }
-          - { name: Linux x64 collector, runner: ubuntu-24.04, cc: clang-19, only: collector collector-asan }
+          - { name: Linux x64 collector, runner: ubuntu-24.04, cc: clang-19, only: collector }
+          - { name: Linux x64 collector with an address checker, runner: ubuntu-24.04, cc: clang-19, only: collector-asan }
           - { name: Linux x64 no memory, runner: ubuntu-24.04, cc: clang-19, only: alloc-fail alloc-fail-stack alloc-fail-asan alloc-fail-embed }
           - { name: Linux arm64, runner: ubuntu-24.04-arm, cc: clang-19 }
           - { name: macOS and iOS, runner: macos-26, cc: clang }
