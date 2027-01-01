@@ -112,7 +112,7 @@ static inline JSValue *js_host_slots(JSContext *ctx, size_t n)
 
     if (unlikely(hs->base == NULL)) {
         /* the runtime's own; the system gives memory for them as they are used */
-        hs->base = hs->top = malloc(JS_OWN_SLOTS * sizeof(JSValue));
+        hs->base = hs->top = js_table_malloc(ctx->rt, JS_OWN_SLOTS * sizeof(JSValue));
         if (hs->base == NULL) {
             JS_ThrowOutOfMemory(ctx);
             return NULL;
@@ -652,7 +652,7 @@ static void js_embed_release(JSRuntime *rt)
     }
     e->requests_end = &e->requests;
     js_mutex_unlock(&js_embed_mutex);
-    free(e->own.base);
+    js_table_free(rt, e->own.base);
     e->own.base = e->own.top = e->own.limit = NULL;
 }
 

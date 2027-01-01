@@ -25,6 +25,11 @@ bool lre_check_stack_overflow(void *opaque, size_t alloca_size)
     return false;
 }
 
+bool lre_has_own_allocator(void *opaque)
+{
+    return false;
+}
+
 int lre_check_timeout(void *opaque)
 {
     return 0;
