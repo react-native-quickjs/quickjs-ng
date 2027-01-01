@@ -223,6 +223,9 @@ for (const [t, get1, a, b] of [[I8, arrayGetS, -3, 100], [I16, arrayGetS, -300, 
   }
 }
 
+// what is converted in code that is not reached can stand for a reference that is not null
+ok(new WebAssembly.Module(new Uint8Array([0,0x61,0x73,0x6d,1,0,0,0, 1,11,2,0x60,0,1,0x64,0x6f,0x60,0,1,0x64,0x6e, 3,4,3,0,1,1, 10,21,3, 5,0,0,0xfb,0x1b,0x0b, 5,0,0,0xfb,0x1a,0x0b, 7,0,0,0xfb,0x1b,0xfb,0x1a,0x0b])));
+
 // small integers, equality, and the way to external references and back
 {
   const m = new Mod(), S = m.rec([{ fields: [] }]);

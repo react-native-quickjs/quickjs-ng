@@ -339,8 +339,10 @@ static void gc_op(W *w)
         break;
     case 24: case 25: br_on_cast(w, op == 25); break;
     case 26: case 27:                           /* any.convert_extern, extern.convert_any */
+        /* a value of code that is not reached may be one that is not null */
+        b = !stopped(w) && (w->st.n == top(w)->height || w->st.v[w->st.n - 1] <= JWT_REF);
         a = take(w, op == 26 ? JWT_EXTERNREF : JWT_ANYREF, &have);
-        put(w, (op == 26 ? JWT_ANYREF : JWT_EXTERNREF) | (have & JWR_NONNULL), helper(w, op == 26 ? JWH_TO_ANY : JWH_TO_EXTERN, R_PTR, 1, a, 0, 0, 0));
+        put(w, (op == 26 ? JWT_ANYREF : JWT_EXTERNREF) | (b ? JWR_NONNULL : have & JWR_NONNULL), helper(w, op == 26 ? JWH_TO_ANY : JWH_TO_EXTERN, R_PTR, 1, a, 0, 0, 0));
         break;
     case 28:                                    /* ref.i31 */
         a = pop(w, JWT_I32);
