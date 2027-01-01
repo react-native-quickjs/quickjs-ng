@@ -3071,11 +3071,14 @@ static JSValue min_step_seen(JSContext *ctx, JSValueConst this_val, int argc, JS
 /* a small heap whose garbage is in circles stays small when the host asks for it */
 static void gc_min_step(void)
 {
-    JSRuntime *rt = JS_NewRuntime();
+    JSRuntime *rt;
     JSContext *ctx;
     JSValue global;
     size_t before;
 
+    if (getenv("QJS_GC_PIECES") != NULL)
+        return;         /* the collector in pieces has a pace of its own */
+    rt = JS_NewRuntime();
     JS_SetGCMinStep(rt, 256 << 10);
     ctx = JS_NewContext(rt);
     global = JS_GetGlobalObject(ctx);

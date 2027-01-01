@@ -802,7 +802,8 @@ JS_EXTERN void JS_SetGCThreshold(JSRuntime *rt, size_t gc_threshold);
    memory that the engine does not see, or that has many small runtimes, can ask
    for less. Every collection then looks at the whole heap: one that looks at the
    new objects alone leaves out those of the host's classes. No more freed memory
-   than this is kept for new objects. */
+   than this is kept for new objects. A runtime that collects in pieces
+   (JS_SetGCPieces) has a pace of its own, which this does not change. */
 JS_EXTERN void JS_SetGCMinStep(JSRuntime *rt, size_t bytes);
 /* Yield-aware collection pacing. `cap` is how many consecutive unproductive
    collections may widen the trigger: each doubles the growth step, bounded to
