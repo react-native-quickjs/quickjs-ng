@@ -521,6 +521,7 @@ static void im_plain_layout(JJLayout *o, const JJLayout *l)
     o->iter_plain = 0;              /* code that relies on it says so */
     o->fn_apply = NULL;
     o->slow_jumps = 0;              /* it makes code faster on some processors, and is right on all */
+    o->arr_head = 0;                /* has an address; code that is saved does not use it */
 #if QJS_EMBED
     o->host_state = NULL;
 #endif
