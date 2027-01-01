@@ -50,6 +50,9 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     memset(l, 0, sizeof(*l));
     l->fmt = regvm_rop_fmt;
     l->nfmt = countof(regvm_rop_fmt);
+    l->off_arr_holes = offsetof(JSObject, u.array.hole_count);
+    l->off_arr_body = sizeof(JSObject);
+    l->off_fields = offsetof(JSObject, u);
     for (op = 0; op < ROP_COUNT && op < 256; op++) {
         const JSRegRopInfo *ri = &rt->regvm_rop_info[op];
         int n = ri->size[ri->narrow ? 0 : 1];
@@ -930,9 +933,6 @@ static void take_nursery(JSContext *ctx, JJLayout *l)
         js_young_array_flags(&o, 1);
         memcpy(&l->y_arr_word, &o, offsetof(JSObject, shape_));
 #endif
-        l->off_arr_holes = offsetof(JSObject, u.array.hole_count);
-        l->off_arr_body = sizeof(JSObject);
-        l->off_fields = offsetof(JSObject, u);
     }
 }
 
