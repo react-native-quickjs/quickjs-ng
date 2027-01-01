@@ -1427,7 +1427,7 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
             tok = TOK_LET;
             goto lexical;
         }
-        if (token_is_pseudo_keyword(s, JS_ATOM_using))
+        if (is_using(s, false))
             return -1;
         if (token_is_pseudo_keyword(s, JS_ATOM_async) && peek_token(s, true) == TOK_FUNCTION) {
             if (!(decl_mask & DECL_MASK_OTHER))
@@ -1441,7 +1441,7 @@ static int skim_statement(JSParseState *s, JSSkim *k, int decl_mask)
             const uint8_t *p = s->buf_ptr;
             while (*p == ' ')
                 p++;
-            if (*p == 'u' || *p == '\\' || *p == '/')
+            if (*p == '\\' || *p == '/' || (!strncmp((const char *)p, "using", 5) && p[5] < 0x80 && !lre_js_is_ident_next(p[5])))
                 return -1;
         }
         goto expression;
