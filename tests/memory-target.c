@@ -323,7 +323,7 @@ int main(int argc, char **argv)
             continue;
         mode = modes[i].name; pieces = modes[i].pieces; deferred = modes[i].deferred; bounded = modes[i].bounded;
         if (!deferred && (part == 0 || part == 1)) {                    /* nothing is collected while the script runs */
-            garbage(6 * MB, 10000, 1.35);
+            garbage(6 * MB, 10000, 1.45);      /* where there is no nursery, all of it is on the heap while a search is under way */
             garbage(16 * MB, 40000, 1.35);
             garbage(100 * MB, 40000, 1.35);
         }
