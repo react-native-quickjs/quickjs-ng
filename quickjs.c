@@ -3743,11 +3743,8 @@ struct JSShape {
     uint8_t has_index;
     /* Of an object that is not JS_CLASS_OBJECT: how many properties its own block has room for. */
     uint8_t room;
-    uint8_t y_waits; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
-#if QJS_FIELD4
-    uint8_t goes_wide;  /* of one with narrow properties: an object that had it got a value that does not fit, so the next ones are made without */
-    uint16_t roomy;     /* so many of the next objects made with this shape get the room that wide properties need (js_cap_to_make) */
-#endif
+    uint8_t y_waits : 1; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
+    uint8_t goes_wide : 1; /* of one with narrow properties: an object that had it got a value that does not fit, so the next ones are made without */
     uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
@@ -3765,6 +3762,9 @@ struct JSShape {
        the object has outgrown its block: at that place, which is that of the first property, is the address of an array of prop_size properties. */
     uint16_t class_id;
     uint16_t props_at;
+#if QJS_FIELD4
+    uint16_t roomy;     /* so many of the next objects made with this shape get the room that wide properties need (js_cap_to_make) */
+#endif
     JSShape *shape_hash_next; /* in JSRuntime.shape_hash[h] list */
     JSShape *parent; /* strong reference to the shape this one was derived from */
     JSObject *proto;

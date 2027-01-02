@@ -786,12 +786,12 @@ static JSValue js_site_type_name(JSContext *ctx, const JSSite *s)
     return JS_IsObject(ctx->class_proto[id]) ? js_tag_or_constructor(ctx, JS_VALUE_GET_OBJ(ctx->class_proto[id])) : JS_UNDEFINED;
 }
 
-static bool js_property_is(JSShapeProperty *prs, JSProperty *pr, const JSObject *f)
+static bool js_property_is(JSShapeProperty *prs, JSPlace pr, const JSObject *f)
 {
     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_NORMAL)
-        return JS_IsObject(pr->u.value) && JS_VALUE_GET_OBJ(pr->u.value) == f;
+        return JS_IsObject(js_place_get(pr)) && JS_VALUE_GET_OBJ(js_place_get(pr)) == f;
     if ((prs->flags & JS_PROP_TMASK) == JS_PROP_GETSET)
-        return JS_PR_GS(pr).getter == f || JS_PR_GS(pr).setter == f;
+        return JS_PR_GS(js_place_wide(pr)).getter == f || JS_PR_GS(js_place_wide(pr)).setter == f;
     return false;
 }
 
@@ -820,7 +820,7 @@ static JSValue js_site_method_name(JSContext *ctx, const JSSite *s)
     }
     for (p = JS_VALUE_GET_OBJ(s->receiver); p != NULL && JS_CLASS(p) != JS_CLASS_PROXY; p = JS_SHAPE(p)->proto) {
         for (i = 0, prs = get_shape_prop(JS_SHAPE(p)); i < JS_SHAPE(p)->prop_count; i++, prs++) {
-            if (prs->atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING || !js_property_is(prs, &JS_PROPS(p)[i], f))
+            if (prs->atom == JS_ATOM_NULL || JS_AtomGetKind(ctx, prs->atom) != JS_ATOM_KIND_STRING || !js_property_is(prs, js_place(p, i), f))
                 continue;
             if (found != JS_ATOM_NULL && found != prs->atom)
                 return JS_NULL;

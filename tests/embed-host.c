@@ -782,6 +782,9 @@ static void errors(void)
     /* however many alternatives there are, each can have a group of the same name */
     RUN("new RegExp('(?<g>a)' + '|x'.repeat(255) + '|(?<g>c)').exec('c').groups.g", "c");
     RUN("Error.prepareStackTrace = (e, sites) => sites.map((c) => c.getFunctionName() + ':' + c.getLineNumber()).join(); (function here() { return new Error().stack })()", "here:1,null:1");
+    // the one property of a small object that has the function, and a function in two of them
+    RUN("delete Error.prepareStackTrace; const calls = { a: 1, run: function other() { return new Error().stack.split('\\n')[1] }, b: {} };"
+        " const twice = { one: calls.run, two: calls.run }; [calls.run().includes('[as run]'), twice.one().includes('[as')].join()", "true,false");
     RUN("delete Error.prepareStackTrace; Error.stackTraceLimit = 1; const kept = (function a() { return new Error('x').stack.split('\\n').length })(); Error.stackTraceLimit = 10; kept", "2");
     /* the first variable that a condition or the body of an arrow function reads is at the last operation of the whole, as in V8 */
     RUN("['while ($ + _) {}', 'while ($.b.c) {}', 'do {} while ($ + _)', 'for (; $ + _;) {}', 'for (;; $ + _) {}', '(() => $ + _)()'].map((src) => {"

@@ -1736,11 +1736,16 @@ struct JSNewGlobal {
 /* Takes all properties from `p` and gives it the prototype `proto` */
 static int js_object_reset(JSContext *ctx, JSObject *p, JSObject *proto)
 {
-    JSShape *old = JS_SHAPE(p), *sh;
-    JSShapeProperty *prs = get_shape_prop(old);
-    uint32_t i, n = old->prop_count, hash = JS_PROP_INITIAL_HASH_SIZE;
+    JSShape *old, *sh;
+    JSShapeProperty *prs;
+    uint32_t i, n, hash = JS_PROP_INITIAL_HASH_SIZE;
     JSProperty *prop;
 
+    if (js_obj_widen(ctx, p))
+        return -1;
+    old = JS_SHAPE(p);
+    prs = get_shape_prop(old);
+    n = old->prop_count;
     /* the memory for the properties stays, and with it its size */
     while (hash < old->prop_size)
         hash *= 2;
