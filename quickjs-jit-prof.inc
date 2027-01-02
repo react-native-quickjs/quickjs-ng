@@ -1854,7 +1854,7 @@ static __attribute__((noinline)) const void *js_jit_profile(JSContext *ctx, JSRe
         return regvm_prof_table;
     jf->seen++;
     jf->quiet = news ? 0 : jf->quiet + 1;
-    if (likely(jf->seen < jf->budget && jf->quiet < (jf->seeded && !jf->mixed ? 2 * jf->nins + 30 : 4 * jf->nins + 1000)))
+    if (likely(jf->seen < jf->budget && jf->quiet < (jf->seeded && !jf->mixed ? 2 * jf->nins + 30 : 2 * jf->nins + 200)))
         return regvm_prof_table;
     /* the profile knows of more than was met so far, and code that knows it all is made once */
     if (jf->seen < jf->budget && (prof_waits(jf) || (jf->ways != 0 && sp_ways(jf) + jf->ways / 16 < jf->ways))) {

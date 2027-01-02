@@ -43,7 +43,7 @@
 #endif
 
 /* Polls come this often, in back edges and calls; the embedder's interrupt handler is asked at every fifth. */
-#define JIT_TICK            2000
+#define JIT_TICK            500
 #define JIT_WATCH           5000    /* instructions of the interpreter after compiled code was left that look for a loop with code */
 #define JIT_LEARN_SHAPES 4       /* so often a function is compiled anew for shapes it had not met */
 #define JIT_BACKS           8       /* so many turns of a loop without code there: it gets some */
