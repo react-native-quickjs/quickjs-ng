@@ -112,6 +112,17 @@ static void *js_shape_malloc_rt(JSRuntime *rt, size_t size)
     return g->head.user_data;
 }
 
+#ifdef JS_LEFT_REGION
+/* The names of a large shape are in a block of their own, which the tool that looks for lost memory finds through the shape. */
+static void js_shape_mem_left(void)
+{
+    js_mutex_lock(&js_shape_mem.lock);
+    if (js_shape_mem.next != js_shape_mem.base)
+        JS_LEFT_REGION(js_shape_mem.base, (size_t)(js_shape_mem.next - js_shape_mem.base));
+    js_mutex_unlock(&js_shape_mem.lock);
+}
+#endif
+
 /* What the user has of the block */
 static size_t js_shape_mem_size(const void *p)
 {

@@ -10220,6 +10220,9 @@ void JS_LeaveRuntime(JSRuntime *rt)
         fs->finalizer(rt, fs->arg);
         js_free_rt(rt, fs);
     }
+#if defined(JS_LEFT_REGION) && QJS_SHAPE32
+    js_shape_mem_left();
+#endif
 #ifdef JS_LEFT_REGION
     /* what the objects in the nursery's chunks hold, also in those with old ones, stays reachable through them */
     if (rt->nursery != NULL) {
