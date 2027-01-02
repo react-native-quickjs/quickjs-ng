@@ -120748,7 +120748,8 @@ exception:
 
 #define JS_FILTER_RESERVE_MAX 4096
 
-static void js_filter_reserve(JSContext *ctx, JSValueConst ret, int64_t len)
+/* `obj`: what is filtered; each element of the result is one of its elements. */
+static void js_filter_reserve(JSContext *ctx, JSValueConst ret, JSValueConst obj, int64_t len)
 {
     JSObject *p;
     int64_t cap;
@@ -120761,6 +120762,9 @@ static void js_filter_reserve(JSContext *ctx, JSValueConst ret, int64_t len)
         return;
     cap = len < JS_FILTER_RESERVE_MAX ? len : JS_FILTER_RESERVE_MAX;
 #if QJS_PACKED_ARRAYS
+    if (JS_ARR_GENERIC(p) && p->u.array.u1.size == 0 && len >= JS_PACK_MIN && JS_CLASS(JS_VALUE_GET_OBJ(obj)) == JS_CLASS_ARRAY &&
+        !JS_ARR_GENERIC(JS_VALUE_GET_OBJ(obj)) && JS_ARR_VALS(p) == NULL)
+        JS_SET_PACKED(p, JS_ARR_KIND_OF(JS_VALUE_GET_OBJ(obj)));
     if (!JS_ARR_GENERIC(p)) {       /* keep the result packed: capacity in its own kind */
         if (cap > 0 && p->u.array.u1.size < (uint32_t)cap &&
             js_arr_packed_reserve(ctx, p, (uint32_t)cap) < 0)
@@ -121080,6 +121084,28 @@ static inline JSObject *js_array_result_appendable(JSValueConst arr, int64_t idx
     return p;
 }
 
+/* `v` as the next element of such a result: -1 with an exception. Takes `v`. */
+static inline __attribute__((always_inline)) int js_array_result_add(JSContext *ctx, JSObject *p, JSValue v)
+{
+#if QJS_PACKED_ARRAYS
+    const uint32_t count = p->u.array.count;
+
+    /* a number in an array of numbers that has room; the length is that of a map's result already, or goes up with the count */
+    if (!JS_ARR_PLAIN(p) && count < p->u.array.u1.size && p->u.array.u1.kind != JS_ARR_KIND_GENERIC &&
+        JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) == JS_TAG_INT) {
+        const bool longer = count >= (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value);
+
+        if ((!longer || (get_shape_prop(JS_SHAPE(p))->flags & JS_PROP_WRITABLE)) && js_arr_packed_set(p, count, v)) {
+            if (longer)
+                JS_PROPS(p)[0].u.value = js_int32(count + 1);
+            p->u.array.count = count + 1;
+            return true;
+        }
+    }
+#endif
+    return add_fast_array_element(ctx, p, v, JS_PROP_THROW);
+}
+
 static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst func,
                                    JSValueConst this_arg, int special, JSValue ret,
                                    int64_t k, int64_t n, int64_t len);
@@ -121129,7 +121155,7 @@ static JSValue js_array_every_begin(JSContext *ctx, JSValueConst this_val,
         ret = JS_ArraySpeciesCreate(ctx, obj, js_int32(0));
         if (JS_IsException(ret))
             goto exception;
-        js_filter_reserve(ctx, ret, len);
+        js_filter_reserve(ctx, ret, obj, len);
         break;
     case special_map | special_TA:
         args[0] = obj;
@@ -121224,7 +121250,7 @@ static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst fun
             case special_map:
                 rp = js_array_result_appendable(ret, k);
                 if (rp != NULL) {
-                    if (add_fast_array_element(ctx, rp, res, JS_PROP_THROW) < 0)
+                    if (js_array_result_add(ctx, rp, res) < 0)
                         goto exception;
                 } else if (JS_DefinePropertyValueInt64(ctx, ret, k, res,
                                                        JS_PROP_C_W_E | JS_PROP_THROW) < 0) {
@@ -121240,7 +121266,7 @@ static JSValue js_array_every_loop(JSContext *ctx, JSValue obj, JSValueConst fun
                 if (JS_ToBoolFree(ctx, res)) {
                     rp = special == special_filter ? js_array_result_appendable(ret, n) : NULL;
                     if (rp != NULL) {
-                        if (add_fast_array_element(ctx, rp, js_dup(val), JS_PROP_THROW) < 0)
+                        if (js_array_result_add(ctx, rp, js_dup(val)) < 0)
                             goto exception;
                     } else if (JS_DefinePropertyValueInt64Const(ctx, ret, n, val,
                                                                 JS_PROP_C_W_E | JS_PROP_THROW) < 0) {
