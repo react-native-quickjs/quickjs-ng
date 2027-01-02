@@ -6,14 +6,14 @@ out=${BUILD_DIR:-$PWD/build-ci}; bad=0; sys=$(uname -s); ulimit -c 0 2>/dev/null
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)
 more="-ferror-limit=0"      # every error of a file, for systems that are only seen here
 regvm="-DQJS_REGVM=1 -DQJS_NAN_BOXING64=1 -DQJS_AOT=1"
-case $sys in MINGW*|MSYS*) exe=.exe;; *) exe=;; esac
+case $sys in MINGW*|MSYS*) exe=.exe; o2="-O2 -D_DLL -D_MT -Xclang --dependent-lib=msvcrt";; *) exe=; o2=-O2;; esac      # there the flags of a release name the C library too
 command -v ccache > /dev/null && export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache
 command -v ninja > /dev/null && export CMAKE_GENERATOR=Ninja
 
 fail() { echo "  FAIL  $1"; [ -z "$GITHUB_ACTIONS" ] || echo "::error::$name: $1"; bad=1; }
 run() { # WHAT COMMAND...: one test; the end of its output and what failed are shown when it fails
     local what=$1 t=$SECONDS; shift
-    if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -40 "$b/test.log"; grep -a -A5 "^FAIL" "$b/test.log" | head -60; fi
+    if "$@" > "$b/test.log" 2>&1; then echo "  ok    $what ($((SECONDS - t)) s)"; else fail "$what"; tail -n ${TAIL:-40} "$b/test.log"; grep -a -A5 "^FAIL" "$b/test.log" | head -60; fi
 }
 basic() { # with arguments for the engine tests: for a build whose error texts are others
     run "engine tests" "$b/run-test262$exe" -c tests.conf "$@"
@@ -25,7 +25,7 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
     run "regular expressions" "$b/lre-test$exe"
     run "memory target" memory_target
     # in one region, and no request to the system from the VM for small devices; objects with headers of 8 bytes have pages from the system
-    case $name$OPTIONS in *QJS_HEAD8=ON*) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; stack|stack-options) run "fixed memory" "$b/fixed-memory-test$exe" 1024 none;; *) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; esac
+    case $name$OPTIONS in *QJS_HEAD8=ON*) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; stack|stack-gcc|stack-options) run "fixed memory" "$b/fixed-memory-test$exe" 1024 none;; *) run "fixed memory" "$b/fixed-memory-test$exe" 4096;; esac
     # texts that are moved to a store and back: under pressure, and with QJS_ENV_VARS each at every occasion
     run "large strings in a store" env QJS_LARGE_ALL=1 "$b/qjs$exe" --memory-target 3000000 --large-store 4096 tests/large-strings.js
     run "waits of threads" "$b/qjs$exe" tests/atomics-wait-async.js
@@ -33,7 +33,17 @@ basic() { # with arguments for the engine tests: for a build whose error texts a
 }
 # each way to collect on its own
 memory_target() { printf '%s\n' 0 1 2 3 4 | xargs -P 5 -I{} "$b/memory-target-test$exe" {}; }
-modules() { ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600; }
+modules() {
+    ctest --test-dir "$b" --output-on-failure -j "$jobs" --timeout 600 && return
+    # a crash that is only seen on macOS: where it is. The test that crashed is the last one named
+    if [ "$sys" = Darwin ] && grep -q "cdp-test" "$b/Testing/Temporary/LastTestsFailed.log"; then
+        for i in 1 2 3 4 5 6; do
+            lldb -b -o run -k "bt all" -k "register read" -k "disassemble -p" -k quit -- "$b/cdp-test" > "$b/lldb.log" 2>&1
+            grep -q "stop reason = [^b]" "$b/lldb.log" && { grep -v "^CDP" "$b/lldb.log" | tail -n 130; break; }
+        done
+    fi
+    return 1
+}
 saved() { TMPDIR=$b JOBS=$jobs bash tests/jit/saved.sh "$b/qjs" > "$b/saved.log" 2>&1; cat "$b/saved.log"; grep -q "^saved code" "$b/saved.log" && ! grep -q "^FAIL" "$b/saved.log"; }
 linked() {
     local objs cpu=x64; case $(uname -m) in aarch64|arm64) cpu=arm64;; esac
@@ -45,6 +55,8 @@ build() { # CONFIGURATION
     local extras="-DQJS_INTL=system -DQJS_BUILD_TEXT_ENCODING=ON -DQJS_BUILD_CDP=ON -DQJS_BUILD_NAPI=ON -DQJS_BUILD_TOOLS=ON -DQJS_BUILD_MODULE_TESTS=ON"
     case $1 in
         stack) flags=; set -- -DQJS_REGVM=OFF;;
+        # the other compiler: like clang for Windows it works out the arguments of a call from the last to the first
+        stack-gcc) flags=; more=; set -- -DQJS_REGVM=OFF -DQJS_ENV_VARS=ON -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++;;
         # values of one word, no debugger, no inline caches, the library with the standard modules in it
         stack-options) flags="-DQJS_NAN_BOXING64=1 -DJS_ENABLE_DEBUGGER=0 -DJS_ENABLE_IC=0"; set -- -DQJS_REGVM=OFF -DQJS_BUILD_LIBC=ON;;
         # with sanitizers most of the time goes into compiling, so these are optimized less
@@ -65,7 +77,7 @@ build() { # CONFIGURATION
         # the compilers as a program ships them; the variables of the environment are for the tests
         jit) set -- -DQJS_JIT=ON -DQJS_WASM=ON -DQJS_ENV_VARS=ON;;
         # assertions, the verifier, forced exits and all of WebAssembly
-        jit-checks) set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
+        jit-checks) set -- "-DCMAKE_C_FLAGS_RELEASE=$o2" -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         # as on Windows, C functions are called through the routine that changes the calling convention
         jit-host) flags="$regvm -DQJS_JIT_TEST_HOST=1"; set -- -DCMAKE_C_FLAGS_RELEASE=-O2 -DQJS_JIT=ON -DQJS_JIT_DEBUG=ON -DQJS_WASM=ON -DQJS_WASM_GC=ON;;
         jit-minimal) set -- -DQJS_JIT=ON -DQJS_JIT_BASELINE=OFF -DQJS_WASM=ON -DQJS_WASM_SIMD=OFF -DQJS_WASM_GUARD=OFF;;
@@ -106,7 +118,7 @@ if [ "$1" = --build ]; then
 fi
 if [ $# = 0 ]; then
     case $sys-$(uname -m) in
-        Linux-x86_64) set -- stack stack-asan register-asan jit jit-asan jit-checks jit-host ahead wasm-only embed embed-asan embed-minimal embed-stack collector collector-asan android android-32 modules modules-asan modules-android;;
+        Linux-x86_64) set -- stack stack-gcc stack-asan register-asan jit jit-asan jit-checks jit-host ahead wasm-only embed embed-asan embed-minimal embed-stack collector collector-asan android android-32 modules modules-asan modules-android;;
         Linux-*) set -- stack-options register register-plain jit jit-checks jit-minimal modules;;
         Darwin-*) set -- stack register jit jit-checks embed-minimal collector ios modules;;
         MINGW*-x86_64|MSYS*-x86_64) set -- stack register jit jit-checks;;
@@ -122,7 +134,7 @@ for name in "$@"; do
     case $name in
         android|android-32|ios|modules-android) ;;
         modules*|intl-*)
-            run "modules" modules
+            TAIL=180 run "modules" modules
             run "profiles" env TMPDIR="$b" sh tests/profiles.sh "$b/qjs$exe";;
         alloc-fail*)
             step=1; case $name in *asan) step=5;; esac
