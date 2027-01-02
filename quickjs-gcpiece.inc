@@ -587,7 +587,7 @@ static void gcp_stats(JSRuntime *rt)
 
 /* A part of the table has its own pages, so that its memory goes back to the system at once: malloc would keep it from there. Not when a sanitizer is to see who
    writes behind it. */
-#if JS_HAVE_MMAP && !defined(__SANITIZE_ADDRESS__) && !(defined(__has_feature) && __has_feature(address_sanitizer))
+#if JS_HAVE_MMAP && !defined(__SANITIZE_ADDRESS__)
 static GCMember *gcp_seg_new(JSRuntime *rt)
 {
     void *p;
