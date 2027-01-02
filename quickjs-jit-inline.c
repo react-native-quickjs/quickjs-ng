@@ -244,6 +244,7 @@ static uint32_t inline_call(JB *jb, int fni, uint32_t callee, uint32_t thisv, co
     in->bare = 1;
     in->saw = jb->saw;
     jb->saw = 0;
+    in->made = in->saw != 0 ? jb->made : JN_NONE;
     in->key = p->key * 31u + pc + 1;
     if (g->a->oom)
         return jb_fail(jb, "memory"), 0;
@@ -1204,6 +1205,7 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
         !(jj_at(g, thisv)->type & JT_OBJ) || !(jj_at(g, args[0])->type & JT_OBJ) ||
         (jb_virt(jb, args[0]) != NULL && jb_vfunc_of(jb, args[0]) == NULL))
         return JN_NONE;
+    jb->made = JN_NONE;
     memset(&self, 0, sizeof(self));
     self.kind = JC_JS;
     self.fn = t->selffn;
@@ -1251,6 +1253,8 @@ static uint32_t self_hosted(JB *jb, const JJCallee *t, uint32_t thisv, uint32_t 
         /* the array the result goes into, already as long as it can get, or a copy to be sorted; null when a subclass or a replaced species
            has a say, or for more elements than a simple sort is good for */
         r = jb_call(jb, J_CALL_P, t->selfchk, R_TAG, JT_OBJ | JT_NULL, 1, &thisv);
+        if (t->selfchk == JH_ARR_LIKE || t->selfchk == JH_ARR_PRISTINE)
+            jb->made = r;
         r = jb_obj(jb, r);
         if (jb->dead)
             return r;

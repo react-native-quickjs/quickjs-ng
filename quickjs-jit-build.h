@@ -111,6 +111,7 @@ typedef struct Inst {
     BLoop loops[JJ_MAX_LOOP_DEPTH];
     int nloops;
     uint8_t saw;                    /* the engine's own function for a method of arrays: the storage the arrays had that are `this` (JJ_STORE_SAW); else 0 */
+    uint32_t made;                  /* such a function: the call that makes the array it fills (JH_ARR_PRISTINE, JH_ARR_LIKE), when that is to hold numbers; else JN_NONE */
     uint8_t bare;                   /* it has no frame while its code runs: one is made when that is left */
     JCtl *ctl, *ctls;               /* what is open now; every list made */
     JFin *fin;
@@ -156,6 +157,7 @@ typedef struct JB {
     uint32_t cur;                   /* block being filled, or JN_NONE */
     uint32_t pc;
     uint8_t saw;                    /* of the next Inst */
+    uint32_t made;                  /* the same */
     uint8_t small;                  /* the instruction being built seldom runs */
     uint32_t snap_pre, snap_pos;    /* of the current instruction, once made */
     int effect;                     /* the current instruction did something that shows */

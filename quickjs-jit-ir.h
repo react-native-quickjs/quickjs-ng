@@ -308,7 +308,7 @@ typedef struct JJCallee {
     int32_t selffn;                 /* -1: none */
     uint8_t own;                    /* Function.prototype.call: of Object.prototype.hasOwnProperty, so far */
     uint8_t selfplain;              /* the function it was given does not look at `this`: a second argument of an iterating method says nothing */
-    uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE) */
+    uint8_t selfargs, selfchk;      /* arguments the JS version is for, 2 and 3: reduce and reduceRight; it fills an array made before it starts (JH_ARR_PRISTINE, JH_ARR_LIKE) */
     const void *cfn;
     const struct JJBound *bound;    /* of a bound function: what a call of it comes to; or NULL */
     const struct JJCall *given;     /* `call`, `apply` and Reflect.apply: the functions they were given; or NULL */
@@ -1204,7 +1204,7 @@ enum {
     JH_POLL, JH_STORE_SLOT, JH_STORE_ELEM, JH_BOX_F64, JH_UNBOX_F64, JH_F64_WRAP, JH_EXIT, JH_THROW_STUB, JH_STACK_OVERFLOW,
     JH_CALL_STUB, JH_CTOR_STUB, JH_SEQ, JH_SET_VAR,
     /* called like the first group */
-    JH_STEP, JH_ITER_NEXT, JH_GET_PRIVATE, JH_PUT_PRIVATE, JH_CHECK_BRAND, JH_PUSH, JH_POP, JH_CHAR_AT, JH_FROM_CHAR, JH_ARR_PRISTINE,
+    JH_STEP, JH_ITER_NEXT, JH_GET_PRIVATE, JH_PUT_PRIVATE, JH_CHECK_BRAND, JH_PUSH, JH_POP, JH_CHAR_AT, JH_FROM_CHAR, JH_ARR_PRISTINE, JH_ARR_INTS, JH_ARR_DOUBLES, JH_ARR_LIKE,
     JH_CONST_ARRAY, JH_REGEXP, JH_DEFINE_PRIVATE, JH_INIT_FIELDS,
     /* the frame of a function that has none, because it is built into its caller */
     JH_NEW_CELL, JH_CLOSURE, JH_LOOSE, JH_LEAVE, JH_PARK, JH_LEAVE_ARG, JH_GROW, JH_ELEM_OR, JH_HAS_ELEM, JH_SLOT_OR, JH_TYPEOF_IS, JH_APPLY, JH_APPEND, JH_SPREAD, JH_LIST_ADD, JH_ITER_CURSOR, JH_ITER_OPEN, JH_ITER_STEP, JH_ITER_CLOSE,

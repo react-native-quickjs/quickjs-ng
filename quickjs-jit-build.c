@@ -5392,11 +5392,33 @@ static uint32_t get_in(JB *jb, uint32_t o, uint32_t k, int cls, int fb)
     return r;
 }
 
+/* The engine's own `map` or `filter` stores an element of its result `o`, `v`. A filter's result has the storage of the array it is made from. That of a
+   map is chosen here, where the type of what its function returned is known: the call that makes the array is changed to make that one. The class byte of
+   the store; its other feedback in `fb`. */
+static int made_class(JB *jb, uint32_t v, int *fb)
+{
+    JNode *c = jj_at(jb->g, jb->inst->made);
+    const int type = jj_at(jb->g, v)->type;
+
+    if (c->aux == JH_ARR_LIKE)
+        return self_class(jb, fb);
+    *fb = JF_RAN;
+    if (type == 0 || (type & ~JT_NUM) || (c->aux != JH_ARR_PRISTINE && c->aux != JH_ARR_DOUBLES && type != JT_INT))
+        return 0;
+    if (c->aux == JH_ARR_PRISTINE)
+        c->aux = type == JT_INT ? JH_ARR_INTS : JH_ARR_DOUBLES;
+    return JJ_FB_PACKED + (c->aux == JH_ARR_INTS ? JJ_PACKED_I32 : JJ_PACKED_F64);
+}
+
 static void put_element(JB *jb, uint32_t o, uint32_t k, uint32_t v)
 {
     JJFn *fn = jb->inst->fn;
-    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, rest = mixed_class(&cls), both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
+    int fb = fn->fb[jb->pc], cls = fn->fb[jb->pc + 1], kind, rest, both;
 
+    if (jb->inst->saw != 0 && jb->inst->made != JN_NONE)
+        cls = made_class(jb, v, &fb);
+    rest = mixed_class(&cls);
+    both = cls > JJ_FB_BOTH && cls < 2 * JJ_FB_BOTH;
     {
         int32_t at = varray_elem(jb, o, k);
         if (at >= 0) {

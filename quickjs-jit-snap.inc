@@ -2037,7 +2037,7 @@ static int take_callee(JSContext *ctx, JSJitJob *job, const JSJitTarget *t, int 
             jit_self_name(ctx, t->fobj);
             c->selfargs = k == SELF_REDUCE || k == SELF_PROMISE2 ? 2 : k == SELF_REDUCERIGHT ? 3 : 1;
             c->selfplain = c->selfargs == 1 && k != SELF_SORT && !t->extra->is_lazy && !jit_looks_at_this(t->extra);
-            c->selfchk = k == SELF_MAP || k == SELF_FILTER ? JH_ARR_PRISTINE : k == SELF_SORT ? JH_SORT_TAKE : 0;
+            c->selfchk = k == SELF_MAP ? JH_ARR_PRISTINE : k == SELF_FILTER ? JH_ARR_LIKE : k == SELF_SORT ? JH_SORT_TAKE : 0;
         }
     }
     return 1;

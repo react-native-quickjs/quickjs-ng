@@ -3799,8 +3799,8 @@ static JSValue JJ_CC jh_char_at(JSContext *ctx, JSValue s, JSValue i)
 /* Compiled code looks in rt->onechar itself (emit_char). */
 static JSValue JJ_CC jh_from_char(JSContext *ctx, JSValue c) { return jit_out(ctx, js_new_string_char(ctx, (uint16_t)JS_VALUE_GET_INT(c))); }
 
-/* The array a copying method of `arr` fills when nobody can tell it from the one the method would make itself; else null. */
-static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr)
+/* The array a copying method of `arr` fills when nobody can tell it from the one the method would make itself; else null. `kind`: its storage. */
+static JSValue jit_array_to_fill(JSContext *ctx, JSValue arr, int kind)
 {
     JSObject *p;
     JSValue r;
@@ -3813,6 +3813,29 @@ static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr)
     if (!JO_W(p)->fast_array || JS_HOLEY(p) || JS_VALUE_GET_TAG(JS_PROPS(p)[0].u.value) != JS_TAG_INT ||
         (uint32_t)JS_VALUE_GET_INT(JS_PROPS(p)[0].u.value) != n || n > 1u << 20)
         return JS_NULL;
+#if QJS_PACKED_ARRAYS
+    if (kind != JS_ARR_KIND_GENERIC) {
+        JSObject *q;
+
+        r = JS_NewArray(ctx);
+        if (JS_IsException(r))
+            return r;
+        q = JS_VALUE_GET_OBJ(r);
+        (void)JS_ARR_VALS(q);           /* one of the nursery leaves it */
+        JS_SET_PACKED(q, kind);
+        if (n != 0) {
+            if (q->u.array.u1.size < n && js_arr_packed_reserve(ctx, q, n) < 0) {
+                JS_FreeValue(ctx, r);
+                return JS_EXCEPTION;
+            }
+            memset(q->u.array.u.values_raw, 0, (size_t)n * js_arr_elem_size(q));
+            q->u.array.count = n;
+            JS_PROPS(q)[0].u.value = js_int32((int32_t)n);
+        }
+        return jit_out(ctx, r);
+    }
+#endif
+    (void)kind;
     if (n <= 256) {
         JSValue u[256];
 
@@ -3830,6 +3853,14 @@ static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr)
         js_free(ctx, u);
     }
     return jit_out(ctx, r);
+}
+
+static JSValue JJ_CC jh_arr_pristine(JSContext *ctx, JSValue arr) { return jit_array_to_fill(ctx, arr, JS_ARR_KIND_GENERIC); }
+static JSValue JJ_CC jh_arr_ints(JSContext *ctx, JSValue arr) { return jit_array_to_fill(ctx, arr, JS_ARR_KIND_INT32); }
+static JSValue JJ_CC jh_arr_doubles(JSContext *ctx, JSValue arr) { return jit_array_to_fill(ctx, arr, JS_ARR_KIND_FLOAT64); }
+static JSValue JJ_CC jh_arr_like(JSContext *ctx, JSValue arr)
+{
+    return jit_array_to_fill(ctx, arr, JS_VALUE_GET_TAG(arr) == JS_TAG_OBJECT ? JS_ARR_KIND_OF(JS_VALUE_GET_OBJ(arr)) : JS_ARR_KIND_GENERIC);
 }
 
 /* ---- instructions the interpreter runs on the shared frame ---- */
@@ -5606,7 +5637,7 @@ static void js_jit_fill_helpers(JSJitHelper *h)
     H(LEQ, jh_leq); H(NEW_ARRAY, jh_new_array); H(GEN_NEXT, jh_gen_next); H(MAPIT_NEXT, jh_mapit_next); H(MAP_PAIR, jh_map_pair); H(MAP_STEP, jh_map_step); H(MAP_GET, jh_map_get); H(HAS_OWN, jh_has_own); H(HAS_OWN_OF, jh_has_own_of); H(MAP_HAS, jh_map_has); H(CODE_POINT, jh_code_point); H(NUM_IS, jh_num_is); H(IS_ARRAY, jh_is_array); H(IN, jh_in);
     H(GET_PRIVATE, jh_get_private); H(PUT_PRIVATE, jh_put_private); H(CHECK_BRAND, jh_check_brand);
     H(DEFINE_PRIVATE, jh_define_private); H(INIT_FIELDS, jh_init_fields);
-    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine);
+    H(PUSH, jh_push); H(POP, jh_pop); H(CHAR_AT, jh_char_at); H(FROM_CHAR, jh_from_char); H(EMPTY_STR, jh_empty_str); H(ARR_PRISTINE, jh_arr_pristine); H(ARR_INTS, jh_arr_ints); H(ARR_DOUBLES, jh_arr_doubles); H(ARR_LIKE, jh_arr_like);
     H(FMOD, jh_fmod); H(POW, jh_pow); H(FLOOR, jh_floor); H(CEIL, jh_ceil); H(TRUNC, jh_trunc); H(RINT, jh_rint);
     H(JSROUND, jh_round); H(FMIN, jh_fmin); H(FMAX, jh_fmax);
 #if JJ_HOST_STUB
