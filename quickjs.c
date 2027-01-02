@@ -47367,6 +47367,22 @@ regvm_t_return_trivial_chunk(REGVM_ARGS)
 /* A plain call stores `this_obj = undefined`; copying from this constant
    keeps it a single 16-byte store. */
 static const JSValue regvm_undefined_value = JS_UNDEFINED;
+
+/* `undefined` in four registers. */
+static inline __attribute__((always_inline)) void regvm_fill4(JSValue *p)
+{
+#if QJS_NAN_BOXING64 && defined(__SSE2__)
+    const __m128i u = _mm_set1_epi64x((long long)JS_UNDEFINED);
+
+    _mm_storeu_si128((__m128i *)p, u);
+    _mm_storeu_si128((__m128i *)(p + 2), u);
+#else
+    int i;
+
+    for (i = 0; i < 4; i++)
+        __builtin_memcpy(&p[i], &regvm_undefined_value, sizeof(JSValue));
+#endif
+}
 /*
  * The call handler. The fast path builds the callee's record and dispatches
  * the callee's first opcode with it; the slow path (ineligible, native, or an
@@ -48190,10 +48206,7 @@ regvm_light_open(JSContext *ctx, JSRegRun *f, JSObject *co, JSFunctionBytecode *
        fill goes in blocks of four, up to three values past the frame's end, which regvm_light_alloc left room for. */
     n = (int)cb->regvm_light_fill_n;
     do {
-        __builtin_memcpy(&p[0], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&p[1], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&p[2], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&p[3], &regvm_undefined_value, sizeof(JSValue));
+        regvm_fill4(p);
         __asm__ volatile("" ::: "memory");
         p += 4;
         n -= 4;
@@ -55150,10 +55163,7 @@ regvm_light_run(JSRuntime *rt, JSRegRun *f, JSFunctionBytecode *b, uint64_t hdr,
     f->arg_buf = argv;
     f->pic = b->regvm_pic;
     do {
-        __builtin_memcpy(&v[0], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&v[1], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&v[2], &regvm_undefined_value, sizeof(JSValue));
-        __builtin_memcpy(&v[3], &regvm_undefined_value, sizeof(JSValue));
+        regvm_fill4(v);
         __asm__ volatile("" ::: "memory");
         v += 4;
         n -= 4;
@@ -102440,7 +102450,7 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pst
  * the register file, reached through ROP_slot_get/ROP_slot_put:
  *
  *     [ 0 .. V )              direct value registers (depth d < V is reg d)
- *     [ V .. V+K )            K spill temporaries
+ *     [ V .. V+K )            K temporaries: those that spilling needs, or one for copies that go round when no value is deep
  *     [ V+K ]                 the encoder's scratch, when the IR uses one
  *     [ V+K+1 .. V+K+1+win )  the call window
  *     [ STACK_BASE .. )       the stack area (depth d >= V is
@@ -102454,12 +102464,23 @@ static __exception int js_regvm_scan(JSContext *ctx, JSFunctionDef *fd, int *pst
 /* The widest call window: that of a call with more than 255 arguments (see regvm_win_size). */
 #define REGVM_MAX_WINDOW 262
 
+/* How many temporaries a function needs. Each call fills all registers of the frame, so there is but one where each depth has its register with any
+   call window. */
+static int regvm_baseline_tmps(int max_depth)
+{
+#ifndef QJS_REGVM_BASELINE_SPILL
+    if (max_depth + 1 <= 4096 - REGVM_BASELINE_SPILL_TMPS - 1 - REGVM_MAX_WINDOW)
+        return max_depth > 0;
+#endif
+    return max_depth > 0 ? REGVM_BASELINE_SPILL_TMPS : 0;
+}
+
 static void regvm_baseline_layout(int max_depth, int win,
                                   JSRegBaselineLayout *L)
 {
     int need;
 
-    L->K = max_depth > 0 ? REGVM_BASELINE_SPILL_TMPS : 0;
+    L->K = regvm_baseline_tmps(max_depth);
     need = max_depth + 1;
     L->V = need;
     if (L->V > 4096 - L->K - 1 - win)
@@ -103462,7 +103483,7 @@ static int regvm_baseline_join(JSContext *ctx, JSRegIR *ir, const JSFunctionDef 
 static int regvm_baseline_walk(JSContext *ctx, JSFunctionDef *fd, const JSRegBaseline *B, int cycle_reg, const char **pwhy)
 {
     const uint8_t *bc = B->bc;
-    int n_ids = B->max_depth + 1 + REGVM_BASELINE_SPILL_TMPS, rc = -1, b, i, j, pos, next, win_size;
+    int n_ids = B->max_depth + 1 + regvm_baseline_tmps(B->max_depth), rc = -1, b, i, j, pos, next, win_size;
     JSRegBaselineLayout L;
     uint16_t *ctl_ops = NULL;
     int *ident, *pc_to_insn;
@@ -103717,7 +103738,7 @@ static __exception int js_regvm_build_baseline(JSContext *ctx, JSFunctionDef *fd
        `regvm_reg_of` and the round trip stay in range. */
     {
         /* V is at most max_depth + 1, so this bounds V + K. */
-        int K = B.max_depth > 0 ? REGVM_BASELINE_SPILL_TMPS : 0;
+        int K = regvm_baseline_tmps(B.max_depth);
         i = B.max_depth + 1 + K + 1;
     }
     if (i <= 0)
