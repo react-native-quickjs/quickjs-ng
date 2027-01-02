@@ -4363,29 +4363,52 @@ static inline size_t js_arr_elem_size(const JSObject *p)
     return JS_ARR_KIND_OF(p) == JS_ARR_KIND_INT32 ? sizeof(int32_t) :
            JS_ARR_KIND_OF(p) == JS_ARR_KIND_FLOAT64 ? sizeof(double) : sizeof(JSValue);
 }
+/* A stored double as a value. With values of one word its bits are the value, except for zeros, subnormals, infinities and NaNs, which one comparison of
+   the exponent tells from all others. */
+static inline __attribute__((always_inline)) JSValue js_float64_at(const double *d)
+{
+#ifdef JS_NB64_TAG_BITS
+    uint64_t u;
+
+    memcpy(&u, d, sizeof(u));
+    if (likely((uint32_t)(u >> 32) * 2 - 0x200000u < 0xffe00000u - 0x200000u))
+        return u;
+#endif
+    return __JS_NewFloat64(*d);
+}
 /* The element `idx` (< count) of a packed array as a value (no reference to release). */
 static inline __attribute__((always_inline)) JSValue js_arr_packed_get(const JSObject *p, uint32_t idx)
 {
-    if (JS_ARR_KIND_OF(p) == JS_ARR_KIND_INT32)
+    if (p->u.array.u1.kind == JS_ARR_KIND_INT32)
         return JS_MKVAL(JS_TAG_INT, ((const int32_t *)p->u.array.u.values_raw)[idx]);
-    return __JS_NewFloat64(((const double *)p->u.array.u.values_raw)[idx]);
+    return js_float64_at(&((const double *)p->u.array.u.values_raw)[idx]);
 }
 /* Stores a number that the kind of the packed array `p` holds as it is, in an element it has room for. Whether it did. */
 static inline __attribute__((always_inline)) bool js_arr_packed_set(JSObject *p, uint32_t idx, JSValueConst val)
 {
-    int tag = JS_VALUE_GET_TAG(val);
+    void *const v = p->u.array.u.values_raw;
+    int tag;
 
     if (p->u.array.u1.kind == JS_ARR_KIND_INT32) {
-        if (unlikely(tag != JS_TAG_INT))
+        if (unlikely(JS_VALUE_GET_TAG(val) != JS_TAG_INT))
             return false;
-        ((int32_t *)p->u.array.u.values_raw)[idx] = JS_VALUE_GET_INT(val);
-    } else if (JS_TAG_IS_FLOAT64(tag)) {
-        ((double *)p->u.array.u.values_raw)[idx] = JS_VALUE_GET_FLOAT64(val);
-    } else if (tag == JS_TAG_INT) {
-        ((double *)p->u.array.u.values_raw)[idx] = JS_VALUE_GET_INT(val);
-    } else {
-        return false;
+        ((int32_t *)v)[idx] = JS_VALUE_GET_INT(val);
+        return true;
     }
+#ifdef JS_NB64_TAG_BITS
+    /* the bits of the value are those of the number (js_float64_at) */
+    if (likely((uint32_t)(val >> 32) * 2 - 0x200000u < 0xffe00000u - 0x200000u)) {
+        ((uint64_t *)v)[idx] = val;
+        return true;
+    }
+#endif
+    tag = JS_VALUE_GET_TAG(val);
+    if (JS_TAG_IS_FLOAT64(tag))
+        ((double *)v)[idx] = JS_VALUE_GET_FLOAT64(val);
+    else if (tag == JS_TAG_INT)
+        ((double *)v)[idx] = JS_VALUE_GET_INT(val);
+    else
+        return false;
     return true;
 }
 #define JS_ARR_GENERIC(p) (JS_ARR_KIND_OF(p) == JS_ARR_KIND_GENERIC)
@@ -4432,6 +4455,39 @@ static void js_array_pack_test(JSContext *ctx, JSObject *p)
 #define JS_SET_HOLEY(p) (JO_W(p)->holey = 1)
 #define JS_ARR_PACK_TEST(ctx, p) ((void)0)
 #endif
+
+/* Whether the array `p` has a value in element `idx` (< count): only one that is marked odd can have a hole there, or numbers instead of values. */
+static inline bool js_array_slot_is_hole(JSValueConst v);
+static inline __attribute__((always_inline)) bool js_arr_has(const JSObject *p, uint32_t idx)
+{
+    if (likely(JS_ARR_PLAIN(p))) {
+        assert(!js_array_slot_is_hole(((const JSValue *)p->u.array.u.values_raw)[idx]));
+        return true;
+    }
+    return JS_ARR_KIND_OF(p) == JS_ARR_KIND_GENERIC && !js_array_slot_is_hole(((const JSValue *)p->u.array.u.values_raw)[idx]);
+}
+
+/* Element `idx` (< count) of the array `p`, owned: whether it has one. The storage is asked once. */
+static inline __attribute__((always_inline)) JSValue js_dup(JSValueConst v);
+static inline __attribute__((always_inline)) bool js_arr_take(const JSObject *p, uint32_t idx, JSValue *pv)
+{
+#if QJS_PACKED_ARRAYS
+    if (!JS_ARR_PLAIN(p)) {
+        if (p->u.array.u1.kind == JS_ARR_KIND_FLOAT64) {
+            *pv = js_float64_at(&((const double *)p->u.array.u.values_raw)[idx]);
+            return true;
+        }
+        if (p->u.array.u1.kind == JS_ARR_KIND_INT32) {
+            *pv = JS_MKVAL(JS_TAG_INT, ((const int32_t *)p->u.array.u.values_raw)[idx]);
+            return true;
+        }
+    }
+#endif
+    if (unlikely(!js_arr_has(p, idx)))
+        return false;
+    *pv = js_dup(((const JSValue *)p->u.array.u.values_raw)[idx]);
+    return true;
+}
 
 /* Are the elements that `p` holds side by side all that it has as an array-like: is `length` their number? An array has its length first. An
    `arguments` has it there while it has the shape that it was made with; the program can change, redefine and delete it. */
@@ -39031,12 +39087,16 @@ static __exception int regvm_for_of_next(JSContext *ctx, JSValue *regs_sp,
             }
             ap = JS_VALUE_GET_OBJ(regs_sp[offset]);
 
-            if (likely(JO_W(ap)->fast_array && idx < ap->u.array.count && (!JS_HOLEY(ap) || !js_array_slot_is_hole(JS_ARR_VALS_RD(ap)[idx])))) {
 #if QJS_PACKED_ARRAYS
-                value = JS_ARR_GENERIC(ap) ? js_dup(JS_ARR_VALS_RD(ap)[idx]) : js_arr_packed_get(ap, idx);
-#else
-                value = js_dup(JS_ARR_VALS_RD(ap)[idx]);
+            if (!JS_ARR_GENERIC(ap) && likely(idx < ap->u.array.count)) {
+                value = js_arr_packed_get(ap, idx);
+                e->pc = idx + 1;
+                done = 0;
+                goto stepped;
+            }
 #endif
+            if (likely(JO_W(ap)->fast_array && idx < ap->u.array.count && js_arr_has(ap, idx))) {
+                value = js_dup(JS_ARR_VALS_RD(ap)[idx]);
                 e->pc = idx + 1;
                 done = 0;
             } else if (JO_W(ap)->fast_array && idx < ap->u.array.count && js_array_lacks(ctx, ap, idx)) {
@@ -41182,16 +41242,10 @@ static JSValue js_u3_el_recv(JSContext *ctx, JSStackFrame *sf,
         uint32_t idx = JS_VALUE_GET_INT(key);
 
         if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                   idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
-            val = js_dup(JS_ARR_VALS_RD(p)[idx]);
+                   idx < p->u.array.count && js_arr_take(p, idx, &val))) {
             JS_FreeValue(ctx, key);
             return val;
         }
-#if QJS_PACKED_ARRAYS
-        if (JS_CLASS(p) == JS_CLASS_ARRAY && idx < p->u.array.count && !JS_ARR_GENERIC(p))
-            return js_arr_packed_get(p, idx);
-#endif
         if (js_get_fast_array_element(ctx, p, idx, &val)) {
             JS_FreeValue(ctx, key);
             return val;
@@ -48642,17 +48696,14 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
         if (na != 1 || JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
             return 0;
         o = JS_VALUE_GET_OBJ(this_obj);
-#if QJS_PACKED_ARRAYS
-        if (JS_CLASS(o) == JS_CLASS_ARRAY && !JS_ARR_GENERIC(o)) {
-            if (!js_array_end_open(ctx, o) || !js_arr_packed_put_quick(ctx, o, o->u.array.count, argv[0]))
-                return 0;
-            *pret = js_int32(o->u.array.count);
-            return 1;
-        }
-#endif
-        if (!js_array_end_in_place(ctx, o) || o->u.array.count >= o->u.array.u1.size ||
-            o->u.array.count >= INT32_MAX)
+        if (!js_array_end_open(ctx, o) || o->u.array.count >= o->u.array.u1.size || o->u.array.count >= INT32_MAX)
             return 0;
+#if QJS_PACKED_ARRAYS
+        if (!JS_ARR_GENERIC(o)) {
+            if (!js_arr_packed_set(o, o->u.array.count, argv[0]))
+                return 0;
+        } else
+#endif
         JS_ARR_VALS(o)[o->u.array.count] = js_dup(argv[0]);
         o->u.array.count++;
         *pret = JS_PROPS(o)[0].u.value = js_int32(o->u.array.count);
@@ -48661,20 +48712,18 @@ js_lean_call(JSContext *ctx, JSObject *p, uint8_t k, JSValueConst this_obj, int 
         if (JS_VALUE_GET_TAG(this_obj) != JS_TAG_OBJECT)
             return 0;
         o = JS_VALUE_GET_OBJ(this_obj);
-#if QJS_PACKED_ARRAYS
-        if (JS_CLASS(o) == JS_CLASS_ARRAY && !JS_ARR_GENERIC(o)) {
-            if (!js_array_end_open(ctx, o) || o->u.array.count == 0)
-                return 0;
-            o->u.array.count--;
-            *pret = js_arr_packed_get(o, o->u.array.count);
-            JS_PROPS(o)[0].u.value = js_int32(o->u.array.count);
-            return 1;
-        }
-#endif
-        if (!js_array_end_in_place(ctx, o) || o->u.array.count == 0 ||
-            (JS_HOLEY(o) && js_array_slot_is_hole(JS_ARR_VALS_RD(o)[o->u.array.count - 1])))
+        if (!js_array_end_open(ctx, o) || o->u.array.count == 0)
             return 0;
-        *pret = JS_ARR_VALS(o)[--o->u.array.count];
+#if QJS_PACKED_ARRAYS
+        if (!JS_ARR_GENERIC(o)) {
+            *pret = js_arr_packed_get(o, --o->u.array.count);
+        } else
+#endif
+        {
+            if (JS_HOLEY(o) && js_array_slot_is_hole(JS_ARR_VALS_RD(o)[o->u.array.count - 1]))
+                return 0;
+            *pret = JS_ARR_VALS(o)[--o->u.array.count];
+        }
         JS_PROPS(o)[0].u.value = js_int32(o->u.array.count);
         return 1;
     case JS_LEAN_ISARRAY:
@@ -50178,12 +50227,16 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_packed(RE
         T_NEXT(T_SZ_RRR);
     __attribute__((musttail)) return regvm_t_put_element_rest(REGVM_PASS);
 }
-#define T_PUT_PACKED(p_) do { \
-        if (!JS_ARR_GENERIC(p_)) \
+/* An element that the array has gets a number of its kind right here. */
+#define T_PUT_PACKED(p_, idx_) do { \
+        if (!JS_ARR_GENERIC(p_)) { \
+            if (likely(idx_ < (uint32_t)(p_)->u.array.count) && likely(js_arr_packed_set(p_, idx_, *FRP(T_REG(5))))) \
+                T_NEXT(T_SZ_RRR); \
             __attribute__((musttail)) return regvm_t_put_element_packed(REGVM_PASS); \
+        } \
     } while (0)
 #else
-#define T_PUT_PACKED(p_) ((void)0)
+#define T_PUT_PACKED(p_, idx_) ((void)0)
 #endif
 
 /* A store to an element an Array already has, alone so that it needs no stack frame: the value goes in with its own reference and
@@ -50214,7 +50267,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_put_element_packed(RE
             } \
             if (JS_CLASS(_p) != JS_CLASS_ARRAY) \
                 __attribute__((musttail)) return regvm_t_put_element_typed(REGVM_PASS); \
-            T_PUT_PACKED(_p); \
+            T_PUT_PACKED(_p, _idx); \
         } \
         __attribute__((musttail)) return REST_(REGVM_PASS); \
     } while (0)
@@ -51289,10 +51342,20 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
         JSObject *p = JS_VALUE_GET_OBJ(*recv);
         uint32_t idx = js_int_at(k);
 
-        if (likely(JS_CLASS(p) == JS_CLASS_ARRAY && idx < p->u.array.count && JS_ARR_GENERIC(p))) {
-            JSValue v = regvm_load_value(&JS_ARR_VALS_RD(p)[idx]);
+        if (unlikely(JS_CLASS(p) != JS_CLASS_ARRAY))
+            __attribute__((musttail)) return regvm_t_get_element_typed(REGVM_PASS);
+        if (likely(idx < p->u.array.count)) {
+#if QJS_PACKED_ARRAYS
+            if (!JS_ARR_PLAIN(p)) {
+                if (p->u.array.u1.kind == JS_ARR_KIND_INT32)
+                    T_SET_NEXT_B(T_REG(1), js_int32(((const int32_t *)p->u.array.u.values_raw)[idx]), T_SZ_RRR);
+                if (p->u.array.u1.kind == JS_ARR_KIND_FLOAT64)
+                    T_SET_NEXT_B(T_REG(1), js_float64_at(&((const double *)p->u.array.u.values_raw)[idx]), T_SZ_RRR);
+            }
+#endif
+            if (likely(js_arr_has(p, idx))) {
+                JSValue v = regvm_load_value(&JS_ARR_VALS_RD(p)[idx]);
 
-            if (likely(!js_array_slot_is_hole(v))) {
 #ifdef QJS_REGVM_COUNT
                 js_regvm_elem[0]++;
 #endif
@@ -51300,16 +51363,7 @@ static uint8_t *REGVM_CC regvm_t_get_element(REGVM_ARGS)
                 AOT_PROF_PACKED(f->b, p);
                 T_SET_NEXT_B(T_REG(1), v, T_SZ_RRR);
             }
-        } else if (JS_CLASS(p) != JS_CLASS_ARRAY) {
-            __attribute__((musttail)) return regvm_t_get_element_typed(REGVM_PASS);
         }
-#if QJS_PACKED_ARRAYS
-        else if (idx < p->u.array.count) {
-            if (p->u.array.u1.kind == JS_ARR_KIND_INT32)
-                T_SET_NEXT_B(T_REG(1), js_int32(((const int32_t *)p->u.array.u.values_raw)[idx]), T_SZ_RRR);
-            T_SET_NEXT_B(T_REG(1), __JS_NewFloat64(((const double *)p->u.array.u.values_raw)[idx]), T_SZ_RRR);
-        }
-#endif
     }
     __attribute__((musttail)) return regvm_t_get_element_rest(REGVM_PASS);
 }
@@ -51347,8 +51401,7 @@ static __attribute__((noinline)) uint8_t *REGVM_CC regvm_t_get_element_rest(REGV
         uint32_t idx = JS_VALUE_GET_INT(k);
 
         if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                   idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                   idx < p->u.array.count && js_arr_has(p, idx))) {
 #ifdef QJS_REGVM_COUNT
             js_regvm_elem[0]++;
 #endif
@@ -56988,8 +57041,7 @@ static JSValue js_regvm_execute(JSContext *caller_ctx, JSValueConst func_obj,
                     uint32_t idx = JS_VALUE_GET_INT(k);
 
                     if (likely(p->class_id == JS_CLASS_ARRAY &&
-                               idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                               idx < p->u.array.count && js_arr_has(p, idx))) {
 #ifdef QJS_REGVM_COUNT
                         js_regvm_elem[0]++;
 #endif
@@ -63797,23 +63849,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JSObject *p = JS_VALUE_GET_OBJ(sp[-2]);
                     uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
                     if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                               idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
-                        val = js_dup(JS_ARR_VALS_RD(p)[idx]);
+                               idx < p->u.array.count && js_arr_take(p, idx, &val))) {
                         JS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
                         sp--;
                         BREAK;
                     }
-#if QJS_PACKED_ARRAYS
-                    if (JS_CLASS(p) == JS_CLASS_ARRAY && idx < p->u.array.count && !JS_ARR_GENERIC(p)) {
-                        val = js_arr_packed_get(p, idx);
-                        JS_FreeValue(ctx, sp[-2]);
-                        sp[-2] = val;
-                        sp--;
-                        BREAK;
-                    }
-#endif
                     if (js_get_fast_array_element(ctx, p, idx, &val)) {
                         JS_FreeValue(ctx, sp[-2]);
                         sp[-2] = val;
@@ -63862,12 +63903,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (likely(JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT &&
                            JS_VALUE_GET_TAG(var_buf[idx]) == JS_TAG_INT &&
                            JS_CLASS(JS_VALUE_GET_OBJ(sp[-1])) == JS_CLASS_ARRAY &&
-                           JS_ARR_GENERIC(JS_VALUE_GET_OBJ(sp[-1])) &&
                            (uint32_t)JS_VALUE_GET_INT(var_buf[idx]) <
                                JS_VALUE_GET_OBJ(sp[-1])->u.array.count &&
-                           !js_array_slot_is_hole(
-                               JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
-                                   JS_VALUE_GET_INT(var_buf[idx])]))) {
+                           js_arr_has(JS_VALUE_GET_OBJ(sp[-1]), JS_VALUE_GET_INT(var_buf[idx])))) {
                     val = js_dup(JS_ARR_VALS_RD(JS_VALUE_GET_OBJ(sp[-1]))[
                                          JS_VALUE_GET_INT(var_buf[idx])]);
                 } else {
@@ -63897,12 +63935,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (likely(JS_VALUE_GET_TAG(sp[-1]) == JS_TAG_OBJECT &&
                            JS_VALUE_GET_TAG(arg_buf[idx]) == JS_TAG_INT &&
                            JS_CLASS(JS_VALUE_GET_OBJ(sp[-1])) == JS_CLASS_ARRAY &&
-                           JS_ARR_GENERIC(JS_VALUE_GET_OBJ(sp[-1])) &&
                            (uint32_t)JS_VALUE_GET_INT(arg_buf[idx]) <
                                JS_VALUE_GET_OBJ(sp[-1])->u.array.count &&
-                           !js_array_slot_is_hole(
-                               JS_ARR_VALS(JS_VALUE_GET_OBJ(sp[-1]))[
-                                   JS_VALUE_GET_INT(arg_buf[idx])]))) {
+                           js_arr_has(JS_VALUE_GET_OBJ(sp[-1]), JS_VALUE_GET_INT(arg_buf[idx])))) {
                     val = js_dup(JS_ARR_VALS_RD(JS_VALUE_GET_OBJ(sp[-1]))[
                                          JS_VALUE_GET_INT(arg_buf[idx])]);
                 } else {
@@ -63926,17 +63961,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     JSObject *p = JS_VALUE_GET_OBJ(sp[-2]);
                     uint32_t idx = JS_VALUE_GET_INT(sp[-1]);
                     if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                               idx < p->u.array.count && JS_ARR_GENERIC(p) &&
-                               !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
-                        sp[-1] = js_dup(JS_ARR_VALS_RD(p)[idx]);
+                               idx < p->u.array.count && js_arr_take(p, idx, &val))) {
+                        sp[-1] = val;
                         BREAK;
                     }
-#if QJS_PACKED_ARRAYS
-                    if (JS_CLASS(p) == JS_CLASS_ARRAY && idx < p->u.array.count && !JS_ARR_GENERIC(p)) {
-                        sp[-1] = js_arr_packed_get(p, idx);
-                        BREAK;
-                    }
-#endif
                     if (js_get_fast_array_element(ctx, p, idx, &val)) {
                         sp[-1] = val;
                         BREAK;
@@ -63992,8 +64020,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (likely(JS_VALUE_GET_TAG(sp[-3]) == JS_TAG_OBJECT)) {
                         p = JS_VALUE_GET_OBJ(sp[-3]);
                         if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count && JS_ARR_GENERIC(p) &&
-                                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                                   idx < (uint32_t)p->u.array.count && js_arr_has(p, idx))) {
                             set_value(ctx, &JS_ARR_VALS(p)[idx], val);
                             JS_FreeValue(ctx, sp[-3]);
                             sp -= 3;
@@ -64061,8 +64088,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {
                         p = JS_VALUE_GET_OBJ(obj);
                         if (likely(JS_CLASS(p) == JS_CLASS_ARRAY &&
-                                   idx < (uint32_t)p->u.array.count && JS_ARR_GENERIC(p) &&
-                                   !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[idx]))) {
+                                   idx < (uint32_t)p->u.array.count && js_arr_has(p, idx))) {
                             set_value(ctx, &JS_ARR_VALS(p)[idx], val);
                             sp -= 2;
                             BREAK;
@@ -121001,21 +121027,7 @@ static inline __attribute__((always_inline)) bool js_walk_dense(JSContext *ctx, 
 {
     JSObject *p = JS_VALUE_GET_OBJ(obj);
 
-    if (likely(JS_CLASS(p) == JS_CLASS_ARRAY) && likely((uint64_t)k < p->u.array.count) && likely(JS_ARR_GENERIC(p))) {
-        JSValue v = JS_ARR_VALS_RD(p)[k];
-
-        if (likely(!js_array_slot_is_hole(v))) {
-            *pv = js_dup(v);
-            return true;
-        }
-    }
-#if QJS_PACKED_ARRAYS
-    else if (JS_CLASS(p) == JS_CLASS_ARRAY && (uint64_t)k < p->u.array.count) {
-        *pv = js_arr_packed_get(p, k);
-        return true;
-    }
-#endif
-    return false;
+    return likely(JS_CLASS(p) == JS_CLASS_ARRAY) && likely((uint64_t)k < p->u.array.count) && js_arr_take(p, k, pv);
 }
 
 /* The same of any object: 1 with the owned value, 0 if there is none, -1 with an exception. */
@@ -122200,13 +122212,6 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
     int64_t len, from, newLen;
 
 #if QJS_PACKED_ARRAYS
-    if (!unshift && argc == 1 && JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
-        JSObject *p = JS_VALUE_GET_OBJ(this_val);
-
-        if (JS_CLASS(p) == JS_CLASS_ARRAY && !JS_ARR_GENERIC(p) && js_array_end_open(ctx, p) &&
-            js_arr_packed_put_quick(ctx, p, p->u.array.count, argv[0]))
-            return js_int32(p->u.array.count);
-    }
     /* unshift on a packed array: a move of the elements up by argc, then the arguments at 0 */
     if (unshift && argc > 0 && JS_VALUE_GET_TAG(this_val) == JS_TAG_OBJECT) {
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
@@ -122246,7 +122251,12 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
                 if (likely(array_len == p->u.array.count &&
                            new_len >= array_len && new_len <= (uint32_t)INT32_MAX)) { /* no overflow and within fast-array bounds */
 #if QJS_PACKED_ARRAYS
-                    if (unlikely(!JS_ARR_GENERIC(p)) || (argc == 1 && js_array_pack_grown(ctx, p, new_len, argv[0]))) {
+                    if (!JS_ARR_GENERIC(p) && argc == 1 && array_len < p->u.array.u1.size && js_arr_packed_set(p, array_len, argv[0])) {
+                        p->u.array.count = new_len;
+                        return JS_PROPS(p)[0].u.value = js_int32(new_len);
+                    }
+                    if (unlikely(!JS_ARR_GENERIC(p)) ||
+                        (unlikely(new_len > p->u.array.u1.size) && argc == 1 && js_array_pack_grown(ctx, p, new_len, argv[0]))) {
                         /* numbers stay in the packed kind; the first other value unpacks, and the
                            rest is appended generically */
                         int r = 1;
