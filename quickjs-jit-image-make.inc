@@ -157,10 +157,17 @@ static uint32_t im_name(JSImSave *K, const void *p, int op, int tag, uint32_t pa
     uint64_t at = (uint64_t)(uintptr_t)p;
     uint32_t no = im_find(K, at), i;
     JSImName *n;
+    int twice = QJS_HEAD8 && op == IE_GSLOT && no != 0 && K->name[no - 1].op != IE_GSLOT;
 
     if (at == 0 || cost >= IM_COSTS)
         return 0;
-    if (no == 0) {
+    /* The first property of an object is where the object is: the place gets a name of its own, and the object keeps the one that others refer to. Code never
+       has the address of the object with the variables of scripts; for any other the address says too little and has no name. */
+    if (twice && K->name[no - 1].op == IE_NONE)
+        return no;
+    if (twice && K->name[no - 1].op != IE_GVOBJ)
+        op = IE_NONE;
+    if (no == 0 || twice) {
         if (K->nname == IM_NAMES || !im_grow(K, &K->name, sizeof(K->name[0]), &K->cname, K->nname + 1))
             return 0;
         if (K->idx == NULL || 2 * (K->nname + 1) > K->mask) {
@@ -171,7 +178,7 @@ static uint32_t im_name(JSImSave *K, const void *p, int op, int tag, uint32_t pa
                 return 0;
             }
             for (no = 0; no < K->nname; no++) {
-                for (i = (uint32_t)(K->name[no].at * 0x9e3779b97f4a7c15u >> 40) & (cap - 1); t[i] != 0; i = (i + 1) & (cap - 1))
+                for (i = (uint32_t)(K->name[no].at * 0x9e3779b97f4a7c15u >> 40) & (cap - 1); t[i] != 0 && K->name[t[i] - 1].at != K->name[no].at; i = (i + 1) & (cap - 1))
                     ;
                 t[i] = no + 1;
             }
@@ -179,7 +186,7 @@ static uint32_t im_name(JSImSave *K, const void *p, int op, int tag, uint32_t pa
             K->idx = t;
             K->mask = cap - 1;
         }
-        for (i = (uint32_t)(at * 0x9e3779b97f4a7c15u >> 40) & K->mask; K->idx[i] != 0; i = (i + 1) & K->mask)
+        for (i = (uint32_t)(at * 0x9e3779b97f4a7c15u >> 40) & K->mask; K->idx[i] != 0 && K->name[K->idx[i] - 1].at != at; i = (i + 1) & K->mask)
             ;
         K->idx[i] = no = ++K->nname;
         K->name[no - 1].at = at;
@@ -437,6 +444,7 @@ static uint32_t im_entity(JSImSave *K, int op, int x, uint32_t size, uint32_t a,
 }
 
 static uint32_t im_ent(JSImSave *K, const void *p);
+static uint32_t im_ent_no(JSImSave *K, uint32_t no);
 
 /* An atom as the file names it, or 0. */
 static uint32_t im_atomref(JSImSave *K, JSAtom a)
@@ -466,12 +474,20 @@ static uint32_t im_atomref(JSImSave *K, JSAtom a)
 /* The entity of an address, or 0. */
 static uint32_t im_ent(JSImSave *K, const void *p)
 {
-    uint32_t no = p != NULL ? im_find(K, (uint64_t)(uintptr_t)p) : 0, a = 0, key;
-    const JSImName *n;
+    return p != NULL ? im_ent_no(K, im_find(K, (uint64_t)(uintptr_t)p)) : 0;
+}
 
-    if (no == 0)
+/* ... of the name with that number. */
+static uint32_t im_ent_no(JSImSave *K, uint32_t no)
+{
+    uint32_t a = 0, key;
+    const JSImName *n;
+    const void *p;
+
+    if (no == 0 || K->name[no - 1].op == IE_NONE)
         return 0;
     n = &K->name[no - 1];
+    p = (const void *)(uintptr_t)n->at;
     if (n->op == IE_CELL && K->own != NULL && K->own->jit_clos == 1 && js_jit_only(K->ctx->rt, K->own) != NULL && K->own->jit_self->u.func.var_refs != NULL) {
         /* the function's own variables are there whenever it runs; others that share them may only be made by it */
         const JSObject *f = K->own->jit_self;
@@ -483,7 +499,7 @@ static uint32_t im_ent(JSImSave *K, const void *p)
     if (n->ent != 0)
         return n->ent;
     key = n->key;
-    if (n->parent != 0 && (a = im_ent(K, (const void *)(uintptr_t)K->name[n->parent - 1].at)) == 0)
+    if (n->parent != 0 && (a = im_ent_no(K, n->parent)) == 0)
         return 0;
     switch (n->op) {
     case IE_LAY: case IE_FN: case IE_SELFFN: case IE_SELF: case IE_CPROTO: a = key; key = 0; break;
