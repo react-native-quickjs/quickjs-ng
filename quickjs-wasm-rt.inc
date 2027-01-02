@@ -396,8 +396,35 @@ static JSValue __attribute__((format(printf, 3, 4))) jw_throw(JSContext *ctx, in
 /* ---- between C and compiled code ---- */
 
 static __attribute__((used, noinline, noreturn)) void JJ_CC jw_trap_at(JWInstance *in, uint32_t kind, const void *at, void **fp, const void *ret);
+/* The registers of the code that called a function, as they are behind that call. */
+typedef struct JWCaller {
+    void **fp, **sp;
+} JWCaller;
+#if defined(_WIN32)
+/* The address of a C function's frame says nothing here about where the frame pointer was saved: the tables of the compiler do. `ret`: where the
+   function returns to. */
+static __attribute__((noinline)) JWCaller jw_caller_of(const void *ret)
+{
+    CONTEXT c;
+
+    RtlCaptureContext(&c);
+    while ((const void *)(uintptr_t)c.Rip != ret) {
+        void *data;
+        DWORD64 base, frame;
+        RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(c.Rip, &base, NULL);
+
+        if (f == NULL)
+            abort();
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &data, &frame, NULL);
+    }
+    return (JWCaller){ .fp = (void **)(uintptr_t)c.Rbp, .sp = (void **)(uintptr_t)c.Rsp };
+}
+#define jw_caller() jw_caller_of(__builtin_return_address(0))
+#else
+#define jw_caller() ((JWCaller){ .fp = ((void **)__builtin_frame_address(0))[0], .sp = (void **)__builtin_frame_address(0) + 2 })
+#endif
 /* In a function that compiled code has called. */
-#define jw_trap(in, kind) jw_trap_at(in, kind, __builtin_return_address(0), ((void **)__builtin_frame_address(0))[0], NULL)
+#define jw_trap(in, kind) jw_trap_at(in, kind, __builtin_return_address(0), jw_caller().fp, NULL)
 static __attribute__((used, noinline)) void JJ_CC jw_poll(JWInstance *in);
 #if JS_ENABLE_DEBUGGER
 static __attribute__((noinline)) void jw_prof_over(JSContext *ctx, JWFunc *f);
@@ -1256,16 +1283,15 @@ static void jw_poll(JWInstance *in)
 {
 #if JS_ENABLE_DEBUGGER
     if (unlikely(in->own->ctx->rt->prof_cpu)) {
-        void **me = __builtin_frame_address(0);
+        const JWCaller stub = jw_caller();
 #if JJ_X64
         /* behind the way back to the stub: the registers it saved, and its way back */
-        JWOut o = { .fp = me[0], .ret = me[2 + 224 / 8 + 7] };
+        JWOut o = { .fp = stub.fp, .ret = stub.sp[224 / 8 + 7] };
 #else
-        void **stub = me[0];
-        JWOut o = { .fp = stub[0], .ret = stub[1] };
+        JWOut o = { .fp = stub.fp[0], .ret = stub.fp[1] };
 #endif
 
-        jw_out(in->own->ctx->rt, &o, me);
+        jw_out(in->own->ctx->rt, &o, __builtin_frame_address(0));
         jw_poll_now(in);
         in->own->ctx->rt->wasm->out = o.prev;
         return;
