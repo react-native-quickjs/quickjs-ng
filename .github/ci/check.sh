@@ -155,7 +155,7 @@ for name in "$@"; do
         jit-checks)
             run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
             run "saved code" saved
-            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
+            run "WebAssembly" env JOBS="$jobs" TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs"
             [ "$sys" != Linux ] || run "code linked into a program" linked;;
         collector*)
             run "collector" env JOBS="$jobs" bash tests/gc/run.sh "$b/gc-run$exe" "$b/qjs$exe"
@@ -169,7 +169,7 @@ for name in "$@"; do
             done;;
         jit-host)
             run "JIT, in every mode" env JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes"
-            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
+            run "WebAssembly" env JOBS="$jobs" TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
         embed*)
             basic -x tests/embed-excluded.txt
             run "interface for hosts" "$b/embed-host-test$exe"
@@ -180,7 +180,7 @@ for name in "$@"; do
             [ "$name" != embed ] || run "JIT, in every mode" env FEW=1 JOBS="$jobs" sh tests/jit/run.sh "$b/qjs" "$b/modes";;
         wasm-only)
             basic
-            run "WebAssembly" env TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
+            run "WebAssembly" env JOBS="$jobs" TMPDIR="$b" sh tests/wasm/run.sh "$b/qjs";;
         *) basic;;
     esac
     if [ "$name-$sys" = jit-Linux ]; then run "code linked into a program" linked; fi

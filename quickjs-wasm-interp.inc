@@ -377,15 +377,18 @@ static __attribute__((noinline)) void jw_left(JWInstance *in, JWSlot *fp, const 
 #define JW_LEFT(in, fp, pc) do { if (unlikely((in)->own->m->stops)) jw_left(in, fp, pc); } while (0)
 
 #if JW_TEST_ENV
-/* The frames as a debugger sees them: each has a place, and the innermost is that of `fp`, if it is not NULL. */
+/* The frames as a debugger sees them: each has a place, and the innermost is that of `fp`, if it is not NULL. Many of them are looked at only now and
+   then: this runs at each instruction. */
 static __attribute__((noinline)) void jw_test_walk(JSRuntime *rt, const JWSlot *fp)
 {
     JSDebugWalk w;
     JSDebugFrame f;
+    static uint32_t turn;
+    const int most = __atomic_add_fetch(&turn, 1, __ATOMIC_RELAXED) % 16 == 0 ? 64 : 4;
     int i;
 
     js_debug_walk_init(rt, &w);
-    for (i = 0; i < 64 && js_debug_walk_next(rt, &w, &f); i++) {
+    for (i = 0; i < most && js_debug_walk_next(rt, &w, &f); i++) {
         JSDebugFrameInfo info = { 0 };
 
         if (f.wasm != NULL)

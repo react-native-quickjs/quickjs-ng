@@ -438,12 +438,20 @@ static void jw_test_walk(JSRuntime *rt, const union JWSlot *fp);
 static int jw_test_mode(void)
 {
 #if JW_TEST_ENV
-    const char *e = js_env("QJS_WASM_LAZY");
+    /* asked at each instruction by some modes, and the environment is slow to ask on Windows: plus 1, 0 is not known yet */
+    static int mode;
+    int m = __atomic_load_n(&mode, __ATOMIC_RELAXED);
 
-    if (e != NULL && *e >= '1' && *e <= '6')
-        return *e - '0';
-#endif
+    if (m == 0) {
+        const char *e = js_env("QJS_WASM_LAZY");
+
+        m = e != NULL && *e >= '1' && *e <= '6' ? *e - '0' + 1 : 1;
+        __atomic_store_n(&mode, m, __ATOMIC_RELAXED);
+    }
+    return m - 1;
+#else
     return 0;
+#endif
 }
 static __attribute__((used, noinline)) uint64_t JJ_CC jw_host(JWFunc *f, JWRegs *r, const uint64_t *stk);
 static __attribute__((used, noinline)) const void *JJ_CC jw_lazy(JWFunc *f);
