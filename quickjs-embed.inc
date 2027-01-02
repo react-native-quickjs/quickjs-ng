@@ -5,6 +5,8 @@
 
 #if QJS_HEAD8
 _Static_assert(offsetof(JSShape, class_id) == QJS_SHAPE_CLASS_ID_OFFSET && JS_HEAD_SHAPE == 0x0fffffe0u && offsetof(JSObjHead, rc) == 4, "and of its shape");
+#elif QJS_SHAPE32
+_Static_assert(offsetof(JSShape, class_id) == QJS_SHAPE_CLASS_ID_OFFSET && offsetof(JSObject, shape_) == 4, "quickjs-embed.h reads the class from the shape");
 #else
 _Static_assert(offsetof(JSObject, class_id_) == QJS_OBJECT_CLASS_ID_OFFSET, "quickjs-embed.h says where the class is");
 #endif

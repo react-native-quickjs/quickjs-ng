@@ -30,7 +30,7 @@ Where things are in an object, in bytes from the address that is the value of th
 
 | Constant | Meaning |
 |---|---|
-| `QJS_OBJECT_CLASS_ID_OFFSET` | The class id, a `uint16_t` |
+| `QJS_OBJECT_CLASS_ID_OFFSET` | The class id, a `uint16_t`, in builds whose objects have 40 bytes; elsewhere it is that of the shape: use `qjs_class_id` |
 | `QJS_OBJECT_DATA_OFFSET` | The start of the class data |
 | `QJS_OBJECT_SIZE` | The size of an object without fields and properties |
 

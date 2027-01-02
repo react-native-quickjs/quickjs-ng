@@ -583,7 +583,8 @@ typedef struct JSMallocState {
 #endif
 /* An object takes 16 bytes and its properties, the header of its block included, where the two below are on:
    it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
-   of its shape, and the room for properties follows from the size of its block. Hosts of QJS_EMBED know the other layout, and with AddressSanitizer a block does not know its size. */
+   of its shape, and the room for properties follows from the size of its block. With AddressSanitizer a block does not know its size. Hosts of QJS_EMBED have to
+   know the layout: their build says it. */
 #ifndef QJS_HEAD8
 #define QJS_HEAD8 0
 #endif
@@ -599,8 +600,8 @@ typedef struct JSMallocState {
 #ifndef QJS_SMALL_HEAD
 #define QJS_SMALL_HEAD QJS_SHAPE32
 #endif
-#if QJS_SMALL_HEAD && !QJS_HEAD8 && (!QJS_SHAPE32 || QJS_EMBED)
-#error "QJS_SMALL_HEAD needs QJS_SHAPE32, and does not go with QJS_EMBED"
+#if QJS_SMALL_HEAD && !QJS_SHAPE32
+#error "QJS_SMALL_HEAD needs QJS_SHAPE32"
 #endif
 /* QJS_HEAD8: what an object has besides its properties are the 8 bytes in front of it, which other blocks have from the allocator: its shape with the flags, its
    reference count in 16 bits, and what the collector notes (JSObjHead). */

@@ -123,12 +123,17 @@ JS_EXTERN void JS_SetContextHostValue(JSContext *ctx, JSValue v);
 
 /* Where the class id (uint16_t) of an object is, where its class data starts,
    and how large it is without fields and properties, in bytes from the address
-   that is the value of the object. With QJS_HEAD8, which is to be defined as it
-   was for the engine, the class id is that of the object's shape. */
+   that is the value of the object. The engine's build says with QJS_SHAPE32 and
+   QJS_HEAD8, which are to be defined as they were for it, which layout objects
+   have: with either the class id is that of the object's shape. */
 #if defined(QJS_HEAD8) && QJS_HEAD8
 #define QJS_SHAPE_CLASS_ID_OFFSET 34
 #define QJS_OBJECT_DATA_OFFSET 0
 #define QJS_OBJECT_SIZE 24
+#elif defined(QJS_SHAPE32) && QJS_SHAPE32
+#define QJS_SHAPE_CLASS_ID_OFFSET 34
+#define QJS_OBJECT_DATA_OFFSET 8
+#define QJS_OBJECT_SIZE 32
 #elif UINTPTR_MAX > UINT32_MAX
 #define QJS_OBJECT_CLASS_ID_OFFSET 2
 #define QJS_OBJECT_DATA_OFFSET 16
@@ -151,6 +156,10 @@ static inline unsigned qjs_class_id(JSValueConst obj)
 {
 #if defined(QJS_HEAD8) && QJS_HEAD8
     const uintptr_t shape = ((const uint32_t *)(uintptr_t)obj)[-2] & 0x0fffffe0u;
+
+    return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
+#elif defined(QJS_SHAPE32) && QJS_SHAPE32
+    const uintptr_t shape = ((const uint32_t *)JS_VALUE_GET_PTR(obj))[1];
 
     return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
 #else
