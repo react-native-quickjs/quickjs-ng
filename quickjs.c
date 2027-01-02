@@ -142249,8 +142249,8 @@ static bool js_promise_proto_is_plain(JSContext *ctx, JSObject *proto)
     JSShapeProperty *prs;
     JSPlace pr;
 
-    prs = find_own_property(&pr, proto, JS_ATOM_then);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || JS_VALUE_GET_TAG(js_place_get(pr)) != JS_TAG_OBJECT)
+    /* made now if nobody has read it: that moves no epoch, so the answer without it would be kept */
+    if ((pr = js_own_builtin(ctx, proto, JS_ATOM_then)) == NULL)
         return false;
     f = JS_VALUE_GET_OBJ(js_place_get(pr));
     if (JS_CLASS(f) != JS_CLASS_C_FUNCTION || f->u.cfunc.c_function.generic != js_promise_then || f->u.cfunc.realm != ctx)
@@ -142324,7 +142324,6 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
     JSObject *p, *q, *c = JS_VALUE_GET_OBJ(ctx->promise_ctor);
     JSValue result, values = JS_UNDEFINED, env = JS_UNDEFINED, shared = JS_UNDEFINED, error;
     JSValueConst data[6], args[JR_COUNT];
-    JSShapeProperty *prs;
     JSPlace pr;
     JSJobEntry *e;
     JSValue room[32], *tab = room;
@@ -142339,8 +142338,7 @@ static JSValue js_promise_all_own(JSContext *ctx, JSValueConst list)
     p = JS_VALUE_GET_OBJ(list);
     if (JS_CLASS(p) != JS_CLASS_ARRAY || !JO_W(p)->fast_array || !JS_ARR_GENERIC(p) || !js_array_iteration_pristine(ctx, p))
         return JS_UNINITIALIZED;
-    prs = find_own_property(&pr, c, JS_ATOM_resolve);
-    if (prs == NULL || (prs->flags & JS_PROP_TMASK) != JS_PROP_NORMAL || !JS_IsCFunction(ctx, js_place_get(pr), (JSCFunction *)js_promise_resolve, 0) ||
+    if ((pr = js_own_builtin(ctx, c, JS_ATOM_resolve)) == NULL || !JS_IsCFunction(ctx, js_place_get(pr), (JSCFunction *)js_promise_resolve, 0) ||
         JS_VALUE_GET_OBJ(js_place_get(pr))->u.cfunc.realm != ctx)
         return JS_UNINITIALIZED;
     n = p->u.array.count;
