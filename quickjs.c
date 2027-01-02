@@ -5563,6 +5563,10 @@ static void y_promote_now(JSObject *p);
 /* The rare halves of the helpers that keep every register. Only these save the vector registers: a helper that calls nothing else has none to save. */
 static __attribute__((noinline, preserve_all)) void y_note_kept(void *p) { qjs_y_note_slow(p); }
 static __attribute__((noinline, preserve_all)) void y_promote_kept(void *p) { y_promote_now((JSObject *)p); }
+#if QJS_HEAD8
+/* a function of its own, or y_dup_young would have to keep every register each time */
+static __attribute__((noinline, preserve_all)) void y_over_kept(void *p) { js_rc_over(p); }
+#endif
 static __attribute__((noinline, preserve_all)) void y_dup_young(void *p);
 #if QJS_HEAD8
 #define Y_INC "incw"
@@ -5585,7 +5589,8 @@ static inline __attribute__((always_inline)) JSValue js_dup(JSValueConst v)
         return unsafe_unconst(v);
 young:
 #if QJS_HEAD8
-        if (js_rc_usual(JS_RC16(p)))
+        /* read as the 16 bits that were just written: the processor would have to wait to hand more of them on, and the compiler likes to read 32 */
+        if (js_rc_usual(*(volatile __typeof__(JS_RC16(p)) *)&JS_RC16(p)))
             return unsafe_unconst(v);
 #endif
         y_dup_young(p);
@@ -9029,7 +9034,7 @@ static __attribute__((noinline, preserve_all)) void y_dup_young(void *p)
     }
 #if QJS_HEAD8
     if (unlikely(js_rc_is_over(js_head(p)->rc))) {
-        js_rc_over(p);
+        y_over_kept(p);
         return;
     }
 #endif
@@ -21956,9 +21961,21 @@ void JS_FreeValue(JSContext *ctx, JSValue v)
 static void add_gc_object(JSRuntime *rt, JSGCObjectHeader *h,
                           JSGCObjectTypeEnum type)
 {
-    JS_SET_GC_MARK(h, 0);
-    JS_SET_GC_TYPE(h, type);
-    JS_SET_GC_NOTRACE(h, 0);
+#if QJS_HEAD8
+    if (!js_is_obj(h)) {
+        /* in one write: each of the functions below asks again whether this is an object, and the word that says so would be read right after a part of it changed */
+        JSMallocBlockHeader *b = js_rc(h);
+
+        b->mark = 0;
+        b->gc_obj_type = type;
+        b->gc_notrace = 0;
+    } else
+#endif
+    {
+        JS_SET_GC_MARK(h, 0);
+        JS_SET_GC_TYPE(h, type);
+        JS_SET_GC_NOTRACE(h, 0);
+    }
     if (gc_noted_kind(type))
         gc_note_any(rt, h);
     else
