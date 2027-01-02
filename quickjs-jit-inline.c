@@ -174,7 +174,8 @@ static int may_inline(JB *jb, const JJCallee *t, int ctor)
     size = ran_size(g, fn, sc);
     if (size > ((fn->flags & JFN_SELF) ? JJ_INL_SELF : ctor ? JJ_INL_CTOR : JJ_INL_MAX))
         return 0;
-    if (size > JJ_INL_ALWAYS && !(fn->flags & JFN_SELF) && (int)size > jb->budget)
+    /* a constructor that is not built in is called in the slowest way there is */
+    if (size > (ctor ? 2 * JJ_INL_ALWAYS : JJ_INL_ALWAYS) && !(fn->flags & JFN_SELF) && (int)size > jb->budget)
         return 0;
     if (!(fn->flags & JFN_SELF) && (g->in->inline_total <= JJ_INL_ALWAYS || jb->budget <= g->in->inline_floor) && size > JJ_INL_ALWAYS / 2)
         return 0;
