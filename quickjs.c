@@ -12499,8 +12499,11 @@ static bool js_rope_all_low(JSValueConst val)
             uint32_t at;
 
             t.b = NULL;
-            for (at = 0; low && r->is_wide_char && at < r->len; at += t.s.len)
-                low = js_all_low(str16(js_large_piece(r, at, &t)), t.s.len);
+            for (at = 0; low && r->is_wide_char && at < r->len; at += t.s.len) {
+                JSString *p = js_large_piece(r, at, &t);
+
+                low = js_all_low(str16(p), p->len);
+            }
             js_large_piece_end(&t);
             return low;
         }
@@ -14303,8 +14306,11 @@ static int string_buffer_concat_value(StringBuffer *s, JSValueConst v)
 
             t.b = NULL;
             res = 0;
-            for (at = 0; res == 0 && at < r->len; at += t.s.len)
-                res = string_buffer_concat(s, js_large_piece(r, at, &t), 0, t.s.len);
+            for (at = 0; res == 0 && at < r->len; at += t.s.len) {
+                JSString *p = js_large_piece(r, at, &t);
+
+                res = string_buffer_concat(s, p, 0, p->len);
+            }
             js_large_piece_end(&t);
             return res;
         }
