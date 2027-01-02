@@ -4938,8 +4938,12 @@ static JSValue JJ_CC jh_elem_or(JSContext *ctx, JSValue o, uint64_t idx)
     JSObject *p = JS_VALUE_GET_OBJ(o);
     uint32_t i = (uint32_t)idx;
 
-    if (i < p->u.array.count && !js_array_slot_is_hole(JS_ARR_VALS_RD(p)[i]))
+    if (i < p->u.array.count && js_arr_has(p, i))
         return JS_ARR_VALS_RD(p)[i];
+#if QJS_PACKED_ARRAYS
+    if (i < p->u.array.count && !JS_ARR_GENERIC(p))
+        return js_arr_packed_get(p, i);
+#endif
     if (jit_array_absent(ctx, p, i))
         return JS_UNDEFINED;
     return JS_UNINITIALIZED;
