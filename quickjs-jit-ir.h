@@ -147,6 +147,7 @@ typedef struct JJShape {
     uint8_t made;                   /* out: the code makes some */
     uint32_t psize;                 /* fields an object of it has room for */
     uint32_t at;                    /* the place of its first property (JJ_AWAY), the others follow 8 apart */
+    uint32_t next;                  /* one more than the next shape with the same hash in JSJitJob.shape_at, or 0 */
 } JJShape;
 /*
  * A property's place: bytes from the object. The lower bits say that the object has outgrown its block; then its first property's place holds the address
@@ -380,6 +381,7 @@ typedef struct JJAtomV { uint32_t pc; uint64_t v; } JJAtomV;
 typedef struct JJFn {
     const void *b;                  /* JSFunctionBytecode */
     const uint8_t *code;            /* a copy: the interpreter rewrites opcode bytes in place */
+    const struct JSJitAt *at;       /* used while the snapshot is taken only: the function has it */
     uint32_t len, nregs, nargs, nvars, nsites, npool, flags;
     JJSite *sites;
     const uint8_t *fb;              /* len + 1 bytes */

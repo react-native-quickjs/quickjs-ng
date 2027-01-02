@@ -3038,6 +3038,7 @@ typedef struct JSFunctionBytecode {
     uint8_t jit_clos;       /* function objects made of it so far: 0, 1, or 2 for more */
     uint8_t jit_lone;       /* 1: compiled code that may be compiled again holds jit_self because there was no other */
     uint8_t jit_first;      /* 1: it may have code there that is not in place yet, which is looked for before a call */
+    struct JSJitAt *jit_at; /* where its instructions are that every compile with it looks at, or NULL (quickjs-jit-snap.inc) */
     uint32_t jit_no;        /* its number, from 1, in a file of code made beforehand (quickjs-jit-image.inc), or 0 */
     JSObject *jit_self;     /* the only one, not counted; NULL when it is gone or there were more: compiled code takes what it captured for constant */
 #endif
@@ -3745,6 +3746,7 @@ struct JSShape {
     /* Of an object that is not JS_CLASS_OBJECT: how many properties its own block has room for. */
     uint8_t room;
     uint8_t y_waits : 1; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
+    uint8_t had_add : 1; /* JSRuntime.put_add_cache was given an entry for adding a property to it */
     uint8_t goes_wide : 1; /* of one with narrow properties: an object that had it got a value that does not fit, so the next ones are made without */
     uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
@@ -15833,6 +15835,7 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     sh->room = class_id == JS_CLASS_OBJECT ? 0 : prop_size > JS_OBJ_LEARNED_INLINE_MAX ? 1 : (uint8_t)prop_size;
     sh->props_at = (uint16_t)(body | (prop_size > JS_OBJ_LEARNED_INLINE_MAX));
     sh->stub_named = 0;
+    sh->had_add = 0;
     sh->y_let_go = 0;
     sh->looks = 0;
     sh->y_waits = 0;
@@ -15948,6 +15951,7 @@ static JSShape *js_clone_shape_rt(JSRuntime *rt, JSShape *sh1)
     sh->goes_wide = 0;
     sh->roomy = JS_ROOMY_FIRST;
 #endif
+    sh->had_add = 0;
     sh->parent = NULL;
     sh->names = NULL;
     if (sh->proto) {
@@ -16776,6 +16780,7 @@ static void js_putadd_enter(JSRuntime *rt, JSShape *shape, JSAtom atom, JSShape 
     if (e) {
         old = *e;
     } else {
+        shape->had_add = 1;
         e = js_putadd_set(rt, shape, atom);
         old = e[1];
         e[1] = e[0];
@@ -106707,6 +106712,9 @@ static void js_late_split(JSContext *ctx, JSFunctionBytecode *b)
     old->jit_no = 0;
     old->jit_first = 0;
     old->jit = NULL; /* what the compiler knows is about the function's own program */
+    old->jit_at = NULL;
+    js_free_rt(rt, b->jit_at);
+    b->jit_at = NULL;
     old->jit_opt = NULL;
 #endif
     /* what the function knows of its instances stays with it */
@@ -107896,6 +107904,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
         js_jit_gone(rt, b);
     if (b->jit)
         js_jit_free_fn(rt, b);
+    js_free_rt(rt, b->jit_at);
 #endif
     js_free_rt(rt, b->regvm_fill);
     b->regvm_fill = NULL;
